@@ -4,8 +4,56 @@
 
 - [x] **清退已退役的非生产双轨遗留代码与失效工具。** 现役生产已收敛至 `core.StreamingAssets` 与 `boundedstore` 有界 SQLite 主链，但仓库仍保留生产不可达的旧内存核心（`core.Service`）、旧文件日志与派生索引（`assetlog`、`derived`）及绑定 SQLite 前旧目录格式的生命周期工具（`capabilitylifecycle`、`cmd/ownward-*-lifecycle`）。梳理仅用于历史一次性导入或公共值结构的最小复用部分，清退死代码与失效工具，同步收紧组合封存清单与关联模块说明。[现状边界](../architecture/overview.md#当前替换与研发边界)
 
-- [ ] **打通现役 SQLite 跨组合升级闭环并收紧封存兼容边界。** 当前发布将窗口静态资源、宿主与接入组件、内核、存储及目标平台向量运行制品一并算入库级活动组合身份，但尚未实现现役 `ownward.sqlite` 的跨组合迁移能力，且 `ownward rebuild` 不支持并发变更追平切换，导致修改受封存前端或接入代码重打正式包会阻断存量库直接打开，跨操作系统实例也无法直接做计划性交接。拆分组件身份、平台运行制品与数据兼容边界，按[架构变更约束](../engineering/architecture-change-rules.md#能力替换)补齐现役库的跨组合迁移与追平切换机制。
+- [x] **打通现役 SQLite 跨组合升级闭环并收紧封存兼容边界。** 当前发布将窗口静态资源、宿主与接入组件、内核、存储及向量运行制品一并算入库级活动组合身份，但尚未实现现役 `ownward.sqlite` 的跨组合迁移能力，且 `ownward rebuild` 不支持并发变更追平切换，导致修改受封存前端、接入代码或向量制品重打正式包会阻断存量库直接打开。拆分组件身份、向量运行制品与数据兼容边界，按[架构变更约束](../engineering/architecture-change-rules.md#能力替换)补齐现役库的跨组合迁移与追平切换机制。
 
-- [ ] **补齐非 Windows 平台工程保护与多平台真机交付验证。** 核心存储与连接器虽可跨平台编译，但系统服务注册（`service-install`）、随包 Codex 插件交付、内置后台组织执行器的子进程资源约束（Job Object）与本机凭据系统级保护（DPAPI）目前仅在 Windows 完整实现；macOS 与 Linux 仍采用文件权限保护凭据、向量子进程缺少内核级父进程退出联动且不启用内置后台组织执行器。按目标平台补齐系统服务托管、凭据保护与受管子进程约束，完成跨平台真机安装运行及首版完整交付验收。[运行与平台现状](../architecture/overview.md#运行与部署)
+- [x] **精简有界 SQLite 派生存储开销并重校完整交付资源容量基线。** `cmd/ownward-production-storage` 已从无索引平文件 `organization.binlog` 改接至现役 `boundedstore` 有界 SQLite 生产格式（全量向量入块并执行对称 `VACUUM` 消除迁移空闲页），但持久化关系/组织 B 树与两级紧凑向量筛选页（`vector_filter_pages`）存在约 `5.1 KB/条` 的页与索引结构开销；在沿用 `87 B` 极短合成样本时测得派生存储比约 `2.21`（在 `10 kB` 真实平均文档长度下约 `0.42`），超出 SQLite 化前按无索引编码体积冻结的 `1.35` 上限，会阻断专项层完整交付资源验收（`product_resource/verify.py`）。专项排查现役 SQLite 派生表、块头与二级索引的存储精简空间，以完整覆盖 16 KiB 页下全部紧凑索引多页分裂、20 组 992 条满向量块与非整除尾块及主向量表 3 层 B 树稳态的 `20,000` 条（比例偏差 `< ±0.002`）作为生产存储容量门禁规模，并结合真实用户文档长度分布重校容量工作负载与[完整交付资源阈值](../../benchmarks/acceptance/suite/adapters/product_resource/thresholds.json)。[生产存储验收实现](../../internal/performance/production_storage.go)、[累计容量与启动成本评估](../modules/storage/ingestion-and-derived-data.md#累计容量与启动成本评估)
 
-- [ ] **精简有界 SQLite 派生存储开销并重校完整交付资源容量基线。** `cmd/ownward-production-storage` 已从无索引平文件 `organization.binlog` 改接至现役 `boundedstore` 有界 SQLite 生产格式（全量向量入块并执行对称 `VACUUM` 消除迁移空闲页），但持久化关系/组织 B 树与两级紧凑向量筛选页（`vector_filter_pages`）存在约 `5.1 KB/条` 的页与索引结构开销；在沿用 `87 B` 极短合成样本时测得派生存储比约 `2.21`（在 `10 kB` 真实平均文档长度下约 `0.42`），超出 SQLite 化前按无索引编码体积冻结的 `1.35` 上限，会阻断专项层完整交付资源验收（`product_resource/verify.py`）。专项排查现役 SQLite 派生表、块头与二级索引的存储精简空间，并结合真实用户文档长度分布重校容量工作负载与[完整交付资源阈值](../../benchmarks/acceptance/suite/adapters/product_resource/thresholds.json)。[生产存储验收实现](../../internal/performance/production_storage.go)、[累计容量与启动成本评估](../modules/storage/ingestion-and-derived-data.md#累计容量与启动成本评估)
+## 推进流程
+
+剩余待办按列表顺序**逐项推进**，当前项闭环后再进入下一项，由 `antigravity-ownward-worker`（实施方）与 `codex-ownward-worker`（独立核验与审查方）按[跨会话协作规则](cross-session-collaboration.md)协同完成，全程以 **Ownward 最优架构、最优系统、最优产品设计与最优用户体验** 为唯一准绳（不降低任何正确性、安全性、耐久性与体验门槛）。
+
+**效率回顾与防复发门禁（随主线强制触发打勾）**：当前执行中的待办项必须在条目下展开阶段与 **A（定方案开工前）/ B（每次实施及返修送审前）/ C（转入慢环封包终审前）三道必勾效率门禁**。每到门禁节点，实施方必须亲自重读并深入遵守[高效工作方法](../engineering/antigravity-gemini-4-carbon-high-efficiency.md)，逐条回顾上一阶段暴露的具体效率失误（如过程式分支补丁制造次生缺陷、失真测试替身漏检公开入口与跨进程恢复、未做小样测算直跑重任务、未收敛提前走全套封包冷审、长文往返），确认下一阶段当前做法已彻底规避同类问题后，在待办列表中实名打勾（`- [x]`）方可进入下一步；整项待办收口勾选顶层 `- [x]` 时收折过程子项。具体步骤：
+
+1. **问题核实与代码触点清盘**：`codex-ownward-worker` 对照源码、权威文档与最小必要观测核实问题是否真实成立，并一次性列出受影响的权威状态/表结构、可达公开入口、既有兼容契约及耦合点，消除设计盲区。
+2. **精炼方案与《入口与状态收敛清单》**：问题确认后，`antigravity-ownward-worker` 给出根治方案（不以局部变通替代最优架构），从真实调用与承诺列出可达公开入口、关键输入/动作与应有终态（简表或短清单皆可）。凡涉及持久状态、外部副作用、跨版本或崩溃恢复，须明确**哪个动作改变外部事实、后续进程仅凭什么持久记录幂等向前或向后收敛**（持久意图先于外部动作落盘、外部终态核实后才清恢复记录，用关键失败轨迹核验共用提交点，不堆叠过程式补偿分支）。
+3. **方案集中审清**：`codex-ownward-worker` 对照完整调用链与关键失败轨迹一次性审完方案与收敛清单；局部修正直接合入定稿，不开多轮长篇文书拉锯。双方确认无已知架构与边界漏洞后进入实施；后续若实测新事实推翻前提，仅重开受影响项。
+4. **实施与按需真实边界自验（快环入口）**：`antigravity-ownward-worker` 持写权完成实施（严守 Git 授权边界）。送审前须对照《收敛清单》完成轻量前置自验（核对测试实际执行数 > 0；批量任务先用小样本实测单位成本）：必测**公开入口与边界输入**（禁拿内部直调或测试手工补参代替真实调用链）；涉及持久状态、跨版本或恢复时，一并打穿**纯磁盘新实例恢复**（丢弃内存状态，含必要的真实历史二进制）与**持久写/外部动作/清理切点故障注入**，核对最终数据、进程、入口与返回状态一致。
+5. **快环源码复核与根源收敛**：交 `codex-ownward-worker` 按[独立复核](cross-session-collaboration.md#52-独立复核)对照《收敛清单》与调用链一次性扫全并归类出清 P0/P1（审查方亦可在可定位工作快照上提前准备实质反例并绑定对应快照反馈）。快环默认复用适用制品或做最小诊断构建；**仅当特定行为必须依赖实际打包/封存制品才能触发时，允许前置做定向打包核验，但不触发全套回归与 §3.13 终审**。返修须沿同一义务查遍可达分支、从机制根源成批闭合，只交一屏增量账本并复用未失效证据；**同一机制若连续两轮因状态或补偿交错产生次生缺陷，须回看共同根因，确认系状态表示或职责分散所致即重整收敛结构，不再继续叠特判分支**。
+6. **慢环正式候选终审与绑定交付物收口**：快环 P0/P1 清零后，集中完成正式组合封存、发布包构建、受影响包完整回归与端到端/容量实测，冻结最终候选：
+   - **D3 终审质量门**：由 `codex-ownward-worker` 按[终审质量门](cross-session-collaboration.md#313-终审质量门唯一门禁清单)在冻结候选上完成正式核验及独立新会话冷执行/冷读；
+   - **交付前自身独立终审**：前序通过后，由 `antigravity-ownward-worker` 亲自按同一最优标准对最终候选做完整独立终审（核查架构一致性、用户体验闭环与残留边界隐患）；
+   - **终态版本绑定**：若慢环冷审或自身终审触发代码修改，须先补入《收敛清单》根治受影响范围，**重建受影响交付物并记录新版本身份，重跑失效的真实入口验收及适用的独立冷验（改变核心机制或影响边界不明时扩大复核；纯文字修订无需重建），其余未失效证据复用**。所有关单结论严格绑定最终实际交付物，P0/P1 清零后勾选当前待办并推进下一项。
+
+分歧裁决遵守[第一原则](cross-session-collaboration.md#一目标与第一原则)：不看观点出自谁、既不妥协也不死守，只据真实问题、事实与证据择优定夺。
+
+---
+
+## 待办二已闭环的伴随问题
+
+1. **未发布首版（`v0`）凭空背负多代内部格式版本号与 `v6 → v7` 强耦合升级代码**：系统首个正式版本尚未发布，不存在任何外部真实用户与历史生产存量库；但代码库在既有 SQLite `format 1..6` 内部演进残留之上又新定义了 `format 7`（`v6 → v7`），并专门编写了 1,755 行与 `v6 → v7` 具体旧表结构强耦合的存量库升级及中断恢复代码（`internal/boundedstore/derived_v7_upgrade.go` 及配套兼容分支）。
+2. **首版存储结构定型问题被错误异化为跨版本兼容迁移问题**：待办二本身的实质只是现役 SQLite 派生表、两级向量筛选页与二级索引的存储设计冗余（长字符串 ID 在多表与多索引重复存储、JSON 文本未压实、固定宽度向量页未对齐 SQLite 页头产生溢出页，每条多占约 `5.1 KB`，极短样本下派生比 `2.18～2.21` 超出 `1.35` 上限），却将“修正未发布首版的表结构”与“兼容升级旧开发格式”捆绑处理，人为制造了大量跨格式状态交错与次生缺陷。
+3. **残留 SQLite 之前的退役平文件导入、早期 `v1` 备份恢复与内部格式升级死代码，且内核评测工具仍绑死其上**：`boundedstore` 正式开库与恢复路径中仍保留无外部用户的平文件导入与 `ownward.backup/v1` 恢复代码（`legacy_*.go`、`migration_verify.go`、`deployment_archive.go` 中 `RestoreLegacyAssetArchive`，共 1,500+ 行，兼容 `derived/v2..v5`），以及 `lexical_upgrade.go`（`format < 3`）、`upgradeOrganizationJobs` 与 `format 1..7` / `DerivedLayout 1..2` 开发代次残留；同时 `cmd/ownward-frontier` 仍在手写退役的 `information.jsonl` + `organization.binlog`（硬编码 `derived/v3`）走旧迁移入库，`semantics/provider.go`（`organization/v1`）与 `contract/catalog.go`（`derived/v4`）亦残留旧契约版本号。
+4. **上一项待办的未提交代码与当前待办混在同一暂存区，且通用升级框架中耦合了未发布旧格式特判**：当前工作区与暂存区混杂了跨组合升级闭环与本次存储改动；面向首版发布后长期演进所需的版本解耦通用机制（组件审计身份与持久数据契约分离、未来向量空间替换与在线/离线安全切换闭环）应保留，但 `assembly/upgrade.go`、`assembly/compat.go`、`boundedstore/compat.go` 及配套测试中混入的 `asset-log/v2..v3` 平文件标记、`format 5→6→7`、`LegacyDerivedLayout 1→2` 特判与历史开发二进制跨代测试属于未发布阶段的冗余耦合包袱，须一并剥离，使首版直接以单一干净初始格式（`sqlite_format = 1`、`derived_layout = 1`）定型。
+5. **资源门禁配置与代码尚未对齐 `20,000` 条规模与合理样本口径，且存在 5 处整文件 SHA-256 跨层死锁与历史 `v5` 阈值反绑**：`product_resource/thresholds.json` 与 `verify.py` 尚未对齐 `20,000` 条规模、合理样本口径与首版格式号；同时 `materials.py`（两处）、`direction-budget-selection.json`、`direction-organization-granularity.json`、`stage4-retrieval-latency-comparability-audit-contract.json` 共 5 处仅借用其中的查询时延字段，却硬编码锁死了 `thresholds.json` 整文件 SHA-256，`product_resource/verify.py` 还硬绑了历史平文件时代的 `acceptance/v5/thresholds.json` 比例上限并写死检查 `sqlite_format == 7` / `derived_layout == 2`。
+6. **正式验收套件 `core` 层适配器仍停留在已清退的平文件与旧备份格式**：`benchmarks/acceptance/suite/adapters/core/verify.py` 仍在硬编码读取 `data/assets/information.jsonl`、断言旧版 `ownward.authority-backup/v1`（`assets.zip` + `information.jsonl`）及旧 `state/` 目录快照，未对齐现役单轨 `ownward.sqlite` 与 `ownward.sqlite-backup/v1`，直接阻断正式验收 `core` 层执行。
+
+---
+
+## 20,000 条容量验证工作方法与耗时预期
+
+生产存储容量验证（[production_storage.go](../../internal/performance/production_storage.go)、[seed_production.go](../../internal/boundedstore/seed_production.go)、[proc_windows.go](../../internal/performance/proc_windows.go)）统一按以下方式与耗时边界执行：
+
+1. **直接构造与真实二进制核验**：先独立构建候选 `ownward.exe`（构建耗时不计入容量运行）；由候选二进制执行 `setup` 初始化空库后，用事务内预编译语句按 `500` 条/批直接写入权威表与现役派生表，词法倒排先顺序写入无索引暂存表再一次性 `ORDER BY term, payload` 归并建树，随后调用真实候选二进制执行 `maintain`（向量入块与回收）、`backup`（导出权威备份）及对称 `VACUUM` + `dbstat` 核验。
+2. **宿主资源硬限流（防卡死）**：驱动进程与全部候选子进程强制锁定 `GOMAXPROCS=2`、`GOMEMLIMIT=192 MiB`、Windows `BELOW_NORMAL` 低调度优先级；预算内 `≤ 64 KiB` 流与原文定位走内存缓冲，超限溢出与 SQLite 归并临时文件全部定向至非系统盘工作目录，禁止写入系统盘临时目录。
+3. **基于 `1,000` 条实测的 `20,000` 条总时长预估（含冗余与熔断线）**：本机（`i7-10710U`，上述限流条件）3 次候选子进程固定冷启动共约 `4.2 秒`（不随规模放大），扣除固定启动后按千条边际耗时及外部归并余量推算：
+   - **`frozen-short`（正文均值 `94 B`）**：`1,000` 条实测 **`7.3 秒`**（边际约 `3.1 秒/千条`，峰值内存 `31 MiB`）→ 预估 `20,000` 条总时长 **`1～2 分钟`**（硬超时熔断：**`3 分钟`**）。
+   - **`realistic`（正文均值 `10.5 KB` + 有据单元与跨文档关联）**：`1,000` 条实测 **`27.9 秒`**（边际约 `23.7 秒/千条`，峰值内存 `58 MiB`）→ 预估 `20,000` 条总时长 **`8～12 分钟`**（硬超时熔断：**`15 分钟`**）。
+   - 改动触及写入或索引路径时，仅用 `1,000` 条核对边际耗时未偏离；正式验收直接执行 `20,000` 条并绑定上述硬超时熔断线，超限立即终止排查，严禁超时空等。
+
+---
+
+## 本次执行错误记录
+
+> 仅记录已发生的真实执行失误供复盘警示，不属于待开发事项。
+
+- **未亲自核实靠谱的规模量值即盲目硬跑，造成严重浪费与次生问题**：执行待办二期间，未基于 `16 KiB` 页分裂、`992` 条向量分块与主向量表 3 层 B 树稳态亲自分析推导真正有效且无浪费的数量值（现已核实为 `20,000` 条），而是拿一个未经核实的不靠谱数值直接硬跑；叠加未做小样本全链路耗时测算、未设兜底检查及单点修补失误，导致进度停滞超过 8 小时，浪费大量时间与运行成本，并连带引发一连串次生问题。

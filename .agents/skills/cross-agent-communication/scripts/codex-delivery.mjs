@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { deliverViaAppTools } from './codex-app-tools-delivery.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -17,7 +18,7 @@ const frame = value => {
 function queueIdle(exe, threadId, message) {
   return new Promise(resolve => {
     let settled = false;
-    const child = spawn(exe, ['queue', '--thread', threadId, '--message', message], {
+    const child = spawn(exe, ['queue', '--thread', threadId, `--message=${message}`], {
       windowsHide: true, stdio: 'ignore', shell: false,
     });
     const finish = result => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
@@ -30,7 +31,7 @@ function queueIdle(exe, threadId, message) {
 }
 
 /** Append to the existing desktop owner's active turn. Queue only after an explicit idle rejection. */
-export async function deliverCodex({ threadId, message, cwd, queueExe, deliveryId,
+async function deliverLegacyCodex({ threadId, message, cwd, queueExe, deliveryId,
   pipePath = process.platform === 'win32' ? '\\\\.\\pipe\\codex-ipc' : null,
   timeoutMs = 6000, queueMessage = queueIdle } = {}) {
   if (!threadId || !message || !cwd) return { phase: 'failed', code: 'missing-delivery-input' };
@@ -98,6 +99,12 @@ export async function deliverCodex({ threadId, message, cwd, queueExe, deliveryI
   } catch (error) {
     return { phase: steerWritten && !steerRejected ? 'unknown' : 'failed', code: error.code || error.message || 'desktop-ipc-error' };
   } finally { socket.destroy(); }
+}
+
+export async function deliverCodex(options = {}) {
+  const native = await deliverViaAppTools({ ...options, queueMessage: options.queueMessage || queueIdle });
+  if (native.phase !== 'failed' || native.code !== 'desktop-native-endpoint-unavailable') return native;
+  return deliverLegacyCodex(options);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

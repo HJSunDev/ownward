@@ -1,8 +1,8 @@
 [mcp_servers.ownward]
 command = "git"
-args = ["-c", "alias.ownward-mcp=!exec ./bin/ownward mcp --data-dir .ownward/codex", "ownward-mcp"]
-enabled = true
-required = true
+args = ["-c", 'alias.ownward-mcp=!case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) executable=./bin/ownward.exe ;; *) executable=./bin/ownward ;; esac; exec "$executable" mcp --data-dir .ownward/codex', "ownward-mcp"]
+enabled = false
+required = false
 startup_timeout_sec = 120
 tool_timeout_sec = 120
 
