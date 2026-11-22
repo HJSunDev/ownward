@@ -34,6 +34,26 @@ def load_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def warm_query_limit_contract_sha256(materials_root: Path | None = None) -> str:
+    candidates: list[Path] = []
+    if materials_root is not None:
+        candidates.append(materials_root.parent / "adapters" / "product_resource" / "thresholds.json")
+    candidates.append(Path(__file__).resolve().parent / "adapters" / "product_resource" / "thresholds.json")
+    thresholds_path = next((item for item in candidates if item.is_file()), candidates[-1])
+    thresholds = load_json(thresholds_path)
+    limits = _mapping(thresholds, "limits")
+    value = float(limits.get("warm_query_p95_ms_max", -1))
+    _require(value == 600.0, "现行 warm_query_p95_ms_max 权威门槛漂移")
+    payload = {
+        "field": "limits.warm_query_p95_ms_max",
+        "source": "benchmarks/acceptance/suite/adapters/product_resource/thresholds.json",
+        "unit": "ms",
+        "value": value,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def validate_materials(root: Path) -> dict[str, Any]:
     manifest = load_json(root / "manifest.json")
     _require(manifest.get("schema") == "ownward.acceptance-materials-manifest/v1", "材料清单 schema 无效")
@@ -317,7 +337,7 @@ def _validate_optimization_view(path: Path) -> None:
     _require(gate.get("query_workflow_relative_gate") == "candidate_not_above_paired_v0_plus_combined_repeatability_error", "优化视图查询相对成本门槛漂移")
     _require(float(gate.get("query_workflow_p95_ms_max", -1)) == 600.0, "优化视图查询成本门槛漂移")
     _require(gate.get("query_workflow_absolute_gate") == "existing_warm_query_p95_ms_max", "优化视图查询绝对成本门槛漂移")
-    _require(gate.get("query_workflow_limit_source_sha256") == "18887027da298676b955d687571712beea571ead0a4995cf514a4bf432f60026", "优化视图查询成本权威摘要漂移")
+    _require(gate.get("query_workflow_limit_source_sha256") == warm_query_limit_contract_sha256(path.parents[2]), "优化视图查询成本权威摘要漂移")
     _require(gate.get("protected_regression_allowed") is False, "优化视图不得允许保护指标退化")
     efficiency = _mapping(contract, "v0_efficiency_baseline")
     efficiency_names = {
@@ -547,7 +567,7 @@ def _validate_budget_selection_view(path: Path) -> None:
     ):
         _require(float(gate.get(name, -1)) == 1.0, f"预算选择保护门槛漂移: {name}")
     _require(float(gate.get("consumer_retrieval_p95_ms_max", -1)) == 600.0, "预算选择时延门槛漂移")
-    _require(gate.get("consumer_retrieval_limit_source_sha256") == "18887027da298676b955d687571712beea571ead0a4995cf514a4bf432f60026", "预算选择时延权威摘要漂移")
+    _require(gate.get("consumer_retrieval_limit_source_sha256") == warm_query_limit_contract_sha256(path.parents[2]), "预算选择时延权威摘要漂移")
     _require(gate.get("protected_regression_allowed") is False, "预算选择视图不得允许保护退化")
     protected = _mapping(contract, "protected_chains")
     _require(protected.get("on_demand_evidence_delivery_commit") == "e6bfc82c0750ed0db30ff67b9ec6f7a3ca446570", "按需证据保护身份漂移")

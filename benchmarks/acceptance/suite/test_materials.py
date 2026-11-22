@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +80,30 @@ class AcceptanceMaterialsTests(unittest.TestCase):
         self.assertEqual("ownward-product-dataset/v2", dataset["version"])
         self.assertEqual("ownward-product-dataset/v2", qualification["dataset_version"])
         self.assertTrue(all("/product/v2/" in f"/{path}" for path in relationships.SCOPE_MATERIALS["product"] if "/materials/product/" in f"/{path}"))
+
+    def test_warm_query_limit_contract_decouples_storage_fields_and_rejects_latency_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            suite_tmp = Path(directory) / "suite"
+            materials_tmp = suite_tmp / "materials"
+            thresholds_dir = suite_tmp / "adapters" / "product_resource"
+            thresholds_dir.mkdir(parents=True)
+            shutil.copytree(self.root, materials_tmp)
+            live_thresholds = materials.load_json(self.root.parent / "adapters" / "product_resource" / "thresholds.json")
+            storage_changed = copy.deepcopy(live_thresholds)
+            storage_changed["workload"]["production_scale"] = 5000
+            storage_changed["limits"]["derived_storage_over_raw_plus_vectors_ratio_max"] = 0.75
+            (thresholds_dir / "thresholds.json").write_text(json.dumps(storage_changed), encoding="utf-8")
+            self.assertEqual(
+                materials.warm_query_limit_contract_sha256(self.root),
+                materials.warm_query_limit_contract_sha256(materials_tmp),
+            )
+            materials._validate_optimization_view(materials_tmp / "optimization" / "v1" / "direction-organization-granularity.json")
+
+            latency_changed = copy.deepcopy(live_thresholds)
+            latency_changed["limits"]["warm_query_p95_ms_max"] = 650
+            (thresholds_dir / "thresholds.json").write_text(json.dumps(latency_changed), encoding="utf-8")
+            with self.assertRaisesRegex(materials.MaterialsError, "warm_query_p95_ms_max"):
+                materials._validate_optimization_view(materials_tmp / "optimization" / "v1" / "direction-organization-granularity.json")
 
 
 if __name__ == "__main__":

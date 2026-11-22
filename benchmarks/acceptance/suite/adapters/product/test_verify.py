@@ -1394,5 +1394,105 @@ class ProductAdapterTests(unittest.TestCase):
             self.assertFalse((root / "rollback").exists())
 
 
+    def test_tree_sha256_ignores_run_epoch_and_wal_checkpoint_but_detects_chunk_graph_or_auth_mutation(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            db_dir = data / "stores" / ("2" * 48)
+            db_dir.mkdir(parents=True)
+            verify.write_json(data / "storage.json", {"format": "ownward.sqlite-storage/v1", "id": "2" * 48})
+            db_path = db_dir / "ownward.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE store_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                    CREATE TABLE payloads(id TEXT PRIMARY KEY, content_bytes INTEGER NOT NULL, details_bytes INTEGER NOT NULL, digest TEXT NOT NULL);
+                    CREATE TABLE content_chunks(payload TEXT NOT NULL, part INTEGER NOT NULL, ordinal INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(payload,part,ordinal));
+                    CREATE TABLE assets(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, deleted INTEGER NOT NULL);
+                    CREATE TABLE access_principals(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, credential TEXT NOT NULL, permissions INTEGER NOT NULL);
+                    CREATE TABLE generations(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, space TEXT NOT NULL, state TEXT NOT NULL);
+                    CREATE TABLE derived_state(singleton INTEGER PRIMARY KEY, generation TEXT NOT NULL, epoch INTEGER NOT NULL);
+                    CREATE TABLE organizations(id INTEGER PRIMARY KEY AUTOINCREMENT, gen_id INTEGER NOT NULL, asset TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, state TEXT NOT NULL, status TEXT NOT NULL, work_id TEXT NOT NULL, expected INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE graph_links(organization INTEGER NOT NULL, ordinal INTEGER NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, type TEXT NOT NULL, grounded INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(organization,ordinal));
+                    INSERT INTO store_meta VALUES('business_write_seq', 1), ('write_seq', 1), ('run_epoch', 1);
+                    INSERT INTO payloads VALUES('p1', 5, 2, 'fixed_digest');
+                    INSERT INTO content_chunks VALUES('p1', 0, 0, X'68656c6c6f'), ('p1', 1, 0, X'7b7d');
+                    INSERT INTO assets VALUES('a1', 1, 't0', 't0', 'general', 'p1', 0);
+                    INSERT INTO access_principals VALUES('owner', 1, 'cred1', 7);
+                    INSERT INTO generations(id, space, state) VALUES('g1', 'sp1', 'active');
+                    INSERT INTO derived_state VALUES(1, 'g1', 1);
+                    INSERT INTO organizations(id, gen_id, asset, revision, snapshot, state, status, work_id, expected) VALUES(1, 1, 'a1', 1, 'sn1', 'active', 'ready', 'w1', 0);
+                    INSERT INTO graph_links VALUES(1, 0, 'a1', 'a2', 'supports', 1, X'7b2263223a317d');
+                    """
+                )
+                conn.commit()
+                before = verify._tree_sha256(data)
+                # Simulate read-only CLI open/close advancing run_epoch + write_seq + WAL checkpoint
+                conn.execute("UPDATE store_meta SET value = value + 1 WHERE key IN ('run_epoch', 'write_seq')")
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            self.assertEqual(before, verify._tree_sha256(data))
+
+            # Tamper ONLY content_chunks bytes while keeping payloads.digest unchanged -> MUST change digest!
+            conn2 = sqlite3.connect(str(db_path))
+            try:
+                conn2.execute("UPDATE content_chunks SET bytes = X'776f726c64' WHERE payload='p1' AND part=0")
+                conn2.commit()
+                tampered_chunk = verify._tree_sha256(data)
+                self.assertNotEqual(before, tampered_chunk)
+                conn2.execute("UPDATE content_chunks SET bytes = X'68656c6c6f' WHERE payload='p1' AND part=0")
+                # Tamper graph_links -> MUST change digest!
+                conn2.execute("UPDATE graph_links SET type = 'contradicts' WHERE organization=1")
+                conn2.commit()
+                tampered_graph = verify._tree_sha256(data)
+                self.assertNotEqual(before, tampered_graph)
+                conn2.execute("UPDATE graph_links SET type = 'supports' WHERE organization=1")
+                # Tamper access_principals permissions -> MUST change digest!
+                conn2.execute("UPDATE access_principals SET permissions = 0 WHERE id='owner'")
+                conn2.commit()
+                tampered_auth = verify._tree_sha256(data)
+                self.assertNotEqual(before, tampered_auth)
+                conn2.execute("UPDATE access_principals SET permissions = 7 WHERE id='owner'")
+                # Add lexical postings and verify deleting postings changes logical digest!
+                conn2.execute("CREATE TABLE postings(term BLOB NOT NULL, payload INTEGER NOT NULL, frequency INTEGER NOT NULL, PRIMARY KEY(term,payload))")
+                conn2.execute("INSERT INTO postings VALUES(X'6162', 1, 2)")
+                conn2.commit()
+                with_postings = verify._tree_sha256(data)
+                conn2.execute("DELETE FROM postings")
+                conn2.commit()
+                without_postings = verify._tree_sha256(data)
+                self.assertNotEqual(with_postings, without_postings)
+            finally:
+                conn2.close()
+
+    def test_ownward_runtime_isolates_synthetic_host_account_and_cleans_up_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            synthetic_host = root / "synthetic-host"
+            synthetic_host.mkdir(parents=True)
+            inherited_env = {
+                **os.environ,
+                "USERPROFILE": str(synthetic_host),
+                "HOME": str(synthetic_host),
+                "APPDATA": str(synthetic_host / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(synthetic_host / "AppData" / "Local"),
+            }
+            inherited_env.pop(verify.support.ISOLATED_ACCOUNT_ENV_VAR, None)
+            deployment_parent = root / "isolated-run"
+            data_dir = deployment_parent / "data"
+            rt = verify.support.OwnwardRuntime(root / "missing-ownward.exe", data_dir, inherited_env, startup_seconds=1)
+            eff_env = rt._prepare_runtime_environment()
+            vault_roots = verify.support._candidate_vault_roots(eff_env)
+            self.assertTrue(all(v.resolve().is_relative_to(deployment_parent.resolve()) for v in vault_roots))
+            self.assertTrue(all(not v.resolve().is_relative_to(synthetic_host.resolve()) for v in vault_roots))
+            rt.close()
+            leftover = [p for p in deployment_parent.glob(".ownward-runtime-account-*")]
+            self.assertEqual([], leftover)
+            self.assertEqual([], list(synthetic_host.iterdir()))
+
 if __name__ == "__main__":
     unittest.main()

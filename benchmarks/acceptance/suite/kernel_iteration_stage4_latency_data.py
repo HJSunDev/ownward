@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 import kernel_iteration_evidence as evidence
@@ -236,16 +238,177 @@ def _validate_receipt(
     _require(receipt.get("formal_state_sha256_before") == receipt.get("formal_state_sha256_after") == current_state, "检索时延准备后正式 state 漂移")
 
 
+def _sqlite_logical_sha256(db_path: Path) -> str:
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN DEFERRED")
+        tables = {
+            str(row[0])
+            for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        quick = [str(r[0]) for r in cur.execute("PRAGMA quick_check")]
+        if quick != ["ok"]:
+            raise RuntimeError(f"SQLite quick_check failed for {db_path}: {quick}")
+
+        def _blob_hex(val: Any) -> str:
+            if val is None:
+                return ""
+            if isinstance(val, (bytes, bytearray, memoryview)):
+                return hashlib.sha256(bytes(val)).hexdigest()
+            return str(val)
+
+        def _dump_table(name: str, *, where: str = "", exclude_cols: set[str] | None = None) -> list[list[Any]]:
+            if name not in tables:
+                return []
+            cols = [
+                str(r[1])
+                for r in cur.execute(f"PRAGMA table_info({name})")
+                if not exclude_cols or str(r[1]) not in exclude_cols
+            ]
+            if not cols:
+                return []
+            col_expr = ", ".join(cols)
+            order_expr = ", ".join(str(i + 1) for i in range(len(cols)))
+            clause = f" WHERE {where}" if where else ""
+            rows_out: list[list[Any]] = []
+            for row in cur.execute(f"SELECT {col_expr} FROM {name}{clause} ORDER BY {order_expr}"):
+                rows_out.append([
+                    _blob_hex(v) if isinstance(v, (bytes, bytearray, memoryview)) else v
+                    for v in row
+                ])
+            return rows_out
+
+        snapshot: dict[str, Any] = {
+            "store_meta": _dump_table("store_meta", where="key NOT IN ('write_seq', 'run_epoch')"),
+            "store_compat": _dump_table("store_compat"),
+            "payloads": _dump_table("payloads"),
+            "content_chunks": _dump_table("content_chunks"),
+            "explicit_links": _dump_table("explicit_links"),
+            "assets": _dump_table("assets"),
+            "asset_originals": _dump_table("asset_originals"),
+            "source_epochs": _dump_table("source_epochs"),
+            "control_records": _dump_table("control_records"),
+            "access_header": _dump_table("access_header"),
+            "access_principals": _dump_table("access_principals"),
+            "authority_header": _dump_table("authority_header"),
+            "authority_items": _dump_table("authority_items"),
+            "semantic_jobs": _dump_table("semantic_jobs"),
+            "owner_drafts": _dump_table("owner_drafts"),
+            "owner_draft_grants": _dump_table("owner_draft_grants"),
+            "forget_operations": _dump_table("forget_operations"),
+            "forget_targets": _dump_table("forget_targets"),
+            "lexical_documents": _dump_table("lexical_documents"),
+            "lexical_payload_ids": _dump_table("lexical_payload_ids"),
+            "lexical_contexts": _dump_table("lexical_contexts"),
+            "lexical_stats": _dump_table("lexical_stats"),
+            "postings": _dump_table("postings"),
+            "derived_state": _dump_table("derived_state"),
+            "generations": _dump_table("generations", where="state='active'"),
+        }
+        if {"organizations", "generations"} <= tables:
+            active_org_ids = [
+                int(oid)
+                for (oid,) in cur.execute(
+                    "SELECT o.id FROM organizations o JOIN generations g ON g.seq = o.gen_id "
+                    "WHERE o.state='active' AND g.state='active' ORDER BY o.asset"
+                )
+            ]
+            snapshot["organizations"] = [
+                [str(gid), str(asset), int(rev), str(snap), str(status), str(wid), int(exp)]
+                for gid, asset, rev, snap, status, wid, exp in cur.execute(
+                    "SELECT g.id, o.asset, o.revision, o.snapshot, o.status, o.work_id, o.expected "
+                    "FROM organizations o JOIN generations g ON g.seq = o.gen_id "
+                    "WHERE o.state='active' AND g.state='active' ORDER BY g.id, o.asset"
+                )
+            ]
+            if active_org_ids:
+                in_list = ",".join(str(oid) for oid in active_org_ids)
+                for child_tbl, fk_col in (
+                    ("organization_headers", "organization"),
+                    ("organization_chunks", "organization"),
+                    ("organization_contexts", "organization"),
+                    ("dependencies", "organization"),
+                    ("graph_links", "organization"),
+                    ("graph_explicit", "organization"),
+                    ("graph_units", "organization"),
+                    ("graph_names", "organization"),
+                    ("vectors", "organization"),
+                ):
+                    if child_tbl in tables:
+                        snapshot[child_tbl] = _dump_table(child_tbl, where=f"{fk_col} IN ({in_list})")
+            else:
+                for child_tbl in (
+                    "organization_headers", "organization_chunks", "organization_contexts",
+                    "dependencies", "graph_links", "graph_explicit", "graph_units", "graph_names", "vectors",
+                ):
+                    snapshot[child_tbl] = []
+        raw_encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw_encoded).hexdigest()
+    finally:
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:
+            pass
+        conn.close()
+
 def _tree_sha256(root: Path) -> str:
     _require(root.is_dir(), f"检索时延数据目录不存在: {root}")
     manifest = []
     for path in sorted(root.rglob("*")):
-        if path.is_file() and not path.is_symlink() and path.name != ".ownward.lock":
-            manifest.append({"path": path.relative_to(root).as_posix(), "size": path.stat().st_size, "sha256": evidence.file_sha256(path)})
+        if not path.is_file() or path.is_symlink() or path.name in (".ownward.lock", "ownward.sqlite-wal", "ownward.sqlite-shm"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.name == "ownward.sqlite":
+            manifest.append({"path": rel, "logical_sqlite_sha256": _sqlite_logical_sha256(path)})
+        else:
+            manifest.append({"path": rel, "size": path.stat().st_size, "sha256": evidence.file_sha256(path)})
     return evidence.canonical_sha256(manifest)
 
 
 def _materialized_authority_sha256(root: Path) -> str:
+    storage_ptr = root / "storage.json"
+    if storage_ptr.is_file():
+        ptr = _load_json(storage_ptr)
+        store_id = str(ptr.get("id", "")).strip()
+        db_path = root / "stores" / store_id / "ownward.sqlite"
+        _require(db_path.is_file(), f"检索时延 SQLite 存储不存在: {db_path}")
+        conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+        try:
+            cur = conn.cursor()
+            rows = list(cur.execute(
+                "SELECT id, revision, kind, payload FROM assets WHERE deleted = 0 ORDER BY id"
+            ))
+            values = []
+            for _aid, rev, kind, payload_id in rows:
+                content_bytes = b"".join(
+                    bytes(b) for (b,) in cur.execute(
+                        "SELECT bytes FROM content_chunks WHERE payload=? AND part=0 ORDER BY ordinal",
+                        (payload_id,),
+                    )
+                )
+                details_bytes = b"".join(
+                    bytes(b) for (b,) in cur.execute(
+                        "SELECT bytes FROM content_chunks WHERE payload=? AND part=1 ORDER BY ordinal",
+                        (payload_id,),
+                    )
+                )
+                details = json.loads(details_bytes.decode("utf-8")) if details_bytes else {}
+                source = details.get("source")
+                _require(isinstance(source, dict), "检索时延权威事实缺少来源")
+                values.append({
+                    "kind": kind,
+                    "content": content_bytes.decode("utf-8"),
+                    "contexts": details.get("contexts") or [],
+                    "source": {"actor": source.get("actor"), "ref": source.get("ref")},
+                    "revision": int(rev),
+                })
+            values.sort(key=lambda item: str(item["source"].get("ref") or ""))
+            return evidence.canonical_sha256(values)
+        finally:
+            conn.close()
+
     path = root / "assets" / "information.jsonl"
     _require(path.is_file(), f"检索时延权威日志不存在: {path}")
     values = []

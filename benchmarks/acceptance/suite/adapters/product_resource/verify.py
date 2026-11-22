@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -26,7 +27,7 @@ SUITE = Path(__file__).resolve().parents[2]
 if str(SUITE) not in sys.path:
     sys.path.insert(0, str(SUITE))
 
-from benchmarks.support.ownward_mcp import OwnwardRuntime  # noqa: E402
+from benchmarks.support.ownward_mcp import OwnwardRuntime, isolated_account_environment  # noqa: E402
 import resource_environment  # noqa: E402
 
 
@@ -34,6 +35,16 @@ REPORT_SCHEMA = "ownward.delivery-resource-report/v1"
 THRESHOLDS_SCHEMA = "ownward.delivery-resource-thresholds/v1"
 RELEASE_SCHEMA = "ownward.release-bundle/v2"
 EMBEDDING_SCHEMA = "ownward.embedding-bundle/v3"
+
+PRODUCTION_STORAGE_GENERATOR_VERSION = "ownward.production-storage-generator/v1"
+REALISTIC_20K_RAW_ASSET_BYTES = 216_940_560
+REALISTIC_20K_VECTOR_BYTES = 40_960_000
+REALISTIC_20K_LOGICAL_SHA256 = "8a3a8fb57ed6d29d2aa3f9a7c621b5fc67df44c7162109c3b70d0c01541bd2d8"
+REALISTIC_20K_IMPORT_SHA256_BY_SPACE = {
+    "emb_3ea351940b656cd8366a5581c2758852": "32fbc5a914015caaded91c4205717d3ed2fb3c3b8dc881938255cb3aaa1a9cfb",
+}
+CALIBRATED_DERIVED_STORAGE_RATIO_MAX = 0.80
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def require(condition: bool, message: str) -> None:
@@ -109,7 +120,7 @@ def validate_release(package: Path, candidate: str) -> tuple[Path, dict[str, Any
     require(release.get("embedding_space") == embedding.get("space", {}).get("id"), "release vector space binding changed")
     require(release.get("embedding_legal_materials") == embedding.get("legal", {}).get("legal_materials_id"), "release legal-material binding changed")
     require(embedding.get("model", {}).get("sha256") == "6fa0c02a9c302be6f977521d399b4de3a46310a4f2621ee0063747881b673f67", "release contains another embedding model")
-    require(embedding.get("runtime", {}).get("source_archive_sha256") == "6c938f6d79aac96cb90fda673aade20cff9b1b6c1e97de04f4d5d60bca107082", "release contains another embedding runtime")
+    require(embedding.get("runtime", {}).get("source_archive_sha256") == "2e3b3f6493af16a1c5eba8408fb678ad246c8585d88b1dbaa9d245ee1c2e53e8", "release contains another embedding runtime")
     embedding_root = package / "bin" / "embedding"
     bound_files = {
         str(embedding["model"]["path"]): str(embedding["model"]["sha256"]),
@@ -345,6 +356,211 @@ def check(name: str, passed: bool, **values: Any) -> dict[str, Any]:
     return {"name": name, "passed": bool(passed), **values}
 
 
+def expected_composition_identities() -> tuple[str, str]:
+    comp = load(REPOSITORY / "manifests" / "compositions" / "v1" / "current-collaborative.json")
+    comp_id = str(comp.get("identity", "")).strip()
+    kernel_id = ""
+    for item in comp.get("components", []):
+        if isinstance(item, dict) and item.get("role") == "kernel":
+            kernel_id = str(item.get("identity", "")).strip()
+            break
+    require(HEX64_RE.fullmatch(comp_id) is not None and HEX64_RE.fullmatch(kernel_id) is not None, "sealed composition or kernel identity is invalid")
+    return comp_id, kernel_id
+
+
+def validate_production_storage_report(
+    performance: dict[str, Any],
+    *,
+    candidate: str,
+    binary_digest: str,
+    thresholds_path: Path,
+    thresholds: dict[str, Any],
+    expected_thresholds_path: Path | None = None,
+    expected_embedding_space: str | None = None,
+    expected_composition: str | None = None,
+    expected_kernel_generation: str | None = None,
+) -> None:
+    if expected_thresholds_path is not None:
+        require(
+            thresholds_path.resolve() == expected_thresholds_path.resolve(),
+            "delivery resource thresholds must use the pinned product_resource thresholds.json",
+        )
+    limit_ratio_max = thresholds.get("limits", {}).get("derived_storage_over_raw_plus_vectors_ratio_max")
+    require(
+        isinstance(limit_ratio_max, (int, float))
+        and math.isclose(float(limit_ratio_max), CALIBRATED_DERIVED_STORAGE_RATIO_MAX, rel_tol=0.0, abs_tol=1e-9),
+        "delivery derived-storage ratio limit diverged from calibrated 20k realistic baseline (0.80)",
+    )
+    require(
+        performance.get("schema") == "ownward.production-storage-report/v1",
+        "production storage report has an unexpected schema",
+    )
+    require(
+        performance.get("candidate") == candidate
+        and performance.get("release_binary_version") == candidate
+        and performance.get("release_binary_sha256") == binary_digest,
+        "production performance report belongs to another candidate or binary",
+    )
+    require(
+        performance.get("thresholds_sha256") == sha256(thresholds_path),
+        "production storage report was not measured against the pinned thresholds.json",
+    )
+    workload = thresholds["workload"]
+    expected_profile = workload.get("production_workload_profile", "realistic")
+    require(
+        performance.get("mode") == "gate"
+        and expected_profile == "realistic"
+        and performance.get("workload_profile") == expected_profile,
+        "production storage report must be generated in formal gate mode with the realistic workload",
+    )
+    require(
+        performance.get("generator_version") == PRODUCTION_STORAGE_GENERATOR_VERSION,
+        "production storage report is missing or mismatched on generator_version",
+    )
+    require(
+        performance.get("sqlite_format") == 1
+        and performance.get("derived_layout") == 1
+        and performance.get("derived_schema") == "ownward.derived/v5",
+        "production storage report did not measure first-version SQLite format 1 / derived layout 1 / derived_schema v5",
+    )
+    active_comp = performance.get("active_composition")
+    active_kern = performance.get("active_kernel_generation")
+    require(
+        isinstance(active_comp, str) and HEX64_RE.fullmatch(active_comp) is not None
+        and isinstance(active_kern, str) and HEX64_RE.fullmatch(active_kern) is not None,
+        "production storage report is missing active composition or kernel generation from SQLite authority_header",
+    )
+    if expected_composition is not None:
+        require(
+            active_comp == expected_composition,
+            "production storage report active_composition does not match sealed composition manifest",
+        )
+    if expected_kernel_generation is not None:
+        require(
+            active_kern == expected_kernel_generation,
+            "production storage report active_kernel_generation does not match sealed kernel generation",
+        )
+
+    report_space = performance.get("embedding_space")
+    require(
+        isinstance(report_space, str) and len(report_space.strip()) > 0,
+        "production storage report is missing active embedding_space",
+    )
+    if expected_embedding_space is not None:
+        require(
+            report_space == expected_embedding_space,
+            "production storage report embedding_space does not match candidate release bundle",
+        )
+
+    scale = workload["production_scale"]
+    dimensions = workload["production_dimensions"]
+    require(
+        scale == 20000 and dimensions == 512
+        and performance.get("scale") == scale and performance.get("dimensions") == dimensions,
+        "production storage workload does not use the frozen 20k scale and 512 vector dimensions",
+    )
+    require(
+        performance.get("logical_input_sha256") == REALISTIC_20K_LOGICAL_SHA256,
+        "production storage report logical_input_sha256 does not match the frozen 20k realistic corpus",
+    )
+    import_sha = performance.get("import_fixture_sha256")
+    require(
+        isinstance(import_sha, str)
+        and HEX64_RE.fullmatch(import_sha) is not None
+        and import_sha != REALISTIC_20K_LOGICAL_SHA256,
+        "production storage report import_fixture_sha256 is missing or invalid",
+    )
+    if report_space in REALISTIC_20K_IMPORT_SHA256_BY_SPACE:
+        require(
+            import_sha == REALISTIC_20K_IMPORT_SHA256_BY_SPACE[report_space],
+            "production storage report import_fixture_sha256 does not match expected space-bound fixture digest",
+        )
+
+    breakdown = performance.get("breakdown")
+    require(isinstance(breakdown, dict), "production storage report is missing measured breakdown")
+    expected_full_blocks = scale // 992
+    expected_tail_members = scale % 992
+    expected_blocks = expected_full_blocks + (1 if expected_tail_members > 0 else 0)
+    expected_per_level_pages = expected_full_blocks * 16 + (expected_tail_members + 61) // 62
+    expected_filter_pages = 2 * expected_per_level_pages
+    require(
+        breakdown.get("live_asset_count") == scale
+        and breakdown.get("active_organization_count") == scale
+        and breakdown.get("vector_count") == scale
+        and breakdown.get("packed_member_count") == scale
+        and breakdown.get("vector_delta_count") == 0
+        and breakdown.get("vector_block_count") == expected_blocks
+        and breakdown.get("full_vector_block_count") == expected_full_blocks
+        and breakdown.get("tail_vector_block_members") == expected_tail_members
+        and breakdown.get("level0_filter_page_count") == expected_per_level_pages
+        and breakdown.get("level1_filter_page_count") == expected_per_level_pages
+        and breakdown.get("vector_filter_page_count") == expected_filter_pages
+        and isinstance(breakdown.get("vectors_btree_depth"), int)
+        and breakdown["vectors_btree_depth"] >= 3,
+        "production storage report breakdown record/vector/block/filter-page/btree-depth steady-state structure is incomplete or inconsistent",
+    )
+    raw_bytes = breakdown.get("raw_asset_bytes")
+    vec_bytes = breakdown.get("vector_bytes")
+    require(
+        raw_bytes == REALISTIC_20K_RAW_ASSET_BYTES and vec_bytes == REALISTIC_20K_VECTOR_BYTES,
+        "production storage report breakdown raw_asset_bytes or vector_bytes diverged from frozen 20k realistic workload",
+    )
+    page_size = breakdown.get("page_size")
+    page_count = breakdown.get("compacted_page_count")
+    compacted_bytes = breakdown.get("compacted_full_sqlite_bytes")
+    authority_bytes = breakdown.get("authority_backup_sqlite_bytes")
+    derived_bytes = breakdown.get("derived_storage_bytes")
+    aux_bytes = breakdown.get("auxiliary_non_sqlite_bytes")
+    require(
+        page_size == 16384
+        and isinstance(page_count, int) and page_count > 0
+        and compacted_bytes == page_size * page_count
+        and isinstance(authority_bytes, int) and 0 < authority_bytes < compacted_bytes
+        and derived_bytes == compacted_bytes - authority_bytes
+        and isinstance(aux_bytes, int) and aux_bytes >= 0,
+        "production storage report SQLite page/compaction/backup byte accounting is inconsistent",
+    )
+    require(breakdown.get("dbstat_available") is True, "production storage report must include SQLite dbstat accounting")
+    derived_objs = breakdown.get("derived_object_bytes")
+    require(
+        isinstance(derived_objs, dict)
+        and len(derived_objs) > 0
+        and all(isinstance(v, int) and v >= 0 for v in derived_objs.values())
+        and 0 < sum(derived_objs.values()) <= compacted_bytes,
+        "production storage report derived_object_bytes is missing or out of bounds",
+    )
+    overflow_objs = breakdown.get("overflow_pages_by_object") or {}
+    require(
+        isinstance(overflow_objs, dict)
+        and overflow_objs.get("vector_blocks", 0) == 0
+        and overflow_objs.get("vector_filter_pages", 0) == 0,
+        "production storage report detected overflow pages on fixed-width vector tables",
+    )
+
+    mib = 1024 * 1024
+    recomputed_ratio = derived_bytes / (raw_bytes + vec_bytes)
+    recomputed_storage_mib = (compacted_bytes + aux_bytes) / mib
+    recomputed_raw_mib = raw_bytes / mib
+    recomputed_vec_mib = vec_bytes / mib
+    recomputed_derived_mib = derived_bytes / mib
+    for field, expected in (
+        ("derived_storage_over_raw_plus_vectors_ratio", recomputed_ratio),
+        ("storage_mib_at_scale", recomputed_storage_mib),
+        ("raw_asset_mib", recomputed_raw_mib),
+        ("vector_mib", recomputed_vec_mib),
+        ("derived_storage_mib", recomputed_derived_mib),
+    ):
+        actual_val = performance.get(field)
+        require(
+            isinstance(actual_val, (int, float)) and math.isclose(float(actual_val), expected, rel_tol=0.0, abs_tol=1e-9),
+            f"production storage report {field} disagrees with breakdown recomputation ({actual_val} != {expected})",
+        )
+    require(
+        performance.get("passed") is True and recomputed_ratio <= limit_ratio_max,
+        f"production storage report failed its gate checks (derived_ratio={recomputed_ratio:.6f}, limit={limit_ratio_max})",
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", type=Path, required=True)
@@ -374,35 +590,41 @@ def main() -> None:
 
     thresholds = load(thresholds_path)
     require(thresholds.get("schema") == THRESHOLDS_SCHEMA, "delivery resource thresholds have an unexpected schema")
-    for relative, digest_key in (("embedding_resource_report", "embedding_resource_report_sha256"), ("product_thresholds", "product_thresholds_sha256")):
-        basis_path = REPOSITORY / str(thresholds["basis"][relative])
-        require(
-            basis_path.is_file() and canonical_json_sha256(basis_path) == thresholds["basis"][digest_key],
-            f"delivery threshold basis changed: {relative}",
-        )
+    basis_path = REPOSITORY / str(thresholds["basis"]["embedding_resource_report"])
+    require(
+        basis_path.is_file() and canonical_json_sha256(basis_path) == thresholds["basis"]["embedding_resource_report_sha256"],
+        "delivery threshold basis changed: embedding_resource_report",
+    )
     limits = thresholds["limits"]
     workload = thresholds["workload"]
 
     binary, embedding, package_files = validate_release(package, candidate)
     binary_digest = sha256(binary)
+    expected_comp, expected_kern = expected_composition_identities()
     installed_bytes = sum(int(item["bytes"]) for item in package_files.values()) + (package / "manifest.json").stat().st_size
     performance = load(performance_path)
-    require(
-        performance.get("schema") == "ownward.production-storage-report/v1"
-        and performance.get("passed") is True
-        and performance.get("candidate") == candidate
-        and performance.get("release_binary_version") == candidate
-        and performance.get("release_binary_sha256") == binary_digest,
-        "production performance report belongs to another candidate or binary",
+    validate_production_storage_report(
+        performance,
+        candidate=candidate,
+        binary_digest=binary_digest,
+        thresholds_path=thresholds_path,
+        thresholds=thresholds,
+        expected_thresholds_path=Path(__file__).with_name("thresholds.json").resolve(),
+        expected_embedding_space=str(embedding["space"]["id"]),
+        expected_composition=expected_comp,
+        expected_kernel_generation=expected_kern,
     )
-    require(performance.get("scale") == workload["production_scale"] and performance.get("dimensions") == workload["production_dimensions"], "production storage workload does not use the frozen scale and vector dimensions")
 
-    environment = dict(os.environ)
-    cold_ms, cold_samples = run_cold_samples(binary, workspace, environment, int(workload["cold_start_samples"]))
-    warm, warm_samples = run_warm_workload(
-        binary, workspace, environment,
-        int(workload["warm_query_samples"]), int(workload["document_samples"]), int(workload["idle_observation_seconds"]),
-    )
+    account_env_root = evidence_dir / ".isolated-account"
+    environment = isolated_account_environment(os.environ, account_env_root)
+    try:
+        cold_ms, cold_samples = run_cold_samples(binary, workspace, environment, int(workload["cold_start_samples"]))
+        warm, warm_samples = run_warm_workload(
+            binary, workspace, environment,
+            int(workload["warm_query_samples"]), int(workload["document_samples"]), int(workload["idle_observation_seconds"]),
+        )
+    finally:
+        shutil.rmtree(account_env_root, ignore_errors=True)
 
     package_evidence = {
         "schema": "ownward.release-package-evidence/v2",

@@ -36,7 +36,7 @@
     },
     {
       "path": "benchmarks/acceptance/suite/materials/optimization/v1/direction-organization-granularity.json",
-      "sha256": "78f1a911c606bd575ab72f00dec8d65d38ee88aa5e6643e7ee6756b20eda4ea2"
+      "sha256": "6ccd346e82ccc0a4dd2e96def405cbd56abe0818d35be800b3f6ab674a2c0683"
     },
     {
       "path": "benchmarks/acceptance/suite/materials/optimization/v1/direction-semantic-representation.json",
@@ -44,7 +44,7 @@
     },
     {
       "path": "benchmarks/acceptance/suite/materials/optimization/v1/direction-budget-selection.json",
-      "sha256": "1b00ede752ea5a40d615a4de15edaca7b342530534f516c53b25223e9b760420"
+      "sha256": "f0c77b0befc8a3de902d16616ead1bdd9fd778c83d50c0f2fdc471cbb8eb35d2"
     },
     {
       "path": "benchmarks/acceptance/suite/materials/optimization/v1/direction-storage-deposition.json",

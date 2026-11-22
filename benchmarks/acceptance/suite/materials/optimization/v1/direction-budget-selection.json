@@ -50,7 +50,7 @@
       "selection_policy_identity_rate_min": 1.0,
       "consumer_retrieval_p95_ms_max": 600.0,
       "consumer_retrieval_limit_source": "benchmarks/acceptance/suite/adapters/product_resource/thresholds.json#limits.warm_query_p95_ms_max",
-      "consumer_retrieval_limit_source_sha256": "18887027da298676b955d687571712beea571ead0a4995cf514a4bf432f60026",
+      "consumer_retrieval_limit_source_sha256": "6eb6ed91fbf3d4bd2225fcec86ec030b3d29bc76065b8ffd35d047ffe41d7f90",
       "direction_view_max_seconds": 180,
       "direction_validation_max_seconds": 600,
       "protected_regression_allowed": false

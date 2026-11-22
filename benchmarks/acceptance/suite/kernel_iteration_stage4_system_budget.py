@@ -75,14 +75,14 @@ def run(
     materials = real_scale.load_materials(suite_root)
     source_root = Path(preparation["subject_roots"]["candidate"]).resolve()
     target_ids = preparation["target_asset_ids"]["candidate"]
-    source_before = real_scale._data_identities(source_root, materials)
+    source_before = _data_identities(source_root, materials)
     _require(source_before == preparation["prepared_data_sha256"]["candidate"], "系统线程预算源 prepared data 在测量前漂移")
     candidate_preparation = _prepare_candidate_data(
         output_root / "preparation.json", persistent_root.resolve(), source_root, binary,
         runtime, materials, candidate, preparation, state_path, resume=resume,
     )
     root = Path(candidate_preparation["candidate_root"])
-    before = real_scale._data_identities(root, materials)
+    before = _data_identities(root, materials)
     _require(before == candidate_preparation["prepared_data_sha256"], "系统线程预算候选 prepared data 在测量前漂移")
 
     samples: list[dict[str, Any]] = []
@@ -90,9 +90,9 @@ def run(
         samples.extend(real_scale._run_round(
             "candidate", binary, runtime, root, materials, target_ids, contract["schedule"],
         ))
-    after = real_scale._data_identities(root, materials)
+    after = _data_identities(root, materials)
     _require(before == after, "系统线程预算只读测量改写了 prepared data")
-    source_after = real_scale._data_identities(source_root, materials)
+    source_after = _data_identities(source_root, materials)
     _require(source_before == source_after, "系统线程预算测量改写了源 prepared data")
     state_after = evidence.file_sha256(state_path)
     _require(state_after == state_before, "系统线程预算测量改写了正式 state")
@@ -163,7 +163,7 @@ def _prepare_candidate_data(
         _validate_identity(value, "ownward.kernel-iteration-stage4-system-budget-preparation/v1", "系统线程预算候选准备")
         _require(value.get("candidate_subject_identity") == candidate["subject_identity"], "系统线程预算候选 prepared data 身份错绑")
         _require(value.get("source_preparation_identity") == source_preparation["identity"], "系统线程预算源 prepared data 身份错绑")
-        _require(value.get("prepared_data_sha256") == real_scale._data_identities(candidate_root, materials), "系统线程预算候选 prepared data 漂移")
+        _require(value.get("prepared_data_sha256") == _data_identities(candidate_root, materials), "系统线程预算候选 prepared data 漂移")
         _require(value.get("formal_state_sha256_before") == value.get("formal_state_sha256_after") == evidence.file_sha256(state_path), "系统线程预算候选准备恢复时正式 state 漂移")
         return value
     _require(not receipt_path.exists() and not candidate_root.exists(), "系统线程预算候选 prepared data 现场不完整；禁止覆盖")
@@ -202,7 +202,7 @@ def _prepare_candidate_data(
         "reuse_method": "byte-exact-authority-and-derived-clone-with-authority-owned-control-reinitialization",
         "source_payload_sha256": source_payload,
         "candidate_payload_sha256": _payload_identities(candidate_root, materials),
-        "prepared_data_sha256": real_scale._data_identities(candidate_root, materials),
+        "prepared_data_sha256": _data_identities(candidate_root, materials),
         "formal_state_sha256_before": state_before,
         "formal_state_sha256_after": state_after,
         "product_initializations": len(materials["cases"]),
@@ -215,10 +215,38 @@ def _prepare_candidate_data(
     return value
 
 
+def _data_identities(root: Path, materials: dict[str, Any]) -> dict[str, str]:
+    import kernel_iteration_stage4_latency_data as latency_data
+    out: dict[str, str] = {}
+    for case in materials["cases"]:
+        case_id = str(case["case_id"])
+        data_dir = root / case_id / "ownward-data"
+        if (data_dir / "storage.json").is_file():
+            out[case_id] = latency_data._tree_sha256(data_dir)
+        else:
+            out[case_id] = real_scale._tree_sha256(data_dir)
+    return out
+
+
 def _payload_identities(root: Path, materials: dict[str, Any]) -> dict[str, str]:
     result: dict[str, str] = {}
     for case in materials["cases"]:
         data_dir = root / str(case["case_id"]) / "ownward-data"
+        storage_ptr = data_dir / "storage.json"
+        if storage_ptr.is_file():
+            ptr = json.loads(storage_ptr.read_text(encoding="utf-8"))
+            store_id = str(ptr.get("id", "")).strip()
+            db_path = data_dir / "stores" / store_id / "ownward.sqlite"
+            marker_path = data_dir / "assets" / "manifest.json"
+            _require(db_path.is_file() and marker_path.is_file(), "系统线程预算 SQLite prepared payload 缺失")
+            import kernel_iteration_stage4_latency_data as latency_data
+            entries = [
+                {"path": "storage.json", "size": storage_ptr.stat().st_size, "sha256": evidence.file_sha256(storage_ptr)},
+                {"path": "assets/manifest.json", "size": marker_path.stat().st_size, "sha256": evidence.file_sha256(marker_path)},
+                {"path": f"stores/{store_id}/ownward.sqlite", "logical_sqlite_sha256": latency_data._sqlite_logical_sha256(db_path)},
+            ]
+            result[str(case["case_id"])] = evidence.canonical_sha256(entries)
+            continue
         entries = []
         for relative in (Path("assets") / "information.jsonl", Path("assets") / "manifest.json", Path("state") / "organization.binlog"):
             path = data_dir / relative

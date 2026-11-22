@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import frozen_inputs
 import kernel_iteration_evidence as evidence
 
 
@@ -30,6 +31,8 @@ def load_audit_contract(repository: Path) -> dict[str, Any]:
     criteria = value.get("criteria")
     _require(isinstance(criteria, dict) and set(criteria) == {"request_boundary", "included_work", "delivery_contract", "load_shape", "statistics", "ownership"}, "同尺审计判据不完整")
     authorities = _mapping(value, "authorities")
+    live_thresholds = _load_json((repository / "benchmarks/acceptance/suite/adapters/product_resource/thresholds.json").resolve())
+    _require(float(_mapping(live_thresholds, "limits").get("warm_query_p95_ms_max", -1)) == 600.0, "现行 warm_query_p95_ms_max 检索门槛漂移")
     for name, authority in authorities.items():
         _require(isinstance(authority, dict), f"同尺审计权威 {name} 无效")
         path = authority.get("path")
@@ -37,7 +40,10 @@ def load_audit_contract(repository: Path) -> dict[str, Any]:
         if isinstance(path, str) and isinstance(digest, str):
             source = (repository / path).resolve()
             _require(source.is_relative_to(repository.resolve()) and source.is_file(), f"同尺审计权威 {name} 缺失")
-            _require(evidence.file_sha256(source) == digest, f"同尺审计权威 {name} 摘要漂移")
+            try:
+                frozen_inputs.read_text(repository, path, digest)
+            except ValueError as error:
+                raise ComparabilityError(f"同尺审计权威 {name} 摘要漂移") from error
     _require(float(_mapping(authorities, "consumer_retrieval_gate")["maximum_ms"]) == 600.0, "完整消费者检索门槛漂移")
     return value
 

@@ -4,11 +4,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 from typing import Any
@@ -17,10 +17,90 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[3]))
 sys.path.insert(0, str(HERE.parents[1]))
-from support.ownward_mcp import MCPError, OwnwardRuntime  # noqa: E402
+from support.ownward_mcp import MCPError, OwnwardRuntime, isolated_account_environment  # noqa: E402
 import process_control  # noqa: E402
 
 REPORT_SCHEMA = "ownward.core-baseline-report/v1"
+REQUIRED_BACKUP_TABLES = frozenset({
+    "store_compat",
+    "payloads",
+    "content_chunks",
+    "assets",
+    "explicit_links",
+    "authority_header",
+    "lexical_documents",
+    "lexical_payload_ids",
+    "postings",
+    "semantic_jobs",
+})
+ALLOWED_NONEMPTY_BACKUP_TABLES = frozenset({
+    "store_meta",
+    "store_compat",
+    "storage_migration",
+    "payloads",
+    "content_chunks",
+    "assets",
+    "asset_originals",
+    "explicit_links",
+    "authority_header",
+    "authority_items",
+    "control_records",
+    "access_header",
+    "access_principals",
+    "operation_receipts",
+    "source_epochs",
+    "reclaim_jobs",
+    "owner_drafts",
+    "owner_draft_grants",
+    "owner_draft_delegations",
+    "owner_draft_invitations",
+    "owner_draft_requests",
+    "owner_events",
+    "owner_event_access",
+    "owner_event_relation_changes",
+    "owner_operation_times",
+    "forget_operations",
+    "forget_targets",
+    "lexical_documents",
+    "lexical_payload_ids",
+    "lexical_contexts",
+    "lexical_stats",
+    "postings",
+    "semantic_jobs",
+    "staging_owners",
+    "reclaim_estimates",
+    "sqlite_sequence",
+})
+STRIPPED_DERIVED_TABLES = (
+    "vector_delta",
+    "vector_members",
+    "vector_filter_pages",
+    "vector_blocks",
+    "vectors",
+    "precomputed_vectors",
+    "organization_heads",
+    "organization_headers",
+    "organization_chunks",
+    "dependencies",
+    "organization_contexts",
+    "organization_publications",
+    "organization_current",
+    "graph_links",
+    "graph_explicit",
+    "graph_units",
+    "graph_names",
+    "navigation_cursors",
+    "organizations",
+    "derived_reclaim",
+    "controlled_copies",
+    "invalidation_jobs",
+    "derived_state",
+    "generations",
+    "organization_execution",
+    "rebuild_state",
+    "upgrade_sessions",
+    "upgrade_progress",
+)
 
 
 def require(condition: bool, message: str) -> None:
@@ -36,6 +116,11 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def canonical_sha256(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -49,9 +134,19 @@ def load_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def run_json(command: list[str], *, expected_success: bool = True, timeout: float = 180) -> tuple[dict[str, Any] | None, subprocess.CompletedProcess[str]]:
+def _isolated_account_environment(root: Path) -> dict[str, str]:
+    return isolated_account_environment(os.environ, root)
+
+
+def run_json(
+    command: list[str],
+    *,
+    expected_success: bool = True,
+    timeout: float = 180,
+    env: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, subprocess.CompletedProcess[str]]:
     try:
-        completed = process_control.run(command, cwd=Path.cwd(), timeout=timeout)
+        completed = process_control.run(command, cwd=Path.cwd(), timeout=timeout, env=env)
     except process_control.ProcessTimeout as error:
         raise RuntimeError("command exceeded its wall-clock budget and its process tree was stopped") from error
     if expected_success:
@@ -63,32 +158,263 @@ def run_json(command: list[str], *, expected_success: bool = True, timeout: floa
     return None, completed
 
 
-def tree_sha256(root: Path) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(value for value in root.rglob("*") if value.is_file()):
-        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(sha256(path).encode("ascii"))
-        digest.update(b"\n")
-    return digest.hexdigest()
-
-
-def generation_snapshot(state: Path) -> dict[str, Any]:
-    pointer_path = state / "current.json"
-    require(pointer_path.is_file(), "derived generation pointer is missing")
+def _resolve_active_sqlite(data: Path) -> tuple[str, Path]:
+    pointer_path = data / "storage.json"
+    marker_path = data / "assets" / "manifest.json"
+    require(pointer_path.is_file() and marker_path.is_file(), "SQLite deployment pointer or isolation marker is missing")
     pointer = load_json(pointer_path)
-    generation = str(pointer.get("generation", ""))
-    directory = state / "generations" / generation
-    manifest_path = directory / "manifest.json"
-    require(directory.is_dir() and manifest_path.is_file(), "active derived generation is incomplete")
-    return {
-        "pointer": pointer,
-        "pointer_sha256": sha256(pointer_path),
-        "manifest": load_json(manifest_path),
-        "manifest_sha256": sha256(manifest_path),
-        "state_tree_sha256": tree_sha256(state),
-        "generation_directories": sorted(path.name for path in (state / "generations").iterdir() if path.is_dir()),
-    }
+    marker = load_json(marker_path)
+    store_id = str(pointer.get("id", "")).strip()
+    require(
+        pointer.get("format") == "ownward.sqlite-storage/v1"
+        and marker.get("format") == "ownward.deployment-marker/active-v1"
+        and bool(store_id)
+        and marker.get("id") == store_id,
+        "SQLite deployment pointer and isolation marker are inconsistent",
+    )
+    db_path = data / "stores" / store_id / "ownward.sqlite"
+    require(db_path.is_file(), "active SQLite database file is missing")
+    return store_id, db_path
+
+
+def generation_snapshot(data: Path) -> dict[str, Any]:
+    store_id, db_path = _resolve_active_sqlite(data)
+    conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        state_row = cur.execute("SELECT generation, epoch FROM derived_state WHERE singleton=1").fetchone()
+        require(state_row is not None, "SQLite derived_state singleton is missing")
+        active_generation, epoch = str(state_row[0]), int(state_row[1])
+        gen_rows = list(cur.execute("SELECT seq, id, space, state FROM generations ORDER BY seq"))
+        active_matches = [row for row in gen_rows if str(row[1]) == active_generation and str(row[3]) == "active"]
+        require(len(active_matches) == 1, "active derived generation row is missing or not active")
+        active_seq, _, active_space, _ = active_matches[0]
+        org_rows = [
+            [str(asset), int(rev), str(snap), str(status)]
+            for asset, rev, snap, status in cur.execute(
+                "SELECT asset, revision, snapshot, status FROM organizations WHERE gen_id=? AND state='active' ORDER BY asset",
+                (int(active_seq),),
+            )
+        ]
+        reclaim_count = int(cur.execute("SELECT count(*) FROM derived_reclaim").fetchone()[0])
+        pointer = {"generation": active_generation, "epoch": epoch, "store_id": store_id}
+        manifest = {"generation": active_generation, "embedding_space": str(active_space)}
+        logical_state = {
+            "store_id": store_id,
+            "derived_state": [active_generation, epoch],
+            "generations": [[str(gid), str(space), str(st)] for _seq, gid, space, st in gen_rows],
+            "organizations": org_rows,
+            "reclaim_count": reclaim_count,
+        }
+        return {
+            "pointer": pointer,
+            "pointer_sha256": canonical_sha256({"generation": active_generation}),
+            "manifest": manifest,
+            "manifest_sha256": canonical_sha256(manifest),
+            "state_tree_sha256": canonical_sha256(logical_state),
+            "generation_directories": [str(gid) for _seq, gid, _space, _st in gen_rows],
+        }
+    finally:
+        conn.close()
+
+
+def authoritative_assets_from_db(db_path: Path) -> list[dict[str, Any]]:
+    conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        rows = list(cur.execute(
+            "SELECT a.id, a.revision, a.created, a.updated, a.kind, a.payload, "
+            "p.content_bytes, p.details_bytes, p.digest "
+            "FROM assets a JOIN payloads p ON p.id = a.payload "
+            "WHERE a.deleted = 0 ORDER BY a.id"
+        ))
+        items: list[dict[str, Any]] = []
+        for aid, rev, created, updated, kind, payload_id, expected_cb, expected_db, payload_digest in rows:
+            content_bytes = b"".join(
+                bytes(b) for (b,) in cur.execute(
+                    "SELECT bytes FROM content_chunks WHERE payload=? AND part=0 ORDER BY ordinal",
+                    (payload_id,),
+                )
+            )
+            details_bytes = b"".join(
+                bytes(b) for (b,) in cur.execute(
+                    "SELECT bytes FROM content_chunks WHERE payload=? AND part=1 ORDER BY ordinal",
+                    (payload_id,),
+                )
+            )
+            require(
+                len(content_bytes) == int(expected_cb) and len(details_bytes) == int(expected_db),
+                f"authoritative asset chunk byte count mismatch for {aid}",
+            )
+            links = [
+                {
+                    "ordinal": int(ord_),
+                    "target": str(tgt),
+                    "qualifies": int(qual),
+                    "start_rune": int(sr),
+                    "end_rune": int(er),
+                }
+                for ord_, tgt, qual, sr, er in cur.execute(
+                    "SELECT ordinal, target, qualifies, start_rune, end_rune FROM explicit_links WHERE payload=? ORDER BY ordinal",
+                    (payload_id,),
+                )
+            ]
+            items.append({
+                "id": str(aid),
+                "revision": int(rev),
+                "created": str(created),
+                "updated": str(updated),
+                "kind": str(kind),
+                "payload_digest": str(payload_digest),
+                "content_bytes": len(content_bytes),
+                "content_sha256": hashlib.sha256(content_bytes).hexdigest(),
+                "details_bytes": len(details_bytes),
+                "details_sha256": hashlib.sha256(details_bytes).hexdigest(),
+                "explicit_links": links,
+            })
+        return items
+    finally:
+        conn.close()
+
+
+def lexical_index_from_db(db_path: Path) -> dict[str, Any]:
+    conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        tables = {str(r[0]) for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        live_rows = list(cur.execute("SELECT id, payload FROM assets WHERE deleted = 0 ORDER BY id"))
+        reclaim_payloads: set[str] = set()
+        if "reclaim_jobs" in tables:
+            reclaim_payloads = {str(r[0]) for r in cur.execute("SELECT payload FROM reclaim_jobs")}
+        live_payloads = {str(payload_id) for _aid, payload_id in live_rows}
+        allowed_payloads = live_payloads | reclaim_payloads
+
+        for table in ("lexical_documents", "lexical_payload_ids"):
+            for (payload_val,) in cur.execute(f"SELECT payload FROM {table}"):
+                require(
+                    str(payload_val) in allowed_payloads,
+                    f"orphan {table} row not bound to live asset or pending reclaim: {payload_val}",
+                )
+        orphan_postings = int(
+            cur.execute(
+                "SELECT count(*) FROM postings p LEFT JOIN lexical_payload_ids i ON i.id = p.payload WHERE i.id IS NULL"
+            ).fetchone()[0]
+        )
+        require(orphan_postings == 0, f"orphan postings without lexical_payload_ids entry: {orphan_postings}")
+
+        documents: dict[str, Any] = {}
+        total_terms = 0
+        for aid_raw, payload_raw in live_rows:
+            aid = str(aid_raw)
+            payload_id = str(payload_raw)
+            doc_row = cur.execute(
+                "SELECT asset, length FROM lexical_documents WHERE payload=?",
+                (payload_id,),
+            ).fetchone()
+            require(
+                doc_row is not None and str(doc_row[0]) == aid and int(doc_row[1]) > 0,
+                f"lexical_documents missing or invalid length for asset {aid}: {doc_row}",
+            )
+            doc_len = int(doc_row[1])
+            pid_row = cur.execute(
+                "SELECT id FROM lexical_payload_ids WHERE payload=?",
+                (payload_id,),
+            ).fetchone()
+            require(pid_row is not None, f"lexical_payload_ids missing row for asset {aid}")
+            pid = int(pid_row[0])
+            post_rows = list(
+                cur.execute("SELECT term, frequency FROM postings WHERE payload=? ORDER BY term", (pid,))
+            )
+            actual_counts: dict[bytes, int] = {}
+            for term_blob, freq_val in post_rows:
+                term_bytes = bytes(term_blob)
+                freq = int(freq_val)
+                require(
+                    len(term_bytes) == 32 and freq > 0,
+                    f"invalid posting row for asset {aid}: term_len={len(term_bytes)} freq={freq}",
+                )
+                actual_counts[term_bytes] = freq
+            require(
+                len(actual_counts) > 0 and sum(actual_counts.values()) == doc_len,
+                f"per-asset lexical postings mismatch for asset {aid}: sum_freq={sum(actual_counts.values())} doc_length={doc_len}",
+            )
+            total_terms += doc_len
+            documents[aid] = {
+                "length": doc_len,
+                "postings": [[term.hex(), freq] for term, freq in sorted(actual_counts.items())],
+            }
+
+        if "lexical_stats" in tables:
+            stats_row = cur.execute("SELECT documents, terms FROM lexical_stats WHERE singleton=1").fetchone()
+            require(
+                stats_row is not None and int(stats_row[0]) == len(live_rows) and int(stats_row[1]) == total_terms,
+                f"lexical_stats mismatch: got {stats_row}, expected ({len(live_rows)}, {total_terms})",
+            )
+        return {
+            "document_count": len(live_rows),
+            "total_terms": total_terms,
+            "documents": documents,
+        }
+    finally:
+        conn.close()
+
+
+def lexical_index_snapshot(data: Path) -> dict[str, Any]:
+    _, db_path = _resolve_active_sqlite(data)
+    return lexical_index_from_db(db_path)
+
+
+def authoritative_assets_snapshot(data: Path) -> list[dict[str, Any]]:
+    _, db_path = _resolve_active_sqlite(data)
+    return authoritative_assets_from_db(db_path)
+
+
+def verify_stripped_backup_db(db_path: Path) -> list[dict[str, Any]]:
+    assets = authoritative_assets_from_db(db_path)
+    conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        tables = {str(r[0]) for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        quick = [str(r[0]) for r in cur.execute("PRAGMA quick_check")]
+        require(quick == ["ok"], f"authority backup failed SQLite quick_check: {quick}")
+        missing_required = sorted(REQUIRED_BACKUP_TABLES - tables)
+        require(not missing_required, f"authority backup is missing required first-version tables: {missing_required}")
+        for table in STRIPPED_DERIVED_TABLES:
+            if table in tables:
+                count = int(cur.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+                require(count == 0, f"authority backup leaked derived rows in table {table}: {count}")
+        for table in sorted(tables):
+            if table not in ALLOWED_NONEMPTY_BACKUP_TABLES:
+                count = int(cur.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])
+                require(count == 0, f"authority backup leaked rows in unapproved table {table}: {count}")
+        if "sqlite_sequence" in tables:
+            seq_leak = int(
+                cur.execute(
+                    "SELECT count(*) FROM sqlite_sequence WHERE name IN ('generations','organizations','vector_blocks')"
+                ).fetchone()[0]
+            )
+            require(seq_leak == 0, f"authority backup leaked derived sqlite_sequence counters: {seq_leak}")
+        if "staging_owners" in tables:
+            non_payload = int(cur.execute("SELECT count(*) FROM staging_owners WHERE kind != 'payload'").fetchone()[0])
+            require(non_payload == 0, f"authority backup leaked non-payload staging_owners: {non_payload}")
+        if "reclaim_estimates" in tables:
+            non_payload_rec = int(cur.execute("SELECT count(*) FROM reclaim_estimates WHERE kind != 'payload'").fetchone()[0])
+            require(non_payload_rec == 0, f"authority backup leaked non-payload reclaim_estimates: {non_payload_rec}")
+        compat = {str(k): str(v) for k, v in cur.execute("SELECT key, value FROM store_compat")}
+        require(compat.get("derived_state_mode") == "empty", "authority backup store_compat.derived_state_mode is not empty")
+        for forbidden_key in ("derived_schema", "derived_layout", "vector_capability"):
+            require(forbidden_key not in compat, f"authority backup retained derived compat key: {forbidden_key}")
+        jobs = [(str(a), int(r), str(reason)) for a, r, reason in cur.execute("SELECT asset, revision, reason FROM semantic_jobs ORDER BY asset")]
+        expected_jobs = [(item["id"], item["revision"], "restored") for item in assets]
+        require(jobs == expected_jobs, f"authority backup semantic_jobs mismatch: {jobs} != {expected_jobs}")
+        hdr_row = cur.execute("SELECT data FROM authority_header WHERE singleton=1").fetchone()
+        require(hdr_row is not None, "authority backup omitted authority_header")
+        hdr = json.loads(bytes(hdr_row[0]).decode("utf-8"))
+        require(isinstance(hdr.get("schema"), str) and hdr["schema"].startswith("ownward."), "authority backup control schema is invalid")
+    finally:
+        conn.close()
+    lexical_index_from_db(db_path)
+    return assets
 
 
 def complete_submission(work: dict[str, Any], *, summary: str, execution: str, inferred_context: bool = False) -> dict[str, Any]:
@@ -180,7 +506,32 @@ def main() -> None:
     bundle_manifest = load_json(args.binary.parent / "embedding" / "manifest.json")
     args.evidence_dir.mkdir(parents=True)
     data = args.evidence_dir / "data"
-    environment = dict(os.environ)
+    account_env_root = args.evidence_dir / ".isolated-account"
+    environment = _isolated_account_environment(account_env_root)
+    try:
+        _run_verification(
+            args,
+            started_at=started_at,
+            version=version,
+            bundle_manifest=bundle_manifest,
+            data=data,
+            account_env_root=account_env_root,
+            environment=environment,
+        )
+    finally:
+        shutil.rmtree(account_env_root, ignore_errors=True)
+
+
+def _run_verification(
+    args: argparse.Namespace,
+    *,
+    started_at: str,
+    version: str,
+    bundle_manifest: dict[str, Any],
+    data: Path,
+    account_env_root: Path,
+    environment: dict[str, str],
+) -> None:
     contract: dict[str, Any] = {"schema": "ownward.module-lifecycle-evidence/v1"}
 
     with OwnwardRuntime(args.binary, data, environment) as runtime:
@@ -228,10 +579,23 @@ def main() -> None:
         require(reevaluated["organization"]["status"] == "ready", "semantic reevaluation did not recover organization")
         contract.update({"asset_ids": asset_ids, "initial_works": works, "accepted": accepted, "conflict_rejected": conflict_rejected, "stale_rejected": stale_rejected, "pending_without_semantics": pending, "updated_work": updated_work, "reevaluated": reevaluated})
 
+    # Updating asset_ids[0] to revision 2 invalidates dependent candidate references on asset_ids[1] (derived/v5 dependency_changed);
+    # drain maintenance and reevaluate asset_ids[1] against current inputs before verifying generation-switching rebuild.
+    drained, _ = run_json([str(args.binary), "maintain", "--data-dir", str(data)], timeout=120, env=environment)
+    require(drained is not None and drained.get("ready") == 1, "post-update maintenance lost ready semantic state")
+    if drained.get("pending_work", 0) > 0:
+        with OwnwardRuntime(args.binary, data, environment) as runtime:
+            dep_pending = tool(runtime, "ownward_status", {"id": asset_ids[1]})
+            require(dep_pending["organization"]["status"] == "pending", "dependency invalidation did not expose dependent asset as pending")
+            dep_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [asset_ids[1]]})["work"][0]
+            dep_reevaluated = tool(runtime, "ownward_semantic_submit", {"submission": uncertain_submission(dep_work)})
+            require(dep_reevaluated["organization"]["status"] == "uncertain", "dependent uncertain semantic reevaluation failed")
+            contract["dependency_reevaluated"] = dep_reevaluated
+
     rebuild_command = [str(args.binary), "rebuild", "--data-dir", str(data)]
-    first_rebuild, _ = run_json(rebuild_command, timeout=300)
+    first_rebuild, _ = run_json(rebuild_command, timeout=300, env=environment)
     require(first_rebuild is not None and first_rebuild.get("ready") == 1 and first_rebuild.get("uncertain") == 1, "initial generation rebuild lost semantic state")
-    before = generation_snapshot(data / "state")
+    before = generation_snapshot(data)
 
     outage_root = args.evidence_dir / ".vector-outage"
     outage_binary = outage_root / args.binary.name
@@ -242,8 +606,8 @@ def main() -> None:
     runtime_entry = outage_root / "embedding" / str(outage_manifest["runtime"]["entry"])
     unavailable_runtime = runtime_entry.with_suffix(runtime_entry.suffix + ".unavailable")
     runtime_entry.replace(unavailable_runtime)
-    _, failed = run_json([str(outage_binary), "rebuild", "--data-dir", str(data)], expected_success=False, timeout=120)
-    after_failure = generation_snapshot(data / "state")
+    _, failed = run_json([str(outage_binary), "rebuild", "--data-dir", str(data)], expected_success=False, timeout=120, env=environment)
+    after_failure = generation_snapshot(data)
     require(after_failure["pointer_sha256"] == before["pointer_sha256"], "failed rebuild changed the active generation")
     unavailable_runtime.replace(runtime_entry)
     try:
@@ -261,7 +625,7 @@ def main() -> None:
             unavailable_runtime.replace(runtime_entry)
     shutil.rmtree(outage_root)
 
-    recovered_rebuild, _ = run_json(rebuild_command, timeout=300)
+    recovered_rebuild, _ = run_json(rebuild_command, timeout=300, env=environment)
     require(recovered_rebuild is not None and recovered_rebuild.get("pending") == 1, "embedding recovery did not rebuild the pending asset")
     with OwnwardRuntime(args.binary, data, environment) as runtime:
         recovered_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [unavailable_id]})["work"][0]
@@ -273,7 +637,7 @@ def main() -> None:
     alternate_root = args.evidence_dir / ".alternate-release"
     alternate_binary, alternate_space = copy_alternate_space_release(args.binary, alternate_root)
     require(alternate_space != bundle_manifest["space"]["id"], "alternate vector space was not distinct")
-    isolation_before = generation_snapshot(data / "state")
+    isolation_before = generation_snapshot(data)
     mismatch_rejected = False
     try:
         with OwnwardRuntime(alternate_binary, data, environment):
@@ -281,7 +645,7 @@ def main() -> None:
     except MCPError:
         mismatch_rejected = True
     require(mismatch_rejected, "release accepted a vector space not sealed by its composition")
-    isolation_after = generation_snapshot(data / "state")
+    isolation_after = generation_snapshot(data)
     require(isolation_after["state_tree_sha256"] == isolation_before["state_tree_sha256"], "vector space mismatch changed derived state")
     contract["space_isolation"] = {
         "alternate_space": alternate_space,
@@ -290,9 +654,9 @@ def main() -> None:
     }
     shutil.rmtree(alternate_root)
 
-    final_rebuild, _ = run_json(rebuild_command, timeout=300)
+    final_rebuild, _ = run_json(rebuild_command, timeout=300, env=environment)
     require(final_rebuild is not None and final_rebuild.get("ready") == 2 and final_rebuild.get("uncertain") == 1, "final capability recovery did not restore all organization states")
-    after = generation_snapshot(data / "state")
+    after = generation_snapshot(data)
     require(after["pointer_sha256"] != before["pointer_sha256"], "successful recovery did not switch generations")
     require(len(after["generation_directories"]) == 1, "old derived generations were not reclaimed")
     require(after["manifest"].get("embedding_space") == bundle_manifest["space"]["id"], "active generation is not bound to the release vector space")
@@ -308,51 +672,155 @@ def main() -> None:
         }
         contract["final_statuses"] = statuses
 
+    source_assets = authoritative_assets_snapshot(data)
+    source_lexical = lexical_index_snapshot(data)
     source_asset_files = {
-        name: sha256(data / "assets" / name)
-        for name in ("manifest.json", "information.jsonl")
+        "authoritative_assets_sha256": canonical_sha256(source_assets),
+        "asset_count": len(source_assets),
     }
     backup_path = args.evidence_dir / "independent-backup.ownward"
     backup_result, _ = run_json(
         [str(args.binary), "backup", "--data-dir", str(data), "--output", str(backup_path)],
         timeout=120,
+        env=environment,
     )
     require(backup_result is not None and Path(str(backup_result.get("backup", ""))).resolve() == backup_path, "production backup did not return the independent archive")
-    with zipfile.ZipFile(backup_path) as archive:
-        backup_entries = sorted(archive.namelist())
-        require(backup_entries == ["assets.zip", "backup.json", "control.json"], "authority backup contains derived or runtime state")
-        backup_manifest = json.loads(archive.read("backup.json"))
-        require(backup_manifest.get("format") == "ownward.authority-backup/v1", "authority backup schema changed")
-        require(
-            all(hashlib.sha256(archive.read(name)).hexdigest() == backup_manifest.get("sha256", {}).get(name) for name in ("assets.zip", "control.json")),
-            "authority backup member digest changed",
-        )
-        control = json.loads(archive.read("control.json"))
-        require(control.get("schema") == "ownward.control-state-envelope/v1", "authority backup omitted the minimum control state")
-        with zipfile.ZipFile(io.BytesIO(archive.read("assets.zip"))) as assets_archive:
+    extracted_backup_db = args.evidence_dir / ".backup-inspect.sqlite"
+    try:
+        with zipfile.ZipFile(backup_path) as archive:
+            backup_entries = sorted(archive.namelist())
+            require(backup_entries == ["ownward.sqlite", "storage.json"], "authority backup contains derived or runtime state")
+            backup_manifest = json.loads(archive.read("storage.json"))
+            require(backup_manifest.get("format") == "ownward.sqlite-backup/v1", "authority backup schema changed")
+            sqlite_bytes = archive.read("ownward.sqlite")
             require(
-                sorted(assets_archive.namelist()) == ["backup.json", "information.jsonl", "manifest.json"]
-                and all(assets_archive.read(name) == (data / "assets" / name).read_bytes() for name in ("manifest.json", "information.jsonl")),
-                "backup asset bytes differ from the authoritative source",
+                hashlib.sha256(sqlite_bytes).hexdigest() == backup_manifest.get("sha256"),
+                "authority backup member digest changed",
             )
+            extracted_backup_db.write_bytes(sqlite_bytes)
+        backup_assets = verify_stripped_backup_db(extracted_backup_db)
+        backup_lexical = lexical_index_from_db(extracted_backup_db)
+        require(backup_assets == source_assets, "backup asset bytes differ from the authoritative source")
+        require(backup_lexical == source_lexical, "backup deterministic lexical index differs from the authoritative source")
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            temp_item = Path(str(extracted_backup_db) + suffix)
+            if temp_item.exists():
+                temp_item.unlink()
+
+    # Verify true assets-only full derived rebuild: wipe ALL derived tables INCLUDING
+    # lexical_documents, lexical_payload_ids, lexical_contexts, postings, lexical_stats,
+    # organizations, generations, derived_state, vectors, vector_blocks, vector_filter_pages,
+    # graph_*, and semantic_jobs on an isolated copy, then rebuild from authoritative assets alone!
+    assets_only_data = args.evidence_dir / "assets-only-rebuild-data"
+    shutil.copytree(data, assets_only_data)
+    _, assets_only_db = _resolve_active_sqlite(assets_only_data)
+    wipe_conn = sqlite3.connect(str(assets_only_db))
+    try:
+        wipe_conn.execute("PRAGMA foreign_keys=OFF")
+        wipe_tables = {
+            str(r[0])
+            for r in wipe_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        for derived_tbl in (
+            *STRIPPED_DERIVED_TABLES,
+            "postings",
+            "lexical_contexts",
+            "lexical_payload_ids",
+            "lexical_documents",
+            "lexical_stats",
+            "semantic_jobs",
+        ):
+            if derived_tbl in wipe_tables:
+                wipe_conn.execute(f'DELETE FROM "{derived_tbl}"')
+        wipe_conn.commit()
+    finally:
+        wipe_conn.close()
+    wiped_check = sqlite3.connect(f"file:{assets_only_db.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        require(
+            int(wiped_check.execute("SELECT count(*) FROM postings").fetchone()[0]) == 0
+            and int(wiped_check.execute("SELECT count(*) FROM lexical_documents").fetchone()[0]) == 0
+            and int(wiped_check.execute("SELECT count(*) FROM organizations").fetchone()[0]) == 0,
+            "assets-only rebuild fixture retained derived rows before rebuild",
+        )
+    finally:
+        wiped_check.close()
+    run_json(
+        [str(args.binary), "recover-owner", "--data-dir", str(assets_only_data)],
+        timeout=60,
+        env=environment,
+    )
+    assets_only_rebuild, _ = run_json(
+        [str(args.binary), "rebuild", "--data-dir", str(assets_only_data)],
+        timeout=300,
+        env=environment,
+    )
+    require(
+        assets_only_rebuild is not None and assets_only_rebuild.get("pending") == 3 and assets_only_rebuild.get("pending_work") == 3,
+        f"assets-only full derived rebuild did not restore pending organization work: {assets_only_rebuild}",
+    )
+    require(
+        authoritative_assets_snapshot(assets_only_data) == source_assets,
+        "assets-only full derived rebuild altered authoritative assets",
+    )
+    require(
+        lexical_index_snapshot(assets_only_data) == source_lexical,
+        "assets-only full derived rebuild did not restore exact deterministic lexical index",
+    )
+    assets_only_backup = args.evidence_dir / ".assets-only-rebuilt.ownward"
+    try:
+        run_json(
+            [str(args.binary), "backup", "--data-dir", str(assets_only_data), "--output", str(assets_only_backup)],
+            timeout=120,
+            env=environment,
+        )
+        rebuilt_inspect_db = args.evidence_dir / ".assets-only-inspect.sqlite"
+        try:
+            with zipfile.ZipFile(assets_only_backup) as archive:
+                rebuilt_inspect_db.write_bytes(archive.read("ownward.sqlite"))
+            require(
+                verify_stripped_backup_db(rebuilt_inspect_db) == source_assets
+                and lexical_index_from_db(rebuilt_inspect_db) == source_lexical,
+                "backup after assets-only full derived rebuild failed lexical or asset verification",
+            )
+        finally:
+            for suffix in ("", "-wal", "-shm"):
+                temp_item = Path(str(rebuilt_inspect_db) + suffix)
+                if temp_item.exists():
+                    temp_item.unlink()
+    finally:
+        if assets_only_backup.exists():
+            assets_only_backup.unlink()
+        shutil.rmtree(assets_only_data, ignore_errors=True)
 
     restored_data = args.evidence_dir / "blank-restored-data"
     require(not restored_data.exists(), "restore destination was not blank")
     restore_result, _ = run_json(
         [str(args.binary), "restore", "--data-dir", str(restored_data), "--backup", str(backup_path)],
         timeout=300,
+        env=environment,
     )
     require(
         restore_result is not None
         and restore_result.get("organization", {}).get("pending") == 3,
         "blank restore did not expose assets awaiting current semantic reorganization",
     )
+    restored_assets = authoritative_assets_snapshot(restored_data)
+    restored_lexical = lexical_index_snapshot(restored_data)
     restored_asset_files = {
-        name: sha256(restored_data / "assets" / name)
-        for name in ("manifest.json", "information.jsonl")
+        "authoritative_assets_sha256": canonical_sha256(restored_assets),
+        "asset_count": len(restored_assets),
     }
-    require(restored_asset_files == source_asset_files, "restored authoritative asset bytes differ from the backup source")
-    restored_generation = generation_snapshot(restored_data / "state")
+    require(
+        restored_assets == source_assets and restored_asset_files == source_asset_files,
+        "restored authoritative asset bytes differ from the backup source",
+    )
+    require(
+        restored_lexical == source_lexical,
+        "restored deterministic lexical index differs from the backup source",
+    )
+    restored_generation = generation_snapshot(restored_data)
     require(restored_generation["manifest"].get("embedding_space") == bundle_manifest["space"]["id"], "restored generation belongs to another vector space")
 
     with OwnwardRuntime(args.binary, restored_data, environment) as runtime:
@@ -439,7 +907,10 @@ def main() -> None:
     }
 
     asset_evidence = args.evidence_dir / "asset-log.jsonl"
-    shutil.copy2(data / "assets" / "information.jsonl", asset_evidence)
+    asset_evidence.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False, sort_keys=True) for item in source_assets) + "\n",
+        encoding="utf-8",
+    )
     before["failed_rebuild"] = {"returncode": failed.returncode, "stderr_sha256": hashlib.sha256(failed.stderr.encode("utf-8")).hexdigest()}
     before["after_failure_pointer_sha256"] = after_failure["pointer_sha256"]
     before["authoritative_asset_after_failure"] = {"id": durable["id"], "revision": durable["revision"], "content_sha256": hashlib.sha256(durable["content"].encode("utf-8")).hexdigest()}
@@ -453,6 +924,7 @@ def main() -> None:
     write_json(recovery_path, recovery_contract)
     shutil.rmtree(data)
     shutil.rmtree(restored_data)
+    shutil.rmtree(account_env_root, ignore_errors=True)
     checks = [
         "derived-generation-atomic-switch", "derived-generation-failure-fallback", "old-generation-reclamation",
         "embedding-capability-generation-consistency", "embedding-space-isolation", "embedding-unavailable-safe-degradation",
@@ -480,12 +952,12 @@ def main() -> None:
             "release_binary_version": version,
             "embedding_space": bundle_manifest["space"]["id"],
             "evidence": {
-            "asset_log": {"path": str(asset_evidence), "sha256": sha256(asset_evidence)},
-            "generation_before_failure": {"path": str(before_path), "sha256": sha256(before_path)},
-            "generation_after_recovery": {"path": str(after_path), "sha256": sha256(after_path)},
-            "semantic_contract": {"path": str(contract_path), "sha256": sha256(contract_path)},
-            "backup_archive": {"path": str(backup_path), "sha256": sha256(backup_path)},
-            "recovery_contract": {"path": str(recovery_path), "sha256": sha256(recovery_path)},
+                "asset_log": {"path": str(asset_evidence), "sha256": sha256(asset_evidence)},
+                "generation_before_failure": {"path": str(before_path), "sha256": sha256(before_path)},
+                "generation_after_recovery": {"path": str(after_path), "sha256": sha256(after_path)},
+                "semantic_contract": {"path": str(contract_path), "sha256": sha256(contract_path)},
+                "backup_archive": {"path": str(backup_path), "sha256": sha256(backup_path)},
+                "recovery_contract": {"path": str(recovery_path), "sha256": sha256(recovery_path)},
             },
             "checks": [{"name": name, "passed": True} for name in checks],
         },
