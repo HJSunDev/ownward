@@ -45,12 +45,12 @@
         {
           "name": "cmd-ownward-host_connector",
           "path": "cmd/ownward/host_connector.go",
-          "sha256": "ddec79cea93924cdea8faea6b46439b0275a1fd342d489da54776f20cc9e1674"
+          "sha256": "a8bc143d6b4789b5c5a9bab335aa57d3531397796b23cbe80f66890f1bda8722"
         },
         {
           "name": "cmd-ownward-information_control",
           "path": "cmd/ownward/information_control.go",
-          "sha256": "4c35ab10cb059ac5ce935277f37362dc46b25c0f9e8559aed1e238d8f9d01bcf"
+          "sha256": "e406be54128d4599e510cf42fe00e64cf403526acfb8fbb55d43d1aa8d63dae6"
         },
         {
           "name": "cmd-ownward-information_use-go",
@@ -80,12 +80,12 @@
         {
           "name": "cmd-ownward-owner_window-go",
           "path": "cmd/ownward/owner_window.go",
-          "sha256": "1d91fd22324d88e1c3388771d94a18deffa156f3ea2c6386a6abfdb9b28983df"
+          "sha256": "ffdc93d6980bcacb6ee2413fd95bf8c243b0522b7ac25a3b0a287f5b2fad294e"
         },
         {
           "name": "cmd-ownward-remote_access",
           "path": "cmd/ownward/remote_access.go",
-          "sha256": "14ba78dcf2cd4119030bef89d0165e9899ae2095caa8a810639ab980b5af10c5"
+          "sha256": "933b03ac2f5fac056971ad7bfe5fc1652a6858452bcb1a40808ece6b6a0a3e3a"
         },
         {
           "name": "cmd-ownward-remote_decision",
@@ -305,7 +305,7 @@
         {
           "name": "internal-desktop-platform_windows-go",
           "path": "internal/desktop/platform_windows.go",
-          "sha256": "88e98e9078610558c145621fd88dbcdbf01958ad6c30c5384e64fc5795fb125f"
+          "sha256": "5a33d4603aaa6d57eaa76667efe090a04cf148227dba20f594fd4ad93f742234"
         },
         {
           "name": "internal-desktop-progress_other-go",
@@ -385,7 +385,7 @@
         {
           "name": "internal-rpcstream-scope-go",
           "path": "internal/rpcstream/scope.go",
-          "sha256": "4e0a53f5188349073f1465afbcf79d947761ee630b438b4e8e5ef071d8045ee6"
+          "sha256": "52156949087d16796c4f4bba3e60cd5dba7313723aad79aa891a3695d15571c6"
         },
         {
           "name": "mcp-adapter",
@@ -405,7 +405,7 @@
         {
           "name": "shared-mcp",
           "path": "cmd/ownward/shared_mcp.go",
-          "sha256": "3d7be52960cc0358f06f190117eeed44ae855058b5db4fa796a5d42366d91278"
+          "sha256": "f4b8218048153d0ba3718dac9e439f1b9287667d3a412cf295e34cc321c9c4a7"
         },
         {
           "name": "shared-process-unix",
@@ -436,7 +436,7 @@
           "identity": "1eb81993761504bd72d76fc2c0dc380e697cf9d1e1827845da552803e2b71fce"
         }
       ],
-      "identity": "ca0b672632e95bf50f8b5bf1da0b78897b0cf0fdd18db503d8883cfef4561bb0"
+      "identity": "d64f144f1fa94d91f187b1d9b889e3e44071a2dc5656e7a349b3872594e8682c"
     },
     {
       "role": "assembly",
@@ -451,27 +451,37 @@
         {
           "name": "cmd-ownward-desktop_entry-go",
           "path": "cmd/ownward/desktop_entry.go",
-          "sha256": "a42c4a9aaf5de79df8c225cf3ecffdeac5d1e07661e929c5d2794891480d9fa3"
+          "sha256": "5833d75cebb10fa402da6a8f8d0d7825c9c721b01695633847ed5bf71e39c758"
+        },
+        {
+          "name": "cmd-ownward-process_exe_other-go",
+          "path": "cmd/ownward/process_exe_other.go",
+          "sha256": "28f9605b58739ce3d6025513bf546fbe631d8b39865885ce0fbc8486145df09c"
+        },
+        {
+          "name": "cmd-ownward-process_exe_windows-go",
+          "path": "cmd/ownward/process_exe_windows.go",
+          "sha256": "9114e635564fec6d8125a2c515f31a8bc354f803c00b7639a248b8d23ab36997"
         },
         {
           "name": "cmd-ownward-service_install",
           "path": "cmd/ownward/service_install.go",
-          "sha256": "1652d0a2dcd00d7306ab13bc9815cb6b4c1e8b4b2e7d48ecc2eb5f6813c6936e"
+          "sha256": "04c5274bd4fb7a0fc55c7b31feabbead1669c9c657e9d95ab90c99de313b8e54"
         },
         {
           "name": "cmd-ownward-service_local",
           "path": "cmd/ownward/service_local.go",
-          "sha256": "0c43989ea6d08c0b38b616ac26329b776abc4b23612804adab44cd49c89379b3"
+          "sha256": "7ea070c4148c4ded5d00e668eec326cd3c09eabfc5d29614e4696a41b37f1c8d"
         },
         {
           "name": "cmd-ownward-service_other",
           "path": "cmd/ownward/service_other.go",
-          "sha256": "68a2f5bf6161e57b4b15a71d80f1e34a378e64443a4f729fe31c67d5e8ed4267"
+          "sha256": "4d36f71fe9b756c9f8ff6c04d8011254779e778ca7d60cf584c1bfe144872c33"
         },
         {
           "name": "cmd-ownward-service_runtime",
           "path": "cmd/ownward/service_runtime.go",
-          "sha256": "48af2113fd93fe4517f2384214e5062df43da2272e64d018d665672d3b7fab3c"
+          "sha256": "aae6a2aa3e7bb96db5387cb8befbad43fd0f277c21d0a9f836fc487c22c56a51"
         },
         {
           "name": "cmd-ownward-service_space_other",
@@ -486,12 +496,17 @@
         {
           "name": "cmd-ownward-service_windows",
           "path": "cmd/ownward/service_windows.go",
-          "sha256": "d81049e00bc7ec7c694f502d90431462acc492f1ee3250af463521362b1ef573"
+          "sha256": "1a90a4057b6ad60407065512fa2a53d5e12ee9d13cafdeeeb8f09cdf96e886c5"
+        },
+        {
+          "name": "cmd-ownward-upgrade",
+          "path": "cmd/ownward/upgrade.go",
+          "sha256": "c972e9943235f8c2b2a4dfee4c1a6ec19ea7cc15853dcd1a3b55f2669f42eb24"
         },
         {
           "name": "current-command-assembly",
           "path": "cmd/ownward/main.go",
-          "sha256": "1556d40c525b078a75cb9ebdb00477e0205c709a12b847721b5c45235ff6cbdb"
+          "sha256": "aa4dfa85a2c1b093bb0a31d70aa4504dfbc589404a3475d4d709d4c8b582e8c9"
         },
         {
           "name": "explicit-assembly",
@@ -564,7 +579,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "ca0b672632e95bf50f8b5bf1da0b78897b0cf0fdd18db503d8883cfef4561bb0"
+          "identity": "d64f144f1fa94d91f187b1d9b889e3e44071a2dc5656e7a349b3872594e8682c"
         },
         {
           "role": "authority-substrate",
@@ -587,7 +602,7 @@
           "identity": "aa0804f41a89842338dcb96c80c8b71a8193ca594be62f25ca643ef7c94177ce"
         }
       ],
-      "identity": "d0d60251953e96f8f70483d3c9bd99ec022d243d456766e45397de59fda7bb59"
+      "identity": "1d0dc4524c29ae5745d3e0963ed926ec450be2fd661162d2c4ba24f03a611c3e"
     },
     {
       "role": "authority-substrate",
@@ -1562,7 +1577,7 @@
       "identity": "aa0804f41a89842338dcb96c80c8b71a8193ca594be62f25ca643ef7c94177ce"
     }
   ],
-  "identity": "ce5998aab8c38881b32d28af3e9f897c251f8554303fa5d20c3f532b2486c3f4",
+  "identity": "762c20f9aba359e692406afb0505556d2672c2a147260fce5aba94bf41d91310",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8",
     "migration_source_git": "dc2c7a09e67f06cfaacbe0a201c7ff27b20d6182"

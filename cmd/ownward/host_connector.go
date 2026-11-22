@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/adapter/localowner"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
+	"github.com/HJSunDev/ownward/internal/streamjson"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -281,21 +283,31 @@ func (h *hostConnector) call(ctx context.Context, request *mcp.CallToolRequest, 
 		return result, err
 	}
 	if request.Params.Name == "ownward_manage" || request.Params.Name == "ownward_management_status" {
-		var op contract.ManagementReceipt
-		if err := decodeTool(result, &op); err != nil {
+		opID, opStatus, streamCall, err := decodeManagementHeader(ctx, request, result)
+		if err != nil {
 			return nil, err
 		}
-		if op.Status == "awaiting_approval" || op.Status == "approved" {
-			op, err = h.confirm(ctx, request, op.Request.ID)
+		if opStatus == "awaiting_approval" || opStatus == "approved" {
+			op, err := h.confirm(ctx, request, opID)
 			if err != nil {
 				return nil, err
 			}
-			result = receiptResult(op)
+			opStatus = op.Status
+			if streamCall != nil {
+				result, err = streamCall.ReplaceResult(ctx, func(w io.Writer) error {
+					return json.NewEncoder(w).Encode(op)
+				})
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				result = receiptResult(op)
+			}
 		}
-		if op.Status == "cleaning" || op.Status == "stopping" {
+		if opStatus == "cleaning" || opStatus == "stopping" {
 			h.mu.Lock()
-			if !slices.Contains(h.record.Pending, op.Request.ID) {
-				h.record.Pending = append(h.record.Pending, op.Request.ID)
+			if !slices.Contains(h.record.Pending, opID) {
+				h.record.Pending = append(h.record.Pending, opID)
 			}
 			h.mu.Unlock()
 			if err := h.save(); err != nil {
@@ -498,13 +510,63 @@ func receiptResult(op contract.ManagementReceipt) *mcp.CallToolResult {
 	return &mcp.CallToolResult{StructuredContent: op, Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}
 }
 
+func decodeManagementHeader(ctx context.Context, request *mcp.CallToolRequest, result *mcp.CallToolResult) (string, string, *rpcstream.Call, error) {
+	if scope := rpcstream.FromContext(ctx); scope != nil {
+		if call, err := scope.Resolve(request.Params.Name, request.Params.Arguments); err == nil {
+			var opID, opStatus string
+			hasOutput, hErr := call.OutputHeader(func(node streamjson.Node) error {
+				stNode, ok, e := node.Field("status")
+				if e != nil {
+					return e
+				}
+				if ok && stNode.Kind == '"' {
+					if opStatus, e = stNode.String(128); e != nil {
+						return e
+					}
+				}
+				reqNode, ok, e := node.Field("request")
+				if e != nil {
+					return e
+				}
+				if ok && reqNode.Kind == '{' {
+					idNode, idOK, ie := reqNode.Field("id")
+					if ie != nil {
+						return ie
+					}
+					if idOK && idNode.Kind == '"' {
+						if opID, ie = idNode.String(1024); ie != nil {
+							return ie
+						}
+					}
+				}
+				return nil
+			})
+			if hErr != nil {
+				return "", "", nil, hErr
+			}
+			if hasOutput {
+				return opID, opStatus, call, nil
+			}
+		}
+	}
+	var op contract.ManagementReceipt
+	if err := decodeTool(result, &op); err != nil {
+		return "", "", nil, err
+	}
+	return op.Request.ID, op.Status, nil, nil
+}
+
 func (h *hostConnector) ownerTool(ctx context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	owner, err := h.owner()
 	if err != nil {
 		return nil, err
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-owner-channel", Version: version}, nil)
-	httpClient := &http.Client{Transport: bearerTransport{token: h.descriptor.BearerToken, base: http.DefaultTransport, credential: func() string { return owner }}}
+	var transport http.RoundTripper = bearerTransport{token: h.descriptor.BearerToken, base: http.DefaultTransport, credential: func() string { return owner }}
+	if scope := rpcstream.FromContext(ctx); scope != nil {
+		transport = &rpcstream.RoundTripper{Scope: scope, Next: transport}
+	}
+	httpClient := &http.Client{Transport: transport}
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: h.descriptor.Endpoint, HTTPClient: httpClient, DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		return nil, err

@@ -54,15 +54,19 @@ func remoteHandler(location contract.Location, server controlHTTPServer) http.Ha
 		if r.URL.Path == "/remote/identity" && r.Method == "GET" {
 			state := server.control.State()
 			location.SystemID = server.control.SystemID()
+			if location.Compatibility == "" && server.runtime != nil {
+				location.Compatibility = server.runtime.DataContract().CompatibilityDigest()
+			}
 			_ = json.NewEncoder(w).Encode(struct {
-				Location contract.Location `json:"location"`
-				Handoff  *contract.Handoff `json:"handoff,omitempty"`
+				Location      contract.Location `json:"location"`
+				Handoff       *contract.Handoff `json:"handoff,omitempty"`
+				Compatibility string            `json:"compatibility,omitempty"`
 			}{location, func() *contract.Handoff {
 				if state.Access != nil {
 					return state.Access.Handoff
 				}
 				return nil
-			}()})
+			}(), location.Compatibility})
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/remote/enrollment/") {
@@ -211,13 +215,20 @@ func newRemoteHost(ctx context.Context, material connectionMaterial, vault local
 		}
 	}
 	var identity struct {
-		Location contract.Location `json:"location"`
-		Handoff  *contract.Handoff `json:"handoff"`
+		Location      contract.Location `json:"location"`
+		Handoff       *contract.Handoff `json:"handoff"`
+		Compatibility string            `json:"compatibility,omitempty"`
 	}
 	if err := remoteCall(ctx, h.remote.Client, h.remote.Material.Location, "/remote/identity", "", nil, &identity); err != nil {
 		return nil, err
 	}
-	if identity.Location.SystemID != h.system || identity.Location.ServiceID != h.remote.Material.Location.ServiceID || identity.Location.Composition != h.remote.Material.Location.Composition {
+	liveCompat := identity.Location.Compatibility
+	if liveCompat == "" {
+		liveCompat = identity.Compatibility
+	}
+	sameComposition := identity.Location.Composition == h.remote.Material.Location.Composition
+	sameCompatibility := liveCompat != "" && h.remote.Material.Location.Compatibility != "" && liveCompat == h.remote.Material.Location.Compatibility
+	if identity.Location.SystemID != h.system || identity.Location.ServiceID != h.remote.Material.Location.ServiceID || (!sameComposition && !sameCompatibility) {
 		return nil, errors.New("连接目标不是已确认的信息体系")
 	}
 	if identity.Handoff != nil && identity.Handoff.Phase != "active" {

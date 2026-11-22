@@ -265,8 +265,22 @@ func openOwnerWindowProgress(ctx context.Context, dataDir, vectorBundle string, 
 	if e != nil {
 		return e
 	}
-	if state.ActiveComposition != verified.Composition {
-		return &entryProblem{message: "这份资料需要先完成版本迁移。请让智能体协助完成迁移后再打开；当前资料保持不变。"}
+	targetContract, e := assembly.CurrentDataContract(assembly.Collaborative)
+	if e != nil {
+		return e
+	}
+	verdict, _, inspectErr := inspectDataDirWithLive(ctx, dataDir, targetContract)
+	if errors.Is(inspectErr, boundedstore.ErrNeedsExclusiveRecovery) {
+		return &entryProblem{message: "这份资料包含尚未恢复的日志，请先运行 ownward upgrade 或通过安装入口确认升级后再打开；当前资料保持不变。", cause: inspectErr}
+	}
+	if inspectErr != nil {
+		return &entryProblem{message: "暂时无法检查资料兼容性，请稍后再试。", cause: inspectErr}
+	}
+	switch verdict.Action {
+	case assembly.ActionReject:
+		return &entryProblem{message: verdict.Message}
+	case assembly.ActionUpgradeRequired:
+		return &entryProblem{message: verdict.Message + "。请运行 ownward upgrade 或通过安装入口确认升级后再打开；当前资料保持不变。"}
 	}
 	progress("正在连接资料库…")
 	d, e := ensureSharedMCPService(ctx, dataDir, version, verified.Composition, stderr)

@@ -334,6 +334,50 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 	return &mcp.CallToolResult{StructuredContent: map[string]string{outputField: c.token}, Content: []mcp.Content{&mcp.TextContent{Text: c.token}}}, nil
 }
 
+// OutputHeader reads bounded metadata fields from the projected output node
+// without materializing large streamed payloads into an inline envelope.
+func (c *Call) OutputHeader(decode func(streamjson.Node) error) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false, errors.New("调用已经关闭")
+	}
+	if c.output == nil {
+		return false, nil
+	}
+	return true, decode(c.outputNode)
+}
+
+// ReplaceResult swaps the projected output document after host-side confirmation
+// while keeping the SDK envelope bounded to a single local output token.
+func (c *Call) ReplaceResult(ctx context.Context, write func(io.Writer) error) (*mcp.CallToolResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errors.New("调用已经关闭")
+	}
+	d, err := streamjson.Build(resourcebudget.WithDisk(ctx, c.Scope.Disk), c.Scope.Dir, c.Scope.Budget, c.Scope.DiskBytes, write)
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if c.output != nil {
+		if c.releaseOutput != nil {
+			_ = c.releaseOutput()
+		} else {
+			_ = c.output.Close()
+		}
+	}
+	c.releaseOutput = nil
+	c.output = d
+	c.outputNode = d.RootContext(c.ctx)
+	c.check = nil
+	return &mcp.CallToolResult{StructuredContent: map[string]string{outputField: c.token}, Content: []mcp.Content{&mcp.TextContent{Text: c.token}}}, nil
+}
+
 // Expand 仅展开本调用产生的结果；文本与结构化结果分别编码，不复制完整正文。
 func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
 	c.mu.Lock()

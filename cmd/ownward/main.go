@@ -16,6 +16,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/adapter/localowner"
@@ -52,6 +53,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if command == "install" {
 		return runInstall(ctx, args[1:], stdout, stderr)
 	}
+	if command == "upgrade" {
+		return runUpgrade(ctx, args[1:], stdout, stderr)
+	}
 	if command == "owner-window" && len(args) == 2 && args[1] == "--interactive" {
 		return runDesktop(ctx, stderr)
 	}
@@ -80,6 +84,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	bases := flags.String("bases", "", "check 使用的 basis JSON 数组")
 	listen := flags.String("listen", "127.0.0.1:0", "Streamable HTTP MCP 监听地址，仅允许本机回环地址")
 	token := flags.String("token", "", "Streamable HTTP MCP 可选的 Bearer Token")
+	probeGate := flags.Bool("probe-gate", false, "以探测门控模式启动服务，收到 /__ownward/control/admit 前拒绝业务流量")
+	rebuildStatus := flags.Bool("status", false, "查看当前可续接重建状态")
+	rebuildCancel := flags.Bool("cancel", false, "取消已中断的重建候选世代并清理")
 	contexts := stringList{}
 	flags.Var(&contexts, "context", "场景，格式为 key=value，可重复")
 	relations := stringList{}
@@ -138,6 +145,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			}
 		}
 	}
+	if command == "rebuild" {
+		if delegated, err := tryDelegateLiveRebuild(ctx, loaded.DataDir, vectorBundleDir, *rebuildStatus, *rebuildCancel, stdout); delegated {
+			return err
+		}
+	}
 	restoreBackup := ""
 	if command == "restore" {
 		if strings.TrimSpace(*backup) == "" {
@@ -148,9 +160,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("解析备份路径: %w", err)
 		}
 	}
+	allowProbingOpen := command == "mcp-http" && (*probeGate || os.Getenv(sharedMCPProbeGateEnvironment) == "1")
 	runtime, err := assembly.Open(assembly.Request{
 		DataDir: loaded.DataDir, RestoreBackup: restoreBackup,
 		ProductSemantics: assembly.Collaborative, VectorBundleDir: vectorBundleDir,
+		AllowProbingOpen: allowProbingOpen,
 	})
 	if err != nil {
 		return err
@@ -228,7 +242,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if resolvedToken == "" {
 			resolvedToken = strings.TrimSpace(os.Getenv(sharedMCPTokenEnvironment))
 		}
-		secured := controlHTTPServer{server: productServer(runtime), control: runtime.UserControl(), product: runtime.Management(), kernel: runtime.UnderlyingKernel(), generation: runtime.OperationGeneration, dataDir: loaded.DataDir}
+		gated := *probeGate || os.Getenv(sharedMCPProbeGateEnvironment) == "1"
+		admitting := &atomic.Bool{}
+		admitting.Store(!gated)
+		secured := &controlHTTPServer{
+			server:          productServer(runtime),
+			control:         runtime.UserControl(),
+			product:         runtime.Management(),
+			kernel:          runtime.UnderlyingKernel(),
+			runtime:         runtime,
+			generation:      runtime.OperationGeneration,
+			dataDir:         loaded.DataDir,
+			admitting:       admitting,
+			serviceIdentity: strings.TrimSpace(os.Getenv(sharedMCPIdentityEnvironment)),
+		}
 		secured.window, err = newOwnerWindow(runtime, loaded.DataDir)
 		if err != nil {
 			return err
@@ -329,6 +356,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		return writeJSON(stdout, map[string]any{"restored": *backup, "organization": result})
 	case "maintain", "rebuild":
+		if command == "rebuild" && (*rebuildStatus || *rebuildCancel) {
+			st := runtime.Streaming()
+			if st == nil {
+				return errors.New("当前存储不支持分代重建状态查询")
+			}
+			if *rebuildCancel {
+				cancelled, err := st.CancelRebuild(ctx)
+				if err != nil {
+					return err
+				}
+				return writeJSON(stdout, map[string]any{"cancelled": cancelled})
+			}
+			state, err := st.RebuildStatus(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSON(stdout, map[string]any{"active": state != nil, "state": state})
+		}
 		result, err := kernel.Maintain(ctx, command == "rebuild")
 		if err != nil {
 			return err
@@ -402,6 +447,38 @@ func runHTTPMCP(ctx context.Context, server httpMCPServer, address, token string
 			}
 		})
 	}
+	endpoint := "http://" + net.JoinHostPort(tcpAddress.IP.String(), strconv.Itoa(tcpAddress.Port))
+	publishFinal, cleanupDescriptor, err := publishSharedMCPDescriptorFromEnvironment(endpoint)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	defer cleanupDescriptor()
+	isAdmitting := func() bool {
+		if gate, ok := server.(interface{ IsAdmitting() bool }); ok {
+			return gate.IsAdmitting()
+		}
+		return true
+	}
+	storeID := func() string {
+		if st, ok := server.(interface{ StoreID() string }); ok {
+			return st.StoreID()
+		}
+		return ""
+	}
+	if setter, ok := server.(interface{ SetPublishAdmitted(func() error) }); ok {
+		setter.SetPublishAdmitted(func() error {
+			if publishFinal != nil {
+				if err := publishFinal(); err != nil {
+					return err
+				}
+			}
+			if publisher, ok := server.(interface{ PublishOwnerEntry(string) error }); ok {
+				_ = publisher.PublishOwnerEntry(endpoint)
+			}
+			return nil
+		})
+	}
 	baseHandler := server.HTTPHandler()
 	var handler http.Handler = baseHandler
 	if strings.TrimSpace(os.Getenv(sharedMCPDescriptorEnvironment)) != "" {
@@ -413,7 +490,19 @@ func runHTTPMCP(ctx context.Context, server httpMCPServer, address, token string
 					return
 				}
 				writer.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(writer).Encode(map[string]string{"service_identity": os.Getenv(sharedMCPIdentityEnvironment), "composition_identity": os.Getenv(sharedMCPCompositionEnvironment)})
+				payload := map[string]string{
+					"service_identity":     os.Getenv(sharedMCPIdentityEnvironment),
+					"composition_identity": os.Getenv(sharedMCPCompositionEnvironment),
+					"upgrade_protocol":     "v1",
+					"admitting":            strconv.FormatBool(isAdmitting()),
+				}
+				if sid := storeID(); sid != "" {
+					payload["store_id"] = sid
+				}
+				if exePath, exeErr := os.Executable(); exeErr == nil && filepath.IsAbs(exePath) {
+					payload["executable"] = filepath.Clean(exePath)
+				}
+				_ = json.NewEncoder(writer).Encode(payload)
 			case sharedMCPShutdownPath:
 				if request.Header.Get("X-Ownward-Explicit-Stop") != "1" {
 					http.Error(writer, "explicit version transition required", http.StatusConflict)
@@ -436,26 +525,31 @@ func runHTTPMCP(ctx context.Context, server httpMCPServer, address, token string
 	if strings.TrimSpace(token) != "" {
 		handler = bearerTokenHandler(handler, strings.TrimSpace(token))
 	}
-	endpoint := "http://" + net.JoinHostPort(tcpAddress.IP.String(), strconv.Itoa(tcpAddress.Port))
 	if mounted, ok := server.(interface{ BrowserHandler(string) http.Handler }); ok {
-		handler = mountOwnerWindow(handler, mounted.BrowserHandler(endpoint))
+		browser := mounted.BrowserHandler(endpoint)
+		if browser != nil {
+			gatedBrowser := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !isAdmitting() {
+					http.Error(w, "service probing, not yet admitting", http.StatusServiceUnavailable)
+					return
+				}
+				browser.ServeHTTP(w, r)
+			})
+			handler = mountOwnerWindow(handler, gatedBrowser)
+		}
 	}
-	if publisher, ok := server.(interface{ PublishOwnerEntry(string) error }); ok {
-		// Rebuildable window metadata must not gate ordinary machine access.
-		// The explicit owner command can retry and report an entry-only error.
-		_ = publisher.PublishOwnerEntry(endpoint)
+	if isAdmitting() {
+		if publisher, ok := server.(interface{ PublishOwnerEntry(string) error }); ok {
+			// Rebuildable window metadata must not gate ordinary machine access.
+			// The explicit owner command can retry and report an entry-only error.
+			_ = publisher.PublishOwnerEntry(endpoint)
+		}
 	}
 	httpServer := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-	cleanupDescriptor, err := publishSharedMCPDescriptorFromEnvironment(endpoint)
-	if err != nil {
-		_ = listener.Close()
-		return err
-	}
-	defer cleanupDescriptor()
 	if err := writeJSON(stdout, map[string]string{"endpoint": endpoint}); err != nil {
 		_ = listener.Close()
 		return err
@@ -498,7 +592,7 @@ func bearerTokenHandler(next http.Handler, token string) http.Handler {
 }
 
 func printUsage(writer io.Writer) {
-	fmt.Fprintln(writer, "用法: ownward <install|setup|recover-owner|owner-window|mcp|mcp-http|codex-configure|codex-connect|create|update|read|evidence-read|check|search|navigate|rules|backup|restore|maintain|rebuild|version> [选项]")
+	fmt.Fprintln(writer, "用法: ownward <install|upgrade|setup|recover-owner|owner-window|mcp|mcp-http|codex-configure|codex-connect|create|update|read|evidence-read|check|search|navigate|rules|backup|restore|maintain|rebuild|version> [选项]")
 	fmt.Fprintln(writer, "信息类型:", strings.Join(kindNames(), ", "))
 }
 

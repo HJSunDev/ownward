@@ -3,12 +3,14 @@
 package desktop
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -66,7 +68,22 @@ func replace(a, b string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(x, y, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	const flags = windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH
+	backoff := []time.Duration{
+		1 * time.Millisecond, 2 * time.Millisecond, 5 * time.Millisecond,
+		10 * time.Millisecond, 15 * time.Millisecond, 25 * time.Millisecond,
+		40 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond,
+		50 * time.Millisecond, 50 * time.Millisecond,
+	}
+	err = windows.MoveFileEx(x, y, flags)
+	for i := 0; err != nil && i < len(backoff); i++ {
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		time.Sleep(backoff[i])
+		err = windows.MoveFileEx(x, y, flags)
+	}
+	return err
 }
 
 func OpenBrowser(address string) error {

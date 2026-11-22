@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/assembly"
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/config"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/desktop"
@@ -21,13 +22,20 @@ import (
 )
 
 type entryResult struct {
-	Schema     string `json:"schema"`
-	Status     string `json:"status"`
-	Phase      string `json:"phase"`
-	Message    string `json:"message,omitempty"`
-	Retry      bool   `json:"retry,omitempty"`
-	Executable string `json:"executable,omitempty"`
+	Schema                     string   `json:"schema"`
+	Status                     string   `json:"status"`
+	Phase                      string   `json:"phase"`
+	Message                    string   `json:"message,omitempty"`
+	Retry                      bool     `json:"retry,omitempty"`
+	Executable                 string   `json:"executable,omitempty"`
+	Reasons                    []string `json:"reasons,omitempty"`
+	RequiresPause              bool     `json:"requires_pause,omitempty"`
+	RebuildsVectors            bool     `json:"rebuilds_vectors,omitempty"`
+	ChangesFormat              bool     `json:"changes_format,omitempty"`
+	PostWriteRollbackSupported bool     `json:"post_write_rollback_supported,omitempty"`
 }
+
+var readLocalIdentityFunc = assembly.ReadLocalIdentity
 
 func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	executable, err := os.Executable()
@@ -56,6 +64,8 @@ func installAt(ctx context.Context, args []string, stdout, stderr io.Writer, exe
 	initialize := f.Bool("new", false, "明确首次启用")
 	open := f.Bool("open", false, "安装后打开页面")
 	desk := f.Bool("desktop", false, "创建桌面入口")
+	doUpgrade := f.Bool("upgrade", false, "显式确认执行跨组合资料升级与版本切换")
+	keepRollback := f.Bool("keep-rollback", false, "升级切换后保留旧副本进入观察期")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -106,12 +116,70 @@ func installAt(ctx context.Context, args []string, stdout, stderr io.Writer, exe
 	if err != nil {
 		return err
 	}
-	control, readErr := assembly.ReadLocalIdentity(ctx, selected.DataDir)
-	if previous.Binding != nil && (readErr != nil || control.InformationControl == nil || control.InformationControl.SystemID != previous.Binding.System) {
+	// R14-5: Check durable upgrade/handover journals BEFORE ordinary identity
+	// admission so legitimate intermediate states (such as publishing_between_pointers
+	// where assets/manifest.json and storage.json temporarily diverge) route directly
+	// to journal recovery instead of failing as unavailable or select_data.
+	existingJ, jErr := boundedstore.ReadUpgradeJournal(selected.DataDir)
+	hasUpgradeJ := jErr == nil
+	if jErr != nil && !errors.Is(jErr, os.ErrNotExist) {
+		return fmt.Errorf("升级日志损坏: %w", jErr)
+	}
+	if hasUpgradeJ && existingJ.Phase == boundedstore.UpgradePhaseActivated {
+		return fmt.Errorf("当前资料库处于升级观察期（操作 %s）；当前桌面入口保持不变，请先执行 ownward upgrade --data-dir %s --commit 确认回收，或 --rollback 回退", existingJ.ID, selected.DataDir)
+	}
+	_, hErr := boundedstore.ReadHandoverJournal(selected.DataDir)
+	hasHandoverJ := hErr == nil
+	if hErr != nil && !errors.Is(hErr, os.ErrNotExist) {
+		return fmt.Errorf("兼容切换恢复日志损坏: %w", hErr)
+	}
+	journalRecovery := hasUpgradeJ || hasHandoverJ
+	journalRequiresExplicitUpgrade := false
+	if hasUpgradeJ {
+		switch existingJ.Phase {
+		case boundedstore.UpgradePhaseRollingBack, boundedstore.UpgradePhaseRestoringService, boundedstore.UpgradePhaseAdmitting, boundedstore.UpgradePhaseActivating, boundedstore.UpgradePhaseCommitting:
+		default:
+			journalRequiresExplicitUpgrade = true
+		}
+	}
+
+	control, readErr := readLocalIdentityFunc(ctx, selected.DataDir)
+	exclusiveRecovery := errors.Is(readErr, boundedstore.ErrNeedsExclusiveRecovery)
+	expectedSystemID := selected.System
+	if previous.Binding != nil && previous.Binding.System != "" {
+		expectedSystemID = previous.Binding.System
+	}
+	if hasUpgradeJ && journalRequiresExplicitUpgrade && !*doUpgrade {
+		return writeJSON(stdout, entryResult{
+			Schema:        "ownward.install/v1",
+			Status:        "needs_input",
+			Phase:         "upgrade",
+			Message:       fmt.Sprintf("当前资料库存在未完成的升级操作（%s，阶段 %s）；请附加 --upgrade 显式续接，或执行 ownward upgrade --cancel 取消；当前安装和资料保持不变", existingJ.ID, existingJ.Phase),
+			Reasons:       existingJ.Reasons,
+			RequiresPause: true,
+		})
+	}
+	if exclusiveRecovery {
+		if !*doUpgrade && !journalRecovery {
+			return writeJSON(stdout, entryResult{
+				Schema:        "ownward.install/v1",
+				Status:        "needs_input",
+				Phase:         "upgrade",
+				Message:       "这份资料包含尚未恢复的日志，需要通过 --upgrade 在隔离副本中恢复并完成升级；当前安装和资料保持不变",
+				Reasons:       []string{assembly.ReasonFormatUpgrade},
+				RequiresPause: true,
+				ChangesFormat: true,
+			})
+		}
+	} else if !journalRecovery {
+		if previous.Binding != nil && (readErr != nil || control.InformationControl == nil || control.InformationControl.SystemID != previous.Binding.System) {
+			return errors.New("已选择的资料暂不可用，请从 Ownward 入口重新定位；未创建替代资料")
+		}
+	} else if readErr == nil && previous.Binding != nil && (control.InformationControl == nil || control.InformationControl.SystemID != previous.Binding.System) {
 		return errors.New("已选择的资料暂不可用，请从 Ownward 入口重新定位；未创建替代资料")
 	}
 	initialized := control.InformationControl != nil && control.InformationControl.SystemID != ""
-	if readErr != nil || !initialized {
+	if !exclusiveRecovery && !journalRecovery && (readErr != nil || !initialized) {
 		if !*initialize && !pending {
 			return writeJSON(stdout, entryResult{Schema: "ownward.install/v1", Status: "needs_input", Phase: "select_data", Message: "请选择已有的 Ownward 资料文件夹；首次使用请从入口选择“开始使用”。"})
 		}
@@ -124,9 +192,11 @@ func installAt(ctx context.Context, args []string, stdout, stderr io.Writer, exe
 			}
 		}
 	}
-	if readErr == nil || *initialize || pending {
-		if err = os.MkdirAll(selected.DataDir, 0700); err != nil {
-			return err
+	if readErr == nil || exclusiveRecovery || journalRecovery || *initialize || pending {
+		if !exclusiveRecovery && !journalRecovery {
+			if err = os.MkdirAll(selected.DataDir, 0700); err != nil {
+				return err
+			}
 		}
 		if err = desktop.ValidateSharedDirectory(selected.DataDir); err != nil {
 			return err
@@ -140,12 +210,55 @@ func installAt(ctx context.Context, args []string, stdout, stderr io.Writer, exe
 	if err = embedding.VerifyRuntimeTarget(vector, runtime.GOOS, runtime.GOARCH); err != nil {
 		return err
 	}
-	if control.InformationControl != nil {
+	targetContract, err := assembly.CurrentDataContract(assembly.Collaborative)
+	if err != nil {
+		return err
+	}
+	needsUpgradeFlow := exclusiveRecovery || hasUpgradeJ || hasHandoverJ
+	var verdict assembly.CompatibilityVerdict
+	if !needsUpgradeFlow && initialized {
 		if control.Access != nil && control.Access.Handoff != nil && control.Access.Handoff.Phase == "retired" {
 			return errors.New("这份资料已经迁出，请在资料所在设备打开；原入口未更改")
 		}
-		if control.ActiveComposition != verification.Composition {
-			return writeJSON(stdout, entryResult{Schema: "ownward.install/v1", Status: "needs_input", Phase: "migration", Message: "这份资料需要先完成正式迁移；当前安装和资料保持不变"})
+		var inspectErr error
+		verdict, _, inspectErr = inspectDataDirWithLive(ctx, selected.DataDir, targetContract)
+		if errors.Is(inspectErr, boundedstore.ErrNeedsExclusiveRecovery) {
+			if !*doUpgrade {
+				return writeJSON(stdout, entryResult{
+					Schema:        "ownward.install/v1",
+					Status:        "needs_input",
+					Phase:         "upgrade",
+					Message:       "这份资料包含尚未恢复的日志，需要通过 --upgrade 在隔离副本中恢复并完成升级；当前安装和资料保持不变",
+					Reasons:       []string{assembly.ReasonFormatUpgrade},
+					RequiresPause: true,
+					ChangesFormat: true,
+				})
+			}
+			needsUpgradeFlow = true
+		} else if inspectErr != nil {
+			return inspectErr
+		} else {
+			switch verdict.Action {
+			case assembly.ActionReject:
+				return errors.New(verdict.Message)
+			case assembly.ActionUpgradeRequired:
+				if !*doUpgrade {
+					return writeJSON(stdout, entryResult{
+						Schema:                     "ownward.install/v1",
+						Status:                     "needs_input",
+						Phase:                      "upgrade",
+						Message:                    verdict.Message + "；请附加 --upgrade 显式确认升级，当前安装和资料保持不变",
+						Reasons:                    verdict.Reasons,
+						RequiresPause:              verdict.RequiresPause,
+						RebuildsVectors:            verdict.RebuildsVectors,
+						ChangesFormat:              verdict.ChangesFormat,
+						PostWriteRollbackSupported: verdict.PostWriteRollbackSupported,
+					})
+				}
+				needsUpgradeFlow = true
+			case assembly.ActionDirectOpen:
+				// Compatible data: allow seamless installation and (if another unmanaged version is running) smooth service handover.
+			}
 		}
 	}
 	phase = "install"
@@ -156,7 +269,7 @@ func installAt(ctx context.Context, args []string, stdout, stderr io.Writer, exe
 	if err = writeJSON(stdout, entryResult{Schema: "ownward.install/v1", Status: "working", Phase: "installed", Message: "程序与运行资源已校验并安装"}); err != nil {
 		return err
 	}
-	if !initialized {
+	if !initialized && !needsUpgradeFlow {
 		phase = "initialize"
 		intent, _ := json.Marshal(initializationIntent{Schema: "ownward.initialize/v1", Data: selected.DataDir, Composition: verification.Composition})
 		if err = desktop.AtomicWrite(p.State+".preparing", intent, 0600); err != nil {
@@ -171,21 +284,148 @@ func installAt(ctx context.Context, args []string, stdout, stderr io.Writer, exe
 		}
 	}
 	phase = "entry"
-	if control.InformationControl == nil {
+	if control.InformationControl == nil && !needsUpgradeFlow {
 		return errors.New("资料尚未完成首次启用")
 	}
-	if selected.System != "" && selected.System != control.InformationControl.SystemID {
+	systemID := ""
+	if control.InformationControl != nil {
+		systemID = control.InformationControl.SystemID
+	}
+	if selected.System != "" && systemID != "" && selected.System != systemID {
 		return errors.New("资料身份与日常入口不一致")
 	}
-	next := desktop.State{Revision: previous.Revision + 1, Release: release.ID, Executable: installed, Binding: &desktop.Binding{System: control.InformationControl.SystemID, Data: selected.DataDir}, Desktop: *desk || previous.Desktop}
-	if err = desktop.CreateShortcuts(p, installed, next.Desktop); err != nil {
-		return fmt.Errorf("程序已安装，系统入口未完成，可重试: %w", err)
+	next := desktop.State{Revision: previous.Revision + 1, Release: release.ID, Executable: installed, Binding: &desktop.Binding{System: systemID, Data: selected.DataDir}, Desktop: *desk || previous.Desktop}
+	liveClient := newLocalLiveServiceClient(selected.DataDir, verification.Composition, stderr, &p)
+	liveStatus, probeErr := liveClient.ProbeStatus(ctx)
+	if probeErr != nil {
+		return fmt.Errorf("检查运行中服务状态失败（已保留现有入口）: %w", probeErr)
 	}
-	if err = desktop.Save(p.State, next); err != nil {
-		return err
-	}
-	if err = os.Remove(p.State + ".preparing"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	needSmoothSwitch := !needsUpgradeFlow && (hasExistingHandoverJournal(selected.DataDir) || (liveStatus.Alive && (liveStatus.Probing || (liveStatus.CompositionIdentity != "" && liveStatus.CompositionIdentity != verification.Composition))))
+	if needsUpgradeFlow || needSmoothSwitch {
+		if liveStatus.Alive && liveStatus.Managed {
+			return errors.New("此资料库由系统托管服务运行，请使用 ownward service-install --upgrade 完成版本切换；当前桌面入口未更改")
+		}
+		phase = "upgrade"
+		var oldStateJSON json.RawMessage
+		if loadErr == nil {
+			if b, mErr := json.Marshal(previous); mErr == nil {
+				oldStateJSON = json.RawMessage(b)
+			}
+		}
+		newStateBytes, mErr := json.Marshal(next)
+		if mErr != nil {
+			return mErr
+		}
+		preEntries, preBackups := snapshotPreexistingDesktopEntries(p)
+		upReq := assembly.UpgradeRequest{
+			DataDir:                    selected.DataDir,
+			ProductSemantics:           assembly.Collaborative,
+			VectorBundleDir:            filepath.Join(filepath.Dir(installed), "embedding"),
+			KeepRollback:               *keepRollback,
+			ExpectedSystemID:           expectedSystemID,
+			RequireInitializedIdentity: exclusiveRecovery || (journalRecovery && readErr != nil),
+			Activation: boundedstore.UpgradeActivation{
+				Kind:                      "desktop_install",
+				OldExecutable:             previous.Executable,
+				NewExecutable:             installed,
+				DesktopStatePath:          p.State,
+				OldDesktopState:           oldStateJSON,
+				NewDesktopState:           json.RawMessage(newStateBytes),
+				PreexistingDesktopEntries: preEntries,
+				PreexistingDesktopBackups: preBackups,
+			},
+			Live: liveClient,
+			OnProgress: func(ev assembly.UpgradeProgressEvent) {
+				_ = writeJSON(stdout, entryResult{Schema: "ownward.install/v1", Status: "working", Phase: ev.Phase, Message: ev.Message})
+			},
+		}
+		upRes, err := assembly.ExecuteUpgrade(ctx, upReq)
+		if err != nil {
+			return err
+		}
+		if upRes.Status == "rolled_back" {
+			return writeJSON(stdout, entryResult{Schema: "ownward.install/v1", Status: "rolled_back", Phase: "rolled_back", Message: upRes.Message})
+		}
+		resolvedSystemID := systemID
+		if resolvedSystemID == "" {
+			resolvedSystemID = upRes.SystemID
+		}
+		if resolvedSystemID == "" {
+			if afterCtrl, rErr := assembly.ReadLocalIdentity(ctx, selected.DataDir); rErr == nil && afterCtrl.InformationControl != nil {
+				resolvedSystemID = afterCtrl.InformationControl.SystemID
+			}
+		}
+		if expectedSystemID != "" && resolvedSystemID != expectedSystemID {
+			return errors.New("已选择的资料身份与日常入口绑定不一致；当前桌面入口未更改")
+		}
+		if resolvedSystemID == "" {
+			return errors.New("资料尚未完成首次启用，未写入桌面入口")
+		}
+		next.Binding.System = resolvedSystemID
+		curState, curStateErr := desktop.Load(p.State)
+		needsEntrySync := upRes.Phase == "direct" || curStateErr != nil || curState.Executable != next.Executable || curState.Binding == nil || curState.Binding.System != resolvedSystemID
+		if needsEntrySync {
+			// Complete desktop shortcuts & state with full rollback compensation on error
+			// whenever ExecuteUpgrade completed without writing desktop entries (for example,
+			// direct open or resuming a CLI-originated journal).
+			if err = desktop.CreateShortcuts(p, installed, next.Desktop); err != nil {
+				_ = liveClient.RestoreEntrypoints(ctx, boundedstore.UpgradeJournal{
+					EntryState: boundedstore.EntryStateUpdated,
+					Activation: upReq.Activation,
+				})
+				return fmt.Errorf("程序已安装，系统入口未完成，可重试: %w", err)
+			}
+			if err = desktop.Save(p.State, next); err != nil {
+				_ = liveClient.RestoreEntrypoints(ctx, boundedstore.UpgradeJournal{
+					EntryState: boundedstore.EntryStateUpdated,
+					Activation: upReq.Activation,
+				})
+				return err
+			}
+		}
+		if err = os.Remove(p.State + ".preparing"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		preEntries, preBackups := snapshotPreexistingDesktopEntries(p)
+		var oldStateJSON json.RawMessage
+		if loadErr == nil {
+			if b, mErr := json.Marshal(previous); mErr == nil {
+				oldStateJSON = json.RawMessage(b)
+			}
+		}
+		newStateBytes, _ := json.Marshal(next)
+		if err = desktop.CreateShortcuts(p, installed, next.Desktop); err != nil {
+			_ = liveClient.RestoreEntrypoints(ctx, boundedstore.UpgradeJournal{
+				EntryState: boundedstore.EntryStateUpdated,
+				Activation: boundedstore.UpgradeActivation{
+					Kind:                      "desktop_install",
+					DesktopStatePath:          p.State,
+					OldDesktopState:           oldStateJSON,
+					NewDesktopState:           json.RawMessage(newStateBytes),
+					PreexistingDesktopEntries: preEntries,
+					PreexistingDesktopBackups: preBackups,
+				},
+			})
+			return fmt.Errorf("程序已安装，系统入口未完成，可重试: %w", err)
+		}
+		if err = desktop.Save(p.State, next); err != nil {
+			_ = liveClient.RestoreEntrypoints(ctx, boundedstore.UpgradeJournal{
+				EntryState: boundedstore.EntryStateUpdated,
+				Activation: boundedstore.UpgradeActivation{
+					Kind:                      "desktop_install",
+					DesktopStatePath:          p.State,
+					OldDesktopState:           oldStateJSON,
+					NewDesktopState:           json.RawMessage(newStateBytes),
+					PreexistingDesktopEntries: preEntries,
+					PreexistingDesktopBackups: preBackups,
+				},
+			})
+			return err
+		}
+		if err = os.Remove(p.State + ".preparing"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	if *open {
 		phase = "open"
@@ -254,6 +494,16 @@ func (e *entryProblem) Error() string {
 	return e.message
 }
 func (e *entryProblem) Unwrap() error { return e.cause }
+
+func hasExistingUpgradeJournal(dataDir string) bool {
+	_, err := os.Stat(boundedstore.UpgradeJournalPath(dataDir))
+	return err == nil
+}
+
+func hasExistingHandoverJournal(dataDir string) bool {
+	_, err := os.Stat(boundedstore.HandoverJournalPath(dataDir))
+	return err == nil
+}
 
 func sameDataDirectory(a, b string) bool {
 	x, e := normalizeDataDirectory(a)

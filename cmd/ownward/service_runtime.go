@@ -15,29 +15,81 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/adapter/remote"
 	"github.com/HJSunDev/ownward/internal/assembly"
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 )
 
-type serviceHost struct {
-	settings   installation
-	identity   remote.Identity
-	mu         sync.RWMutex
-	runtime    *assembly.Runtime
-	handler    http.Handler
-	closeLocal func()
-	transferMu sync.Mutex
-	receiver   receiverState
-	open       func() (*assembly.Runtime, error)
-	life       context.Context
-	quit       context.CancelFunc
-	jobsMu     sync.Mutex
-	jobs       map[string]*migrationJob
+const serviceProbingFlagFile = "service-probing.flag"
+
+func hasExistingServiceProbingFlag(dataDir string) bool {
+	if strings.TrimSpace(dataDir) == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dataDir, "runtime", serviceProbingFlagFile))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
 }
+
+func managedServiceNeedsProbeGate(dataDir string) bool {
+	if hasExistingServiceProbingFlag(dataDir) {
+		return true
+	}
+	if j, err := boundedstore.ReadUpgradeJournal(dataDir); err == nil {
+		if (j.Phase == boundedstore.UpgradePhaseActivating || j.Phase == boundedstore.UpgradePhaseAdmitting) && !j.Activation.Admitted {
+			return true
+		}
+	}
+	if h, err := boundedstore.ReadHandoverJournal(dataDir); err == nil {
+		if !h.TargetAdmitted {
+			switch h.Phase {
+			case "probing", "entry_updating", "entry_updated", boundedstore.UpgradePhaseAdmitting:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type serviceHost struct {
+	settings           installation
+	identity           remote.Identity
+	mu                 sync.RWMutex
+	runtime            *assembly.Runtime
+	handler            http.Handler
+	closeLocal         func()
+	transferMu         sync.Mutex
+	receiver           receiverState
+	open               func() (*assembly.Runtime, error)
+	life               context.Context
+	quit               context.CancelFunc
+	jobsMu             sync.Mutex
+	jobs               map[string]*migrationJob
+	admittingGate      *atomic.Bool
+	targetDataContract *boundedstore.DataContract
+}
+
+func (h *serviceHost) isAdmitting() bool {
+	return h.admittingGate == nil || h.admittingGate.Load()
+}
+
+func (h *serviceHost) dataContract() (boundedstore.DataContract, error) {
+	if h.targetDataContract != nil {
+		return *h.targetDataContract, nil
+	}
+	h.mu.RLock()
+	rt := h.runtime
+	h.mu.RUnlock()
+	if rt != nil {
+		return rt.DataContract(), nil
+	}
+	return assembly.CurrentDataContract(assembly.Collaborative)
+}
+
 type migrationJob struct {
 	done   chan struct{}
 	result receiverState
@@ -66,12 +118,17 @@ func serveInstallationReady(parent context.Context, s installation, identity rem
 		return err
 	}
 	h := &serviceHost{settings: s, identity: identity, life: ctx, quit: cancel, jobs: map[string]*migrationJob{}}
+	if managedServiceNeedsProbeGate(s.DataDir) {
+		gate := &atomic.Bool{}
+		gate.Store(false)
+		h.admittingGate = gate
+	}
 	h.open = func() (*assembly.Runtime, error) {
 		bundle, err := currentVectorBundleDirectory()
 		if err != nil {
 			return nil, err
 		}
-		return assembly.Open(assembly.Request{DataDir: s.DataDir, ProductSemantics: assembly.Collaborative, VectorBundleDir: bundle})
+		return assembly.Open(assembly.Request{DataDir: s.DataDir, ProductSemantics: assembly.Collaborative, VectorBundleDir: bundle, AllowProbingOpen: managedServiceNeedsProbeGate(s.DataDir)})
 	}
 	if data, err := s.vault().Load("installation", "receiver"); err == nil {
 		if err := json.Unmarshal([]byte(data), &h.receiver); err != nil {
@@ -80,7 +137,10 @@ func serveInstallationReady(parent context.Context, s installation, identity rem
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	state, stateErr := assembly.ReadControlAt(s.DataDir)
+	state, stateErr := assembly.ReadLocalIdentity(ctx, s.DataDir)
+	if errors.Is(stateErr, boundedstore.ErrNeedsExclusiveRecovery) {
+		state, stateErr = assembly.ReadControlAt(s.DataDir)
+	}
 	if stateErr == nil && state.Access != nil && state.Access.Handoff != nil && state.Access.Handoff.Phase == "retired" {
 		h.handler = retiredHandler(s.Location, state.Access.Handoff)
 	} else if s.Source == nil || (stateErr == nil && state.Access != nil && state.Access.Handoff != nil && state.Access.Handoff.Phase == "active") {
@@ -156,10 +216,16 @@ func (h *serviceHost) activateRuntime() error {
 		r.Close()
 		return errors.New("部署身份与资产体系不一致")
 	}
-	s := controlHTTPServer{server: productServer(r), control: r.UserControl(), product: r.Management(), kernel: r.UnderlyingKernel(), generation: r.OperationGeneration}
+	s := controlHTTPServer{server: productServer(r), control: r.UserControl(), product: r.Management(), kernel: r.UnderlyingKernel(), runtime: r, generation: r.OperationGeneration}
 	var closeLocal func()
 	if h.settings.Name != "" {
-		closeLocal, err = startManagedLocal(h.settings, r, h.quit)
+		probeGate := h.admittingGate != nil && !h.admittingGate.Load()
+		closeLocal, err = startManagedLocalGated(h.settings, r, h.admittingGate, probeGate, func() error {
+			if remErr := os.Remove(filepath.Join(h.settings.DataDir, "runtime", serviceProbingFlagFile)); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				return fmt.Errorf("清除托管服务探测门禁标志失败: %w", remErr)
+			}
+			return nil
+		}, h.quit)
 		if err != nil {
 			r.Close()
 			return err
@@ -183,6 +249,10 @@ func (h *serviceHost) activateRuntime() error {
 func (h *serviceHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Origin") != "" {
 		http.Error(w, "origin not supported", 403)
+		return
+	}
+	if !h.isAdmitting() {
+		http.Error(w, "服务正在完成升级健康探测，暂未对外开放", http.StatusServiceUnavailable)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/remote/receive/") {
@@ -216,6 +286,40 @@ func (h *serviceHost) saveReceiver() error {
 		return err
 	}
 	return h.settings.vault().Save("installation", "receiver", string(data))
+}
+
+func sameReceiverServiceBinding(a, b contract.Location) bool {
+	return a.ServiceID != "" &&
+		a.ServiceID == b.ServiceID &&
+		a.SystemID == b.SystemID &&
+		a.Endpoint == b.Endpoint &&
+		a.Certificate == b.Certificate
+}
+
+func isAbsentOrEmptyRuntimeShell(dataDir string) (bool, error) {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Name() != "runtime" || !e.IsDir() {
+			return false, nil
+		}
+		rtEntries, rErr := os.ReadDir(filepath.Join(dataDir, "runtime"))
+		if rErr != nil {
+			return false, rErr
+		}
+		for _, re := range rtEntries {
+			// Only an empty runtime dir or transient lock files count as empty metadata shell.
+			if re.IsDir() || !strings.HasSuffix(re.Name(), ".lock") {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 func handoffSize(dataDir string) (int64, error) {
@@ -312,7 +416,11 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 				}
 				var state contract.ControlState
 				if err == nil {
-					state, err = assembly.StageHandoff(archivePath, stage)
+					var targetDC boundedstore.DataContract
+					targetDC, err = h.dataContract()
+					if err == nil {
+						state, err = assembly.StageHandoffForContract(archivePath, stage, targetDC)
+					}
 					if err == nil {
 						err = assembly.ValidateHandoffData(stage)
 					}
@@ -330,9 +438,10 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 		out = h.receiver
 	} else {
 		var in struct {
-			ID     string        `json:"id"`
-			Permit *signedPermit `json:"permit,omitempty"`
-			Bytes  int64         `json:"bytes,omitempty"`
+			ID             string                     `json:"id"`
+			Permit         *signedPermit              `json:"permit,omitempty"`
+			Bytes          int64                      `json:"bytes,omitempty"`
+			SourceContract *boundedstore.DataContract `json:"source_data_contract,omitempty"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		decoder.DisallowUnknownFields()
@@ -352,6 +461,20 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 				err = errors.New("目的地剩余容量不足")
 				break
 			}
+			var dcPtr *boundedstore.DataContract
+			if dc, dcErr := h.dataContract(); dcErr == nil {
+				dcPtr = &dc
+			}
+			if in.SourceContract != nil {
+				if dcPtr == nil {
+					err = errors.New("目的地无法核实数据契约")
+					break
+				}
+				if _, compatErr := assembly.AssessHandoffCompatibility(*in.SourceContract, *dcPtr); compatErr != nil {
+					err = compatErr
+					break
+				}
+			}
 			if h.receiver.ID != "" && h.receiver.ID != in.ID && h.receiver.Status != "cancelled" {
 				err = errors.New("目的地已有另一次交接")
 			} else if h.receiver.ID == in.ID && h.receiver.Status == "cancelled" {
@@ -361,9 +484,10 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 				err = h.saveReceiver()
 			}
 			out = struct {
-				Location contract.Location `json:"location"`
-				State    receiverState     `json:"state"`
-			}{h.settings.Location, h.receiver}
+				Location     contract.Location          `json:"location"`
+				State        receiverState              `json:"state"`
+				DataContract *boundedstore.DataContract `json:"data_contract,omitempty"`
+			}{h.settings.Location, h.receiver, dcPtr}
 		case "status":
 			if h.receiver.ID != in.ID {
 				err = errors.New("目的地没有此交接")
@@ -395,7 +519,48 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 			if err = remote.Verify(*h.settings.Source, permit.Handoff, permit.Signature); err != nil {
 				break
 			}
-			if permit.Handoff.Snapshot != h.receiver.Snapshot || permit.Handoff.Target != h.settings.Location || permit.Handoff.ID != in.ID || h.receiver.Status == "cancelled" {
+			if permit.Handoff.Snapshot != h.receiver.Snapshot || permit.Handoff.ID != in.ID || h.receiver.Status == "cancelled" {
+				err = errors.New("接管许可与已核对快照不一致")
+				break
+			}
+			targetExactMatch := permit.Handoff.Target == h.settings.Location
+			targetOK := targetExactMatch
+			if !targetOK && sameReceiverServiceBinding(permit.Handoff.Target, h.settings.Location) {
+				// R16-3: Once a handoff permit has been durably accepted/activated on this
+				// receiver, a subsequent compatible upgrade updates Location.Composition /
+				// Compatibility while keeping ServiceID/SystemID/Endpoint/Certificate intact.
+				// Allow idempotent acknowledgement ONLY for the exact already-consumed
+				// target binding recorded in receiver.Permit or the active store authority!
+				if h.receiver.Status == "active" && h.receiver.Permit != nil &&
+					h.receiver.Permit.Handoff.ID == in.ID &&
+					h.receiver.Permit.Handoff.Snapshot == permit.Handoff.Snapshot &&
+					h.receiver.Permit.Handoff.Target == permit.Handoff.Target {
+					targetOK = true
+				} else {
+					var state contract.ControlState
+					var stateErr error
+					h.mu.RLock()
+					rt := h.runtime
+					h.mu.RUnlock()
+					if rt != nil {
+						state = rt.UserControl().State()
+						stateErr = state.ReadError
+					} else if emptyDest, emptyErr := isAbsentOrEmptyRuntimeShell(h.settings.DataDir); emptyErr == nil && !emptyDest {
+						state, stateErr = assembly.ReadLocalIdentity(r.Context(), h.settings.DataDir)
+						if errors.Is(stateErr, boundedstore.ErrNeedsExclusiveRecovery) {
+							state, stateErr = assembly.ReadControlAt(h.settings.DataDir)
+						}
+					}
+					if stateErr == nil && state.Access != nil && state.Access.Handoff != nil &&
+						state.Access.Handoff.Phase == "active" &&
+						state.Access.Handoff.ID == in.ID &&
+						state.Access.Handoff.Snapshot == permit.Handoff.Snapshot &&
+						state.Access.Handoff.Target == permit.Handoff.Target {
+						targetOK = true
+					}
+				}
+			}
+			if !targetOK {
 				err = errors.New("接管许可与已核对快照不一致")
 				break
 			}
@@ -406,15 +571,39 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					break
 				}
-				if _, statErr := os.Stat(h.settings.DataDir); errors.Is(statErr, os.ErrNotExist) {
+				emptyDest, emptyErr := isAbsentOrEmptyRuntimeShell(h.settings.DataDir)
+				if emptyErr != nil {
+					err = emptyErr
+				} else if emptyDest {
+					if !targetExactMatch {
+						err = errors.New("接管许可与已核对快照不一致")
+						break
+					}
 					if err = assembly.ActivateHandoff(stage, permit.Handoff); err != nil {
 						break
 					}
+					if err = os.RemoveAll(h.settings.DataDir); err != nil {
+						break
+					}
 					err = os.Rename(stage, h.settings.DataDir)
-				} else if statErr != nil {
-					err = statErr
 				} else {
-					state, stateErr := assembly.ReadControlAt(h.settings.DataDir)
+					// R15-4: When this host already holds L3 via an active runtime,
+					// reconcile against the live authority directly instead of calling
+					// ReadControlAt (which would re-contend on our own L3 lock).
+					var state contract.ControlState
+					var stateErr error
+					h.mu.RLock()
+					rt := h.runtime
+					h.mu.RUnlock()
+					if rt != nil {
+						state = rt.UserControl().State()
+						stateErr = state.ReadError
+					} else {
+						state, stateErr = assembly.ReadLocalIdentity(r.Context(), h.settings.DataDir)
+						if errors.Is(stateErr, boundedstore.ErrNeedsExclusiveRecovery) {
+							state, stateErr = assembly.ReadControlAt(h.settings.DataDir)
+						}
+					}
 					if stateErr != nil || state.Access == nil || state.Access.Handoff == nil || state.Access.Handoff.ID != in.ID || state.Access.Handoff.Phase != "active" {
 						err = errors.New("目的地已有其他数据")
 					}
@@ -431,8 +620,12 @@ func (h *serviceHost) receive(w http.ResponseWriter, r *http.Request) {
 					h.receiver.Status = "active"
 					err = h.saveReceiver()
 				}
-				if err == nil {
-					err = os.RemoveAll(root)
+			}
+			// R15-5: Transfer archive cleanup is a separate obligation from receiver=active;
+			// ALWAYS retry removing transfers/<id> even when receiver.Status is already "active".
+			if err == nil {
+				if remErr := os.RemoveAll(root); remErr != nil {
+					err = fmt.Errorf("已接管，接收迁移材料清理未完成: %w", remErr)
 				}
 			}
 			out = h.receiver
@@ -502,8 +695,12 @@ func (h *serviceHost) migrate(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, informationcontrol.ErrHandoffNotFound) {
 			break
 		}
-		if in.Target.ServiceID == h.settings.Location.ServiceID || in.Target.Composition != h.settings.Location.Composition || in.Target.SystemID != h.settings.Location.SystemID {
-			err = errors.New("请选择同一发布组合下的独立迁移目的地")
+		if in.Target.ServiceID == h.settings.Location.ServiceID || in.Target.SystemID != h.settings.Location.SystemID {
+			err = errors.New("请选择同一信息体系下的独立迁移目的地")
+			break
+		}
+		if in.Target.Composition != h.settings.Location.Composition && in.Target.Compatibility == "" {
+			err = errors.New("请选择同一发布组合或兼容数据契约的独立迁移目的地")
 			break
 		}
 		var client *http.Client
@@ -512,21 +709,37 @@ func (h *serviceHost) migrate(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		var ready struct {
-			Location contract.Location `json:"location"`
-			State    receiverState     `json:"state"`
+			Location     contract.Location          `json:"location"`
+			State        receiverState              `json:"state"`
+			DataContract *boundedstore.DataContract `json:"data_contract,omitempty"`
 		}
 		var bytes int64
 		bytes, err = handoffSize(h.settings.DataDir)
 		if err != nil {
 			break
 		}
-		err = remoteCall(ctx, client, in.Target, "/remote/receive/prepare", "", map[string]any{"id": in.ID, "bytes": bytes}, &ready)
+		preparePayload := map[string]any{"id": in.ID, "bytes": bytes}
+		if in.Target.Composition != h.settings.Location.Composition {
+			srcDC := runtime.DataContract()
+			preparePayload["source_data_contract"] = &srcDC
+		}
+		err = remoteCall(ctx, client, in.Target, "/remote/receive/prepare", "", preparePayload, &ready)
 		if err != nil {
 			break
 		}
 		if ready.Location != in.Target {
 			err = errors.New("目的地身份发生变化")
 			break
+		}
+		if in.Target.Composition != h.settings.Location.Composition {
+			if ready.DataContract == nil {
+				err = errors.New("目的地未声明兼容数据契约，拒绝跨组合异地交接")
+				break
+			}
+			if _, compatErr := assembly.AssessHandoffCompatibility(runtime.DataContract(), *ready.DataContract); compatErr != nil {
+				err = compatErr
+				break
+			}
 		}
 		out, err = runtime.UserControl().PrepareHandoff(ctx, in.ID, in.Target)
 	case "start":
@@ -780,25 +993,77 @@ func (h *serviceHost) cleanCancelled(ctx context.Context, runtime *assembly.Runt
 	if state.ReadError != nil {
 		return state.ReadError
 	}
-	pending := false
+	pendingCancelled := false
 	if state.Access != nil {
 		for _, cancelled := range state.Access.Cancelled {
-			pending = pending || !cancelled.Cleaned
+			pendingCancelled = pendingCancelled || !cancelled.Cleaned
 		}
 	}
-	if !pending {
+	// Lock-free disk presence check before TryLock so we never touch h.receiver
+	// without holding h.transferMu (race-free under -race, R15-5).
+	// R16-5: Never treat directory enumeration errors as "empty/clean"! Only a
+	// confirmed ErrNotExist or a verified empty directory proves no residual archive.
+	hasTransferDirs := false
+	transfersDir := ""
+	if h.settings.Root != "" {
+		transfersDir = filepath.Join(h.settings.Root, "transfers")
+		entries, err := os.ReadDir(transfersDir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("检查迁移材料目录失败: %w", err)
+			}
+		} else if len(entries) > 0 {
+			hasTransferDirs = true
+		}
+	}
+	if !pendingCancelled && !hasTransferDirs {
 		return nil
 	}
 	// The migration holds transferMu through Runtime.Close, which waits for
 	// this worker. Never block shutdown on that same lock. The existing cleanup
 	// loop retries a busy writer; no directory is declared clean meanwhile.
 	if !h.transferMu.TryLock() {
-		return errors.New("迁移仍在处理，取消清理将自动接续")
+		return errors.New("迁移仍在处理，迁移材料清理将自动接续")
 	}
 	defer h.transferMu.Unlock()
 	state = runtime.UserControl().State()
 	if state.ReadError != nil {
 		return state.ReadError
+	}
+	if transfersDir != "" {
+		entries, err := os.ReadDir(transfersDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if len(entries) > 0 {
+			keep := map[string]bool{}
+			activeHandoffID := ""
+			if state.Access != nil {
+				if state.Access.Handoff != nil && state.Access.Handoff.ID != "" {
+					if state.Access.Handoff.Phase == "active" {
+						activeHandoffID = state.Access.Handoff.ID
+					} else {
+						keep[state.Access.Handoff.ID] = true
+					}
+				}
+				for _, cancelled := range state.Access.Cancelled {
+					if !cancelled.Cleaned && cancelled.ID != "" {
+						keep[cancelled.ID] = true
+					}
+				}
+			}
+			if h.receiver.ID != "" && (h.receiver.Status == "prepared" || h.receiver.Status == "ready") && h.receiver.ID != activeHandoffID {
+				keep[h.receiver.ID] = true
+			}
+			for _, entry := range entries {
+				if keep[entry.Name()] {
+					continue
+				}
+				if remErr := os.RemoveAll(filepath.Join(transfersDir, entry.Name())); remErr != nil {
+					return fmt.Errorf("已接管迁移材料清理未完成: %w", remErr)
+				}
+			}
+		}
 	}
 	if state.Access == nil {
 		return nil

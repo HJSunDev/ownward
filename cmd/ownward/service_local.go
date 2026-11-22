@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/adapter/remote"
@@ -14,6 +16,12 @@ import (
 )
 
 func startManagedLocal(s installation, r *assembly.Runtime, quit ...func()) (func(), error) {
+	admitting := &atomic.Bool{}
+	admitting.Store(true)
+	return startManagedLocalGated(s, r, admitting, false, nil, quit...)
+}
+
+func startManagedLocalGated(s installation, r *assembly.Runtime, admitting *atomic.Bool, probeGate bool, onAdmit func() error, quit ...func()) (func(), error) {
 	identity, dataIdentity, err := sharedMCPIdentity(s.DataDir, version, r.Composition().Composition)
 	if err != nil {
 		return nil, err
@@ -22,7 +30,23 @@ func startManagedLocal(s installation, r *assembly.Runtime, quit ...func()) (fun
 	if err != nil {
 		return nil, err
 	}
-	secured := controlHTTPServer{server: productServer(r), control: r.UserControl(), product: r.Management(), kernel: r.UnderlyingKernel(), generation: r.OperationGeneration, vault: s.vault(), recovery: proof, dataDir: s.DataDir}
+	if admitting == nil {
+		admitting = &atomic.Bool{}
+		admitting.Store(!probeGate)
+	}
+	secured := &controlHTTPServer{
+		server:          productServer(r),
+		control:         r.UserControl(),
+		product:         r.Management(),
+		kernel:          r.UnderlyingKernel(),
+		runtime:         r,
+		generation:      r.OperationGeneration,
+		vault:           s.vault(),
+		recovery:        proof,
+		dataDir:         s.DataDir,
+		admitting:       admitting,
+		serviceIdentity: identity,
+	}
 	secured.window, err = newOwnerWindow(r, s.DataDir)
 	if err != nil {
 		return nil, err
@@ -38,10 +62,46 @@ func startManagedLocal(s installation, r *assembly.Runtime, quit ...func()) (fun
 		return nil, err
 	}
 	d := &sharedMCPDescriptor{Schema: "ownward.shared-mcp/v1", PID: os.Getpid(), Endpoint: "http://" + listener.Addr().String(), BearerToken: connectionID(), ServiceIdentity: identity, DataIdentity: dataIdentity, StartedAt: time.Now().UTC().Format(time.RFC3339), ManagedRoot: s.Root}
+	mainPath := filepath.Join(s.DataDir, "runtime", "mcp-service.json")
+	probingPath := filepath.Join(s.DataDir, "runtime", "mcp-service.probing.json")
+	if err := os.MkdirAll(filepath.Dir(mainPath), 0700); err != nil {
+		listener.Close()
+		return nil, err
+	}
+	removeOwned := func(target string) {
+		if cur, rErr := readSharedMCPDescriptor(target); rErr == nil && cur.PID == d.PID && cur.ServiceIdentity == d.ServiceIdentity {
+			_ = os.Remove(target)
+		}
+	}
+	secured.SetPublishAdmitted(func() error {
+		if onAdmit != nil {
+			if err := onAdmit(); err != nil {
+				return err
+			}
+		}
+		if err := atomicWriteSharedMCPDescriptor(mainPath, d); err != nil {
+			return err
+		}
+		_ = secured.PublishOwnerEntry(d.Endpoint)
+		removeOwned(probingPath)
+		return nil
+	})
 	base := secured.HTTPHandler()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == sharedMCPStatusPath {
-			_ = json.NewEncoder(w).Encode(map[string]string{"service_identity": identity, "composition_identity": r.Composition().Composition})
+			payload := map[string]string{
+				"service_identity":     identity,
+				"composition_identity": r.Composition().Composition,
+				"upgrade_protocol":     "v1",
+				"admitting":            strconv.FormatBool(admitting.Load()),
+			}
+			if sid := secured.StoreID(); sid != "" {
+				payload["store_id"] = sid
+			}
+			if exePath, exeErr := os.Executable(); exeErr == nil && filepath.IsAbs(exePath) {
+				payload["executable"] = filepath.Clean(exePath)
+			}
+			_ = json.NewEncoder(w).Encode(payload)
 			return
 		}
 		if request.URL.Path == sharedMCPShutdownPath {
@@ -51,15 +111,25 @@ func startManagedLocal(s installation, r *assembly.Runtime, quit ...func()) (fun
 		base.ServeHTTP(w, request)
 	})
 	life, cancel := context.WithCancel(context.Background())
-	server := &http.Server{Handler: mountOwnerWindow(bearerTokenHandler(handler, d.BearerToken), secured.BrowserHandler(d.Endpoint)), ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return life }}
-	_ = secured.PublishOwnerEntry(d.Endpoint) // optional, rebuildable window hint
-	path := filepath.Join(s.DataDir, "runtime", "mcp-service.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		cancel()
-		listener.Close()
-		return nil, err
+	browser := secured.BrowserHandler(d.Endpoint)
+	if browser != nil {
+		rawBrowser := browser
+		browser = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !admitting.Load() {
+				http.Error(w, "service probing, not yet admitting", http.StatusServiceUnavailable)
+				return
+			}
+			rawBrowser.ServeHTTP(w, req)
+		})
 	}
-	if err := atomicWriteSharedMCPDescriptor(path, d); err != nil {
+	server := &http.Server{Handler: mountOwnerWindow(bearerTokenHandler(handler, d.BearerToken), browser), ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return life }}
+	activePath := mainPath
+	if probeGate {
+		activePath = probingPath
+	} else {
+		_ = secured.PublishOwnerEntry(d.Endpoint) // optional, rebuildable window hint
+	}
+	if err := atomicWriteSharedMCPDescriptor(activePath, d); err != nil {
 		cancel()
 		listener.Close()
 		return nil, err
@@ -69,6 +139,7 @@ func startManagedLocal(s installation, r *assembly.Runtime, quit ...func()) (fun
 		cancel()
 		_ = remote.Shutdown(context.Background(), server)
 		_ = server.Close()
-		_ = os.Remove(path)
+		removeOwned(probingPath)
+		removeOwned(mainPath)
 	}, nil
 }

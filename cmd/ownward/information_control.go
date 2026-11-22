@@ -8,13 +8,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/adapter/localowner"
 	"github.com/HJSunDev/ownward/internal/adapter/ownerwindow"
+	"github.com/HJSunDev/ownward/internal/assembly"
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -22,6 +28,8 @@ import (
 
 const principalHeader = "X-Ownward-Principal"
 const controlPrefix = "/__ownward/control/"
+const upgradeSessionHeader = "X-Ownward-Upgrade-Session"
+const upgradeFenceHeader = "X-Ownward-Upgrade-Fence"
 
 func (s controlHTTPServer) previewAsset(ctx context.Context, v contract.AssetVersion) (domain.Information, error) {
 	if bounded, ok := s.kernel.(interface {
@@ -39,15 +47,60 @@ func ownerRecoveryScope(dataDir string) string {
 }
 
 type controlHTTPServer struct {
-	server     httpMCPServer
-	control    *informationcontrol.Control
-	product    *informationcontrol.Product
-	kernel     contract.ProductCapability
-	vault      localowner.Vault
-	recovery   string
-	generation func() uint64
-	window     *ownerwindow.Server
-	dataDir    string
+	server          httpMCPServer
+	control         *informationcontrol.Control
+	product         *informationcontrol.Product
+	kernel          contract.ProductCapability
+	runtime         *assembly.Runtime
+	vault           localowner.Vault
+	recovery        string
+	generation      func() uint64
+	window          *ownerwindow.Server
+	dataDir         string
+	admitting       *atomic.Bool
+	serviceIdentity string
+	publishAdmitted func() error
+}
+
+func (s controlHTTPServer) isAdmitting() bool {
+	return s.admitting == nil || s.admitting.Load()
+}
+
+func (s controlHTTPServer) store() *boundedstore.Store {
+	if s.runtime == nil {
+		return nil
+	}
+	st := s.runtime.Streaming()
+	if st == nil {
+		return nil
+	}
+	return st.Store
+}
+
+func (s controlHTTPServer) StoreID() string {
+	if st := s.store(); st != nil {
+		return st.StoreID()
+	}
+	return ""
+}
+
+func (s *controlHTTPServer) SetPublishAdmitted(fn func() error) {
+	s.publishAdmitted = fn
+}
+
+func (s controlHTTPServer) IsAdmitting() bool {
+	return s.isAdmitting()
+}
+
+func isProbeAllowedPath(method, path string) bool {
+	switch path {
+	case sharedMCPStatusPath, controlPrefix + "identity", controlPrefix + "inspect":
+		return method == http.MethodGet
+	case controlPrefix + "admit", controlPrefix + "upgrade/sync-activation", sharedMCPShutdownPath:
+		return method == http.MethodPost
+	default:
+		return false
+	}
 }
 
 // 独立恢复通道只在当前 OS 用户受保护的凭据区交付；服务启动令牌没有恢复权。
@@ -94,10 +147,17 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 			http.Error(w, "origin not supported", 403)
 			return
 		}
+		if !s.isAdmitting() && !isProbeAllowedPath(r.Method, r.URL.Path) {
+			http.Error(w, "service probing, not yet admitting", http.StatusServiceUnavailable)
+			return
+		}
 		ctx := informationcontrol.Authenticate(r.Context(), r.Header.Get(principalHeader))
 		r = r.WithContext(ctx)
 		if !strings.HasPrefix(r.URL.Path, controlPrefix) {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if handled := s.handleLocalLifecycleControl(w, r, ctx); handled {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -280,4 +340,407 @@ func (s controlHTTPServer) preview(ctx context.Context, op contract.ManagementRe
 		return nil, err
 	}
 	return map[string]string{"message": text, "decision": op.Decision}, nil
+}
+
+// handleLocalLifecycleControl serves strictly local-only (Bearer-protected, never
+// remotely routed) inspection, admission, online rebuild, and Regime B upgrade
+// coordination endpoints.
+func (s controlHTTPServer) handleLocalLifecycleControl(w http.ResponseWriter, r *http.Request, ctx context.Context) bool {
+	sub := strings.TrimPrefix(r.URL.Path, controlPrefix)
+	switch sub {
+	case "inspect":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		ins, err := st.InspectLiveStore(ctx, s.dataDir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ins)
+		return true
+
+	case "admit":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		var in struct {
+			OpID            string `json:"op_id"`
+			TargetStoreID   string `json:"target_store_id"`
+			ServiceIdentity string `json:"service_identity"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.TrimSpace(in.OpID) == "" {
+			if err := st.AdmitDirectHandover(ctx, in.TargetStoreID, in.ServiceIdentity, s.serviceIdentity, func() error {
+				if s.publishAdmitted != nil {
+					if err := s.publishAdmitted(); err != nil {
+						return err
+					}
+				}
+				if s.admitting != nil {
+					s.admitting.Store(true)
+				}
+				return nil
+			}); err != nil {
+				status := http.StatusInternalServerError
+				if strings.Contains(err.Error(), "mismatch") {
+					status = http.StatusConflict
+				}
+				http.Error(w, err.Error(), status)
+				return true
+			}
+			_ = json.NewEncoder(w).Encode(boundedstore.AdmitResult{
+				Admitted:  true,
+				Finalized: true,
+				Phase:     "direct",
+			})
+			return true
+		}
+		res, err := st.AdmitUpgrade(ctx, in.OpID, in.TargetStoreID, in.ServiceIdentity, s.isAdmitting, func() error {
+			if s.publishAdmitted != nil {
+				if err := s.publishAdmitted(); err != nil {
+					return err
+				}
+			}
+			if s.admitting != nil {
+				s.admitting.Store(true)
+			}
+			return nil
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		_ = json.NewEncoder(w).Encode(res)
+		return true
+
+	case "rebuild":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		if s.runtime == nil || s.runtime.Streaming() == nil {
+			http.Error(w, "streaming runtime unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		if s.control != nil && s.control.SystemID() != "" {
+			bound, finish, err := s.control.Begin(ctx, contract.ManagePermission)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return true
+			}
+			ctx = bound
+			if err := finish(); err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return true
+			}
+		}
+		var in struct {
+			Action string `json:"action"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimSpace(in.Action) {
+		case "status":
+			st, err := s.runtime.Streaming().RebuildStatus(ctx)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"active": st != nil, "state": st})
+		case "cancel":
+			cancelled, err := s.runtime.Streaming().CancelRebuild(ctx)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"cancelled": cancelled})
+		case "", "run":
+			counts, err := s.runtime.Kernel().Maintain(ctx, true)
+			if err != nil {
+				code := http.StatusInternalServerError
+				if errors.Is(err, boundedstore.ErrRebuildBusyRetryable) {
+					code = http.StatusServiceUnavailable
+				} else if errors.Is(err, boundedstore.ErrInsufficientDiskSpace) {
+					code = http.StatusInsufficientStorage
+				}
+				http.Error(w, err.Error(), code)
+				return true
+			}
+			_ = json.NewEncoder(w).Encode(counts)
+		default:
+			http.Error(w, "unknown rebuild action", http.StatusBadRequest)
+		}
+		return true
+
+	case "upgrade/session":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		var req boundedstore.UpgradeJournal
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		info, err := st.StartUpgradeSession(ctx, req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(info)
+		return true
+
+	case "upgrade/session/watch":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		sid := strings.TrimSpace(r.URL.Query().Get("id"))
+		if sid == "" {
+			http.Error(w, "missing session id", http.StatusBadRequest)
+			return true
+		}
+		wait := 20 * time.Second
+		if raw := r.URL.Query().Get("timeout_ms"); raw != "" {
+			if ms, err := strconv.Atoi(raw); err == nil && ms > 0 && ms <= 25000 {
+				wait = time.Duration(ms) * time.Millisecond
+			}
+		}
+		watchCtx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		revoked, err := st.WatchUpgradeSession(watchCtx, sid)
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			if ctx.Err() != nil {
+				return true
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": revoked, "timeout": !revoked && errors.Is(err, context.DeadlineExceeded)})
+		return true
+
+	case "upgrade/progress":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		var in struct {
+			SessionID  string `json:"session_id"`
+			FenceToken string `json:"fence_token"`
+			NextPhase  string `json:"next_phase"`
+			CopyState  string `json:"copy_state"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		if err := st.AdvanceUpgradeProgress(ctx, in.SessionID, in.FenceToken, in.NextPhase, in.CopyState); err != nil {
+			if errors.Is(err, boundedstore.ErrSessionRevoked) {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return true
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		return true
+
+	case "upgrade/manifest-page":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		if err := st.VerifyUpgradeSessionActive(ctx, r.Header.Get(upgradeSessionHeader), r.Header.Get(upgradeFenceHeader)); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		var in struct {
+			Cursor string `json:"cursor"`
+			Limit  int    `json:"limit"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		items, nextCursor, writeSeq, err := st.ManifestDiffPage(ctx, in.Cursor, in.Limit)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items":     items,
+			"next":      nextCursor,
+			"write_seq": writeSeq,
+		})
+		return true
+
+	case "upgrade/embedding-input":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		if err := st.VerifyUpgradeSessionActive(ctx, r.Header.Get(upgradeSessionHeader), r.Header.Get(upgradeFenceHeader)); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		var in struct {
+			ID       string `json:"id"`
+			Revision uint64 `json:"revision"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil || in.ID == "" || in.Revision == 0 {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		inp, err := st.ReadEmbeddingInput(ctx, in.ID, in.Revision, core.MaxRawEmbeddingBytes)
+		if err != nil {
+			code := http.StatusNotFound
+			if !errors.Is(err, boundedstore.ErrNotFound) {
+				code = http.StatusConflict
+			}
+			http.Error(w, err.Error(), code)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(inp)
+		return true
+
+	case "upgrade/commit":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		res, err := st.CommitUpgradeJournal(ctx)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+		return true
+
+	case "upgrade/mark-entry-updated":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		var in struct {
+			OpID string `json:"op_id"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		res, err := st.MarkUpgradeEntryUpdated(ctx, in.OpID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+		return true
+
+	case "upgrade/sync-activation":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		st := s.store()
+		if st == nil {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		var in struct {
+			OpID       string                         `json:"op_id"`
+			Activation boundedstore.UpgradeActivation `json:"activation"`
+			EntryState string                         `json:"entry_state"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return true
+		}
+		res, err := st.SyncUpgradeActivation(ctx, in.OpID, in.Activation, in.EntryState)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+		return true
+	}
+	return false
 }
