@@ -76,7 +76,10 @@ go run ./cmd/ownward-release \
 
 Run release construction on the target platform. It seals the actual vector
 bundle into the executable through a build overlay, leaving the source
-composition unchanged. Windows releases use the GUI subsystem, preserving
+composition unchanged, and writes a complete runnable bundle to
+`dist/ownward-<os>-<arch>/` containing the matched executable
+(`bin/ownward.exe` on Windows, `bin/ownward` on Linux/macOS) and
+`bin/embedding/`. Windows releases use the GUI subsystem, preserving
 automation streams while avoiding a console flash when clicked. Packaging
 checks the platform, runtime executable and all distributed file hashes.
 
@@ -121,6 +124,9 @@ inherited environment variables. Never commit personal information assets.
 
 ## Use
 
+Run the commands below from a built release directory (`dist/ownward-<os>-<arch>/`).
+On Windows, use `bin/ownward.exe` instead of `bin/ownward`.
+
 ```sh
 bin/ownward rules
 bin/ownward setup
@@ -147,9 +153,7 @@ Run the MCP adapter with:
 bin/ownward mcp
 ```
 
-The repository's [project-scoped Codex configuration](.codex/config.toml) launches
-the built adapter with isolated assets under `.ownward/codex`. `mcp` is a
-connect-or-start stdio adapter: the first client starts one authenticated loopback
+`mcp` is a connect-or-start stdio adapter: the first client starts one authenticated loopback
 core for that data directory, and later clients connect to the same authoritative
 core. Client exit does not create or destroy private product state. The MCP server
 supplies agents with Ownward's collaboration rules; adapter-private prompts are not
@@ -250,11 +254,17 @@ gofmt -l $(git ls-files '*.go')
 go vet ./...
 go test ./...
 go build ./...
-go build -trimpath -ldflags="-s -w -X main.version=COMMIT_SHA" -o bin/ownward ./cmd/ownward
 python benchmarks/acceptance/suite/run.py check
 python benchmarks/acceptance/suite/run.py self-check
-go run ./cmd/ownward-production-storage --binary bin/ownward.exe --candidate COMMIT_SHA --workspace .tmp/production-storage --output production-storage-report.json
 ```
+
+To verify production-scale storage against a release bundle built with `--version COMMIT_SHA` under [Build](#build), pass its sealed executable inside `dist/ownward-<os>-<arch>/` (`bin/ownward.exe` on Windows, `bin/ownward` on Linux/macOS):
+
+```sh
+go run ./cmd/ownward-production-storage --binary dist/ownward-<os>-<arch>/bin/ownward --candidate COMMIT_SHA --workspace .tmp/production-storage --output production-storage-report.json
+```
+
+Optional Codex settings for repository development are documented in [the development configuration](.codex/README.md).
 
 The [Ownward Acceptance Suite v1](benchmarks/acceptance/suite/README.md) binds one core-frontier optimization loop and exactly three evidence layers to the same release candidate: a deterministic core baseline, the fixed Ownward product dataset, and the pinned official cleaned LongMemEval-S benchmark. Historical harnesses are not independent completion gates.
 
