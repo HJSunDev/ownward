@@ -358,5 +358,5 @@ func array(w io.Writer, n int, write func(io.Writer, int) error) error {
 }
 
 func (o *Organization) ValidSchema() bool {
-	return o.Schema == semantics.OrganizationSchema || o.Schema == semantics.LegacyOrganizationSchema
+	return o.Schema == semantics.OrganizationSchema
 }

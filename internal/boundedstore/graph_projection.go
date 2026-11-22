@@ -56,11 +56,15 @@ type NavigationPage struct {
 }
 
 func (s *Store) OpenGraphText(ctx context.Context, ref GraphText) (*streamjson.Document, error) {
+	orgID, e := parseIntID(ref.Organization)
+	if e != nil {
+		return nil, sql.ErrNoRows
+	}
 	q, done, e := s.snapshotReader(ctx)
 	if e != nil {
 		return nil, e
 	}
-	rows, e := q.QueryContext(ctx, `SELECT substr(bytes,max(0,?-ordinal*65536)+1,min(length(bytes),?-ordinal*65536)-max(0,?-ordinal*65536)) FROM organization_chunks WHERE organization=? AND ordinal>=? AND ordinal<=? ORDER BY ordinal`, ref.Start, ref.End, ref.Start, ref.Organization, ref.Start/ChunkBytes, max(0, ref.End-1)/ChunkBytes)
+	rows, e := q.QueryContext(ctx, `SELECT substr(bytes,max(0,?-ordinal*65536)+1,min(length(bytes),?-ordinal*65536)-max(0,?-ordinal*65536)) FROM organization_chunks WHERE organization=? AND ordinal>=? AND ordinal<=? ORDER BY ordinal`, ref.Start, ref.End, ref.Start, orgID, ref.Start/ChunkBytes, max(0, ref.End-1)/ChunkBytes)
 	if e != nil {
 		done()
 		return nil, e
@@ -69,6 +73,7 @@ func (s *Store) OpenGraphText(ctx context.Context, ref GraphText) (*streamjson.D
 	defer r.Close()
 	return streamjson.Parse(ctx, s.directory, r, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
 }
+
 func (s *Store) VisitUnits(ctx context.Context, generation, id string, visit func(UnitProjection) error) error {
 	if _, ok := ctx.Value(snapshotKey{}).(snapshot); !ok {
 		return s.WithSnapshot(ctx, func(ctx context.Context) error { return s.VisitUnits(ctx, generation, id, visit) })
@@ -80,8 +85,12 @@ func (s *Store) VisitUnits(ctx context.Context, generation, id string, visit fun
 	if e != nil {
 		return e
 	}
+	orgID, e := parseIntID(v.ID)
+	if e != nil {
+		return nil
+	}
 	return s.view(ctx, func(q queryer) error {
-		rows, e := q.QueryContext(ctx, "SELECT data FROM graph_units WHERE organization=? ORDER BY ordinal", v.ID)
+		rows, e := q.QueryContext(ctx, "SELECT data FROM graph_units WHERE organization=? ORDER BY ordinal", orgID)
 		if e != nil {
 			return e
 		}
@@ -102,11 +111,14 @@ func (s *Store) VisitUnits(ctx context.Context, generation, id string, visit fun
 		return rows.Err()
 	})
 }
-func projectionSpan(ctx context.Context, directory string, source contract.ContentSource, sel semanticstream.Selector) (GraphSpan, error) {
-	a, b, e := streamjson.ResolveSelector(ctx, directory, source, sel.Prefix, sel.Exact, sel.Suffix)
+
+func (s *Store) projectionSpan(ctx context.Context, source contract.ContentSource, sel semanticstream.Selector) (GraphSpan, error) {
+	bCtx := resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.budget))
+	a, b, e := streamjson.ResolveSelector(bCtx, s.directory, source, sel.Prefix, sel.Exact, sel.Suffix)
 	return GraphSpan{a, b}, e
 }
-func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, org streamjson.Node, putNames func(semanticstream.Text) error) error {
+
+func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, orgID int64, org streamjson.Node, putNames func(semanticstream.Text) error) error {
 	m, e := s.ReadAssetMeta(ctx, v.Asset, v.Revision)
 	if e != nil {
 		return e
@@ -132,12 +144,12 @@ func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, org str
 		if e != nil {
 			return e
 		}
-		p.Span, e = projectionSpan(ctx, s.directory, body, u.Selector)
+		p.Span, e = s.projectionSpan(ctx, body, u.Selector)
 		if e != nil {
 			return e
 		}
 		for _, c := range u.Context {
-			span, e := projectionSpan(ctx, s.directory, body, c)
+			span, e := s.projectionSpan(ctx, body, c)
 			if e != nil {
 				return e
 			}
@@ -153,7 +165,7 @@ func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, org str
 			if e != nil {
 				return e
 			}
-			mention.Span, e = projectionSpan(ctx, s.directory, body, m.Selector)
+			mention.Span, e = s.projectionSpan(ctx, body, m.Selector)
 			if e != nil {
 				return e
 			}
@@ -167,11 +179,12 @@ func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, org str
 			return e
 		}
 		return s.write(ctx, func(tx *sql.Tx) error {
-			_, e := tx.ExecContext(ctx, "INSERT INTO graph_units VALUES(?,?,?,?,?)", v.ID, p.ID, p.Fingerprint, p.Ordinal, data)
+			_, e := tx.ExecContext(ctx, "INSERT INTO graph_units(organization,id,fingerprint,ordinal,data) VALUES(?,?,?,?,?)", orgID, p.ID, p.Fingerprint, p.Ordinal, data)
 			return e
 		})
 	})
 }
+
 func (s *Store) projectLink(ctx context.Context, v OrganizationVersion, n streamjson.Node) (LinkProjection, error) {
 	var p LinkProjection
 	l, e := semanticstream.ReadLink(n)
@@ -185,6 +198,16 @@ func (s *Store) projectLink(ctx context.Context, v OrganizationVersion, n stream
 	p.Meaning = GraphText{v.ID, meaning.Start, meaning.End}
 	p.Link.ID = l.ID
 	p.Link.Type = l.Type
+	type assetRevKey struct {
+		id  string
+		rev uint64
+	}
+	spooled := map[assetRevKey]textFile{}
+	defer func() {
+		for _, tf := range spooled {
+			_ = tf.file.Close()
+		}
+	}()
 	endpoints := append([]semanticstream.Endpoint{l.Source, l.Target}, l.Conditions...)
 	for i, ep := range endpoints {
 		out := semantics.GraphEndpoint{AssetID: ep.AssetID, Revision: ep.Revision, Snapshot: ep.Snapshot, Fingerprint: ep.Fingerprint, MentionFingerprint: ep.MentionFingerprint}
@@ -210,13 +233,18 @@ func (s *Store) projectLink(ctx context.Context, v OrganizationVersion, n stream
 		}
 		var loc EndpointProjection
 		if out.UnitID == "" {
-			m, e := s.ReadAssetMeta(ctx, ep.AssetID, ep.Revision)
-			if e != nil {
-				return p, e
-			}
-			body, e := s.spoolContent(ctx, m)
-			if e != nil {
-				return p, e
+			k := assetRevKey{id: ep.AssetID, rev: ep.Revision}
+			body, cached := spooled[k]
+			if !cached {
+				m, e := s.ReadAssetMeta(ctx, ep.AssetID, ep.Revision)
+				if e != nil {
+					return p, e
+				}
+				body, e = s.spoolContent(ctx, m)
+				if e != nil {
+					return p, e
+				}
+				spooled[k] = body
 			}
 			empty, e = ep.Selector.Exact.Empty(ctx)
 			if e == nil {
@@ -227,10 +255,9 @@ func (s *Store) projectLink(ctx context.Context, v OrganizationVersion, n stream
 					r.Close()
 					loc.Span = GraphSpan{0, count}
 				} else {
-					loc.Span, e = projectionSpan(ctx, s.directory, body, ep.Selector)
+					loc.Span, e = s.projectionSpan(ctx, body, ep.Selector)
 				}
 			}
-			body.file.Close()
 			if e != nil {
 				return p, e
 			}
@@ -261,6 +288,7 @@ func (s *Store) WithUnit(ctx context.Context, p UnitProjection, visit func(seman
 	}
 	return visit(u)
 }
+
 func (s *Store) WriteGraphMeaning(ctx context.Context, w io.Writer, p GraphText) error {
 	d, e := s.OpenGraphText(ctx, p)
 	if e != nil {

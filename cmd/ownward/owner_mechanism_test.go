@@ -243,6 +243,11 @@ func TestOwnerMechanismObsoleteReadHandlesRequireRefresh(t *testing.T) {
 			t.Fatal("ended draft was not refresh", response.StatusCode)
 		}
 	}
+	// Let the earlier async forget finish its WAL-truncate reader barrier before
+	// starting the independent discard-draft lifecycle check below.
+	if err := f.s.DrainMaintenance(f.ctx); err != nil {
+		t.Fatal(err)
+	}
 	d = f.act(t, contract.OwnerAction{Action: "create_draft"})
 	f.act(t, contract.OwnerAction{Action: "discard_draft", Handle: d.Handle})
 	response, _ := f.request(t, "query", contract.OwnerQuery{View: "draft_content", Handle: d.Handle}, nil)

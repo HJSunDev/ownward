@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
@@ -21,6 +22,7 @@ type Product struct {
 	closeOnce      sync.Once
 	cleanupMu      sync.RWMutex
 	relatedCleanup func() error
+	cleanupPaused  atomic.Bool
 }
 
 func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
@@ -28,6 +30,27 @@ func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
 	go p.cleanLoop()
 	p.signal()
 	return p
+}
+
+// NewProductPaused constructs a Product whose background forget/related cleanup
+// loop stays completely silent until ResumeCleanup is called (used by unadmitted
+// probing/verifying/paused runtimes so control receipts and business_write_seq
+// are never mutated before admission).
+func NewProductPaused(kernel contract.ProductCapability, control *Control) *Product {
+	p := &Product{kernel: kernel, control: control, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	p.cleanupPaused.Store(true)
+	go p.cleanLoop()
+	return p
+}
+
+// ResumeCleanup activates background forget/related cleanup once the runtime is
+// admitted as the live deployment authority.
+func (p *Product) ResumeCleanup() {
+	if p == nil {
+		return
+	}
+	p.cleanupPaused.Store(false)
+	p.signal()
 }
 func authorized[T any](ctx context.Context, c *Control, permission contract.Permission, run func(context.Context) (T, error)) (T, error) {
 	var zero T

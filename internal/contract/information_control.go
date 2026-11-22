@@ -12,6 +12,11 @@ type Permission string
 // barrier must never use this error: they still owe completion of deletion.
 var ErrForgetScopeChanged = errors.New("遗忘目标已变化，请刷新后重新确认")
 
+// ErrForgetCleanupDeferred means physical forget cleanup or copy purging is
+// intentionally deferred (e.g., unadmitted probing/verifying runtime or active
+// controlled copies) and MUST NOT be treated as forget completion.
+var ErrForgetCleanupDeferred = errors.New("存储遗忘清理暂缓，尚未完成全部受控副本清理")
+
 const MaxForgetTargets = 64
 
 const (

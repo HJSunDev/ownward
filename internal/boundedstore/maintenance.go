@@ -20,11 +20,18 @@ func (s *Store) wakeMaintenance() {
 	}
 }
 func (s *Store) startMaintenance() {
+	s.maintenanceLifecycleMu.Lock()
+	if s.maintenanceStopped || s.maintenanceCancel != nil {
+		s.maintenanceLifecycleMu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(workContext(context.Background(), maintenanceWork))
 	s.maintenanceCancel = cancel
-	s.maintenanceDone = make(chan struct{})
+	done := make(chan struct{})
+	s.maintenanceDone = done
+	s.maintenanceLifecycleMu.Unlock()
 	go func() {
-		defer close(s.maintenanceDone)
+		defer close(done)
 		for {
 			select {
 			case <-ctx.Done():
@@ -68,9 +75,41 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	}
 	defer release()
 	more := false
-	e = s.write(ctx, func(tx *sql.Tx) error {
+	// Derived cache invalidation advances write_seq (audit) without fabricating a
+	// new business write: the underlying asset/organization mutation already bumped
+	// business_write_seq when accepted. This prevents draining a previous service's
+	// queued invalidation_jobs during target open/probe from poisoning rollback checks.
+	e = s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
 		var e error
-		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.recoverStage, s.invalidateBatch, s.forgetOwnerWork, s.forgetBatch, s.reclaimPayload, s.reclaimDerived, s.expireCursors, s.expireOwnerHistory} {
+		more, e = s.invalidateBatch(ctx, tx)
+		return e
+	})
+	if e != nil || more {
+		return more, e
+	}
+	if !s.deferProbing.Load() {
+		// Irreversible forget execution steps advance both write_seq and business_write_seq.
+		// Unadmitted probing stores MUST defer all forget execution until admitted as the
+		// active deployment authority (while isolated staging copies still erase forgotten
+		// rows and keep DeferForgetCompletion until sibling copies are purged).
+		e = s.write(ctx, func(tx *sql.Tx) error {
+			var e error
+			for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.forgetOwnerWork, s.forgetBatch} {
+				more, e = step(ctx, tx)
+				if e != nil || more {
+					return e
+				}
+			}
+			return nil
+		})
+		if e != nil || more {
+			return more, e
+		}
+	}
+	// Pure physical cleanup steps do not mutate logical business state.
+	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+		var e error
+		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.recoverStage, s.reclaimPayload, s.reclaimDerived, s.expireCursors, s.expireOwnerHistory} {
 			more, e = step(ctx, tx)
 			if e != nil || more {
 				return e
@@ -85,6 +124,9 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	release()
 	release = func() {}
 	if more, e = s.maintainVectors(ctx); e != nil || more {
+		return more, e
+	}
+	if more, e = s.cleanLexicalWorkspaces(ctx); e != nil || more {
 		return more, e
 	}
 	if more, e = s.finishForget(ctx); e != nil || more {
@@ -136,22 +178,30 @@ func (s *Store) maintainWAL(ctx context.Context) error {
 
 func (s *Store) recoverStage(ctx context.Context, tx *sql.Tx) (bool, error) {
 	var kind, id string
-	e := tx.QueryRowContext(ctx, "SELECT kind,id FROM staging_owners WHERE epoch<(SELECT value FROM store_meta WHERE key='run_epoch') ORDER BY epoch,kind,id LIMIT 1").Scan(&kind, &id)
+	e := tx.QueryRowContext(ctx, `SELECT kind,id FROM staging_owners
+ WHERE epoch<(SELECT value FROM store_meta WHERE key='run_epoch')
+ AND NOT (kind='generation' AND EXISTS(SELECT 1 FROM rebuild_state WHERE singleton=1 AND generation=id))
+ ORDER BY epoch,kind,id LIMIT 1`).Scan(&kind, &id)
 	if errors.Is(e, sql.ErrNoRows) {
-		// Unit-two stores may contain unpublished rows created before ownership
-		// markers existed. Locate them through state indexes, one per batch.
-		for _, v := range []struct{ kind, table string }{{"payload", "payloads"}, {"organization", "organizations"}, {"vector_block", "vector_blocks"}} {
-			queued := "NOT EXISTS(SELECT 1 FROM derived_reclaim r WHERE r.id=o.id)"
-			if v.kind == "payload" {
-				queued = "NOT EXISTS(SELECT 1 FROM reclaim_jobs r WHERE r.payload=o.id)"
-			}
-			e = tx.QueryRowContext(ctx, "SELECT id FROM "+v.table+" o WHERE state IN ('staging','ready') AND "+queued+" AND NOT EXISTS(SELECT 1 FROM staging_owners w WHERE w.kind=? AND w.id=o.id) LIMIT 1", v.kind).Scan(&id)
-			if e == nil {
-				kind = v.kind
-				break
-			}
-			if !errors.Is(e, sql.ErrNoRows) {
-				return false, e
+		e = tx.QueryRowContext(ctx, `SELECT id FROM payloads o WHERE state IN ('staging','ready')
+ AND NOT EXISTS(SELECT 1 FROM reclaim_jobs r WHERE r.payload=o.id)
+ AND NOT EXISTS(SELECT 1 FROM staging_owners w WHERE w.kind='payload' AND w.id=o.id)
+ LIMIT 1`).Scan(&id)
+		if e == nil {
+			kind = "payload"
+		} else if errors.Is(e, sql.ErrNoRows) {
+			for _, v := range []struct{ kind, table string }{{"organization", "organizations"}, {"vector_block", "vector_blocks"}} {
+				e = tx.QueryRowContext(ctx, `SELECT CAST(id AS TEXT) FROM `+v.table+` o WHERE o.state<>'active' AND o.state IN ('staging','ready')
+ AND NOT EXISTS(SELECT 1 FROM derived_reclaim r WHERE r.kind=? AND r.id=CAST(o.id AS TEXT))
+ AND NOT EXISTS(SELECT 1 FROM staging_owners w WHERE w.kind=? AND w.id=CAST(o.id AS TEXT))
+ LIMIT 1`, v.kind, v.kind).Scan(&id)
+				if e == nil {
+					kind = v.kind
+					break
+				}
+				if !errors.Is(e, sql.ErrNoRows) {
+					return false, e
+				}
 			}
 		}
 		if errors.Is(e, sql.ErrNoRows) {
@@ -164,7 +214,7 @@ func (s *Store) recoverStage(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if kind == "payload" {
 		_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO reclaim_jobs VALUES(?,'interrupted_stage')", id)
 	} else {
-		_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,?,'interrupted_stage')", id, kind)
+		_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES(?,?,'interrupted_stage')", kind, id)
 	}
 	if e == nil {
 		_, e = tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind=? AND id=?", kind, id)
@@ -172,7 +222,7 @@ func (s *Store) recoverStage(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return true, e
 }
 
-func deleteBatch(ctx context.Context, tx *sql.Tx, table, key, id string, keys string, limit int) (bool, error) {
+func deleteBatch(ctx context.Context, tx *sql.Tx, table, key string, id any, keys string, limit int) (bool, error) {
 	// Table/key names are internal constants, never supplied by tool input.
 	q := fmt.Sprintf("DELETE FROM %s WHERE (%s) IN (SELECT %s FROM %s WHERE %s=? LIMIT %d)", table, keys, keys, table, key, limit)
 	r, e := tx.ExecContext(ctx, q, id)
@@ -182,6 +232,7 @@ func deleteBatch(ctx context.Context, tx *sql.Tx, table, key, id string, keys st
 	n, e := r.RowsAffected()
 	return n > 0, e
 }
+
 func (s *Store) reclaimPayload(ctx context.Context, tx *sql.Tx) (bool, error) {
 	var id string
 	e := tx.QueryRowContext(ctx, "SELECT payload FROM reclaim_jobs ORDER BY payload LIMIT 1").Scan(&id)
@@ -226,22 +277,24 @@ func (s *Store) reclaimPayload(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return true, nil
 }
 
-func (s *Store) retireOrganization(ctx context.Context, tx *sql.Tx, id string) error {
-	if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO organization_heads SELECT generation,asset,organization FROM organization_current WHERE organization=?", id); e != nil {
-		return e
-	}
-	if _, e := tx.ExecContext(ctx, "DELETE FROM organization_current WHERE organization=?", id); e != nil {
+func (s *Store) retireOrganization(ctx context.Context, tx *sql.Tx, id int64) error {
+	// Record tombstone ONLY when retiring an active head; rejected staging/ready
+	// candidates never advance the expected head pointer.
+	if _, e := tx.ExecContext(ctx, `INSERT INTO organization_heads(gen_id,asset,organization)
+ SELECT gen_id,asset,id FROM organizations WHERE id=? AND state='active'
+ ON CONFLICT(gen_id,asset) DO UPDATE SET organization=excluded.organization`, id); e != nil {
 		return e
 	}
 	if _, e := tx.ExecContext(ctx, "UPDATE organizations SET state='retired' WHERE id=?", id); e != nil {
 		return e
 	}
-	_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'organization','invalidated')", id)
+	_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'invalidated')", formatIntID(id))
 	return e
 }
+
 func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var id, kind string
-	e := tx.QueryRowContext(ctx, "SELECT id,kind FROM derived_reclaim WHERE kind IN ('organization','generation','vector_block') ORDER BY (kind='generation'),kind,id LIMIT 1").Scan(&id, &kind)
+	var kind, id string
+	e := tx.QueryRowContext(ctx, "SELECT kind,id FROM derived_reclaim WHERE kind IN ('organization','generation','vector_block') ORDER BY (kind='generation'),kind,id LIMIT 1").Scan(&kind, &id)
 	if errors.Is(e, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -250,34 +303,37 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 	}
 	switch kind {
 	case "organization":
-		var current bool
-		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM organization_current WHERE organization=?)", id).Scan(&current); e != nil {
-			return false, e
-		}
-		if current {
-			return false, errors.New("回收任务仍引用当前组织结果")
-		}
-		// 块头和筛选页也包含成员信息；删除成员前登记清理，不能依赖占用率阈值。
-		if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim SELECT block,'vector_filter','member_retired' FROM vector_members WHERE organization=?", id); e != nil {
-			return false, e
-		}
-		for _, v := range []struct {
-			table, keys string
-			n           int
-		}{
-			{"organization_chunks", "organization,ordinal", 8}, {"graph_links", "organization,ordinal", 2},
-			{"graph_units", "organization,id", 8}, {"graph_names", "term,organization", 64},
-			{"graph_explicit", "organization,target", 64}, {"organization_contexts", "organization,ordinal", 16},
-			{"organization_headers", "organization", 1}, {"vector_members", "block,ordinal", 16},
-			{"vector_delta", "organization", 1}, {"vectors", "organization", 1},
-			{"dependencies", "organization,asset,revision,snapshot", 64}, {"organization_publications", "sequence", 1},
-		} {
-			if more, e := deleteBatch(ctx, tx, v.table, "organization", id, v.keys, v.n); e != nil || more {
-				return more, e
+		orgID, pErr := parseIntID(id)
+		if pErr == nil {
+			var current bool
+			if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM organizations WHERE id=? AND state='active')", orgID).Scan(&current); e != nil {
+				return false, e
 			}
-		}
-		if _, e = tx.ExecContext(ctx, "DELETE FROM organizations WHERE id=?", id); e != nil {
-			return false, e
+			if current {
+				return false, errors.New("回收任务仍引用当前组织结果")
+			}
+			// 块头和筛选页也包含成员信息；删除成员前登记清理，不能依赖占用率阈值。
+			if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_filter',CAST(block AS TEXT),'member_retired' FROM vector_members WHERE organization=?", orgID); e != nil {
+				return false, e
+			}
+			for _, v := range []struct {
+				table, keys string
+				n           int
+			}{
+				{"organization_chunks", "organization,ordinal", 8}, {"graph_links", "organization,ordinal", 2},
+				{"graph_units", "organization,id", 8}, {"graph_names", "term,organization", 64},
+				{"graph_explicit", "organization,target", 64}, {"organization_contexts", "organization,ordinal", 16},
+				{"organization_headers", "organization", 1}, {"vector_members", "block,ordinal", 16},
+				{"vector_delta", "organization", 1}, {"vectors", "organization", 1},
+				{"dependencies", "organization,asset,revision,snapshot", 64},
+			} {
+				if more, e := deleteBatch(ctx, tx, v.table, "organization", orgID, v.keys, v.n); e != nil || more {
+					return more, e
+				}
+			}
+			if _, e = tx.ExecContext(ctx, "DELETE FROM organizations WHERE id=?", orgID); e != nil {
+				return false, e
+			}
 		}
 	case "generation":
 		var active bool
@@ -287,41 +343,54 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 		if active {
 			return false, errors.New("不能回收活动世代")
 		}
-		var org string
-		e = tx.QueryRowContext(ctx, "SELECT id FROM organizations WHERE generation=? LIMIT 1", id).Scan(&org)
-		if e == nil {
-			return true, s.retireOrganization(ctx, tx, org)
+		var genSeq int64
+		gErr := tx.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", id).Scan(&genSeq)
+		if gErr != nil && !errors.Is(gErr, sql.ErrNoRows) {
+			return false, gErr
 		}
-		if !errors.Is(e, sql.ErrNoRows) {
-			return false, e
-		}
-		if more, e := deleteBatch(ctx, tx, "organization_heads", "generation", id, "generation,asset", 64); e != nil || more {
-			return more, e
-		}
-		if _, e = tx.ExecContext(ctx, "DELETE FROM generations WHERE id=?", id); e != nil {
-			return false, e
-		}
-	case "vector_block":
-		var active bool
-		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM vector_blocks WHERE id=? AND state='active')", id).Scan(&active); e != nil {
-			return false, e
-		}
-		if active {
-			return false, errors.New("不能回收活动向量块")
-		}
-		for _, v := range []struct {
-			table, keys string
-			n           int
-		}{{"vector_members", "block,ordinal", 64}, {"vector_filter_pages", "block,level,page", 4}} {
-			if more, e := deleteBatch(ctx, tx, v.table, "block", id, v.keys, v.n); e != nil || more {
+		if gErr == nil {
+			var orgID int64
+			e = tx.QueryRowContext(ctx, "SELECT id FROM (SELECT id FROM organizations WHERE gen_id=? AND state='active' LIMIT 1) UNION ALL SELECT id FROM (SELECT id FROM organizations WHERE state<>'active' AND gen_id=? LIMIT 1) LIMIT 1", genSeq, genSeq).Scan(&orgID)
+			if e == nil {
+				return true, s.retireOrganization(ctx, tx, orgID)
+			}
+			if !errors.Is(e, sql.ErrNoRows) {
+				return false, e
+			}
+			if more, e := deleteBatch(ctx, tx, "organization_heads", "gen_id", genSeq, "gen_id,asset", 64); e != nil || more {
 				return more, e
 			}
+			if _, e = tx.ExecContext(ctx, "DELETE FROM generations WHERE seq=?", genSeq); e != nil {
+				return false, e
+			}
 		}
-		if _, e = tx.ExecContext(ctx, "DELETE FROM vector_blocks WHERE id=?", id); e != nil {
-			return false, e
+	case "vector_block":
+		blockID, pErr := parseIntID(id)
+		if pErr == nil {
+			var active bool
+			if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM vector_blocks WHERE id=? AND state='active')", blockID).Scan(&active); e != nil {
+				return false, e
+			}
+			if active {
+				return false, errors.New("不能回收活动向量块")
+			}
+			if more, e := deleteBatch(ctx, tx, "vector_members", "block", blockID, "block,ordinal", 64); e != nil || more {
+				return more, e
+			}
+			loKey, hiKey := filterPageKeyBounds(blockID)
+			r, e := tx.ExecContext(ctx, "DELETE FROM vector_filter_pages WHERE key IN (SELECT key FROM vector_filter_pages WHERE key>=? AND key<? LIMIT 4)", loKey, hiKey)
+			if e != nil {
+				return false, e
+			}
+			if n, e := r.RowsAffected(); e != nil || n > 0 {
+				return n > 0, e
+			}
+			if _, e = tx.ExecContext(ctx, "DELETE FROM vector_blocks WHERE id=?", blockID); e != nil {
+				return false, e
+			}
 		}
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE id=?", id); e != nil {
+	if _, e = tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind=? AND id=?", kind, id); e != nil {
 		return false, e
 	}
 	_, e = tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind=? AND id=?", kind, id)
@@ -336,6 +405,7 @@ func (s *Store) expireCursors(ctx context.Context, tx *sql.Tx) (bool, error) {
 	n, e := r.RowsAffected()
 	return n > 0, e
 }
+
 func (s *Store) vacuumBatch(ctx context.Context) (bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

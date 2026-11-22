@@ -196,7 +196,7 @@ func TestOrganizationWaitReleaseRevocationCorrectionAndForget(t *testing.T) {
 	}
 }
 
-func TestOrganizationJobUpgradePreservesLegacyData(t *testing.T) {
+func TestOrganizationRejectsPreV1MissingExecutionTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ownward.sqlite")
 	s := openTest(t, path)
 	op := operation("old")
@@ -204,28 +204,17 @@ func TestOrganizationJobUpgradePreservesLegacyData(t *testing.T) {
 	if e := s.Publish(context.Background(), receipt(op, v), []AssetWrite{v}); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := s.writer.ExecContext(context.Background(), "DROP TABLE organization_execution; UPDATE store_meta SET value=3 WHERE key='format'"); e != nil {
+	if _, e := s.writer.ExecContext(context.Background(), "DROP TABLE organization_execution; PRAGMA wal_checkpoint(TRUNCATE)"); e != nil {
 		t.Fatal(e)
 	}
 	if e := s.Close(); e != nil {
 		t.Fatal(e)
 	}
-	s = openTest(t, path)
-	if readTest(t, s, "legacy") != "original legacy" {
-		t.Fatal("upgrade altered original")
-	}
-	jobs, e := s.PendingAssets(context.Background(), 20)
-	if e != nil || len(jobs) != 1 || jobs[0] != "legacy" {
-		t.Fatal("upgrade changed legacy pending", jobs, e)
-	}
-	if _, found, e := s.MutationReceipt(context.Background(), op); e != nil || !found {
-		t.Fatal("upgrade lost receipt", e)
-	}
-	var version int
-	if e = s.view(context.Background(), func(q queryer) error {
-		return q.QueryRowContext(context.Background(), "SELECT value FROM store_meta WHERE key='format'").Scan(&version)
-	}); e != nil || version != schemaVersion {
-		t.Fatal("upgrade marker", version, e)
+	opts := deploymentOptions().Options
+	opts.AllowFormatUpgrade = true
+	if refused, rErr := Open(context.Background(), path, opts); rErr == nil {
+		_ = refused.Close()
+		t.Fatal("expected Open to reject SQLite store missing organization_execution")
 	}
 }
 
@@ -364,26 +353,3 @@ func TestOrganizationBackgroundLimitFairnessAndRevokedReservation(t *testing.T) 
 	}
 }
 
-func TestOrganizationUpgradeV4RetainsPendingWork(t *testing.T) {
-	s, ctx, p := organizationJobFixture(t)
-	putOrganizationJob(t, s, ctx, "retained", 1)
-	if e := s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "ALTER TABLE organization_execution DROP COLUMN background; UPDATE store_meta SET value=4 WHERE key='format'")
-		return e
-	}); e != nil {
-		t.Fatal(e)
-	}
-	path := s.path
-	if e := s.Close(); e != nil {
-		t.Fatal(e)
-	}
-	s = openTest(t, path)
-	ctx, e := s.BeginAccess(context.Background(), p.CredentialDigest, contract.MaintainPermission)
-	if e != nil {
-		t.Fatal(e)
-	}
-	c, e := s.ClaimOrganizationAfter(ctx, "retained", "upgraded", 60, "", true)
-	if e != nil || c == nil || readTest(t, s, "retained") != "original retained" {
-		t.Fatal("upgrade lost work", c, e)
-	}
-}

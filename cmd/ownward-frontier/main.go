@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,7 +10,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"math/rand"
 	"os"
@@ -139,99 +137,43 @@ func openFrontierRuntime(ctx context.Context, root string, vector contract.Vecto
 	}, nil
 }
 
-func encodeOWD3Frame(record derived.Record) ([]byte, error) {
+func serializedDerivedRecordBytes(record derived.Record) (int, error) {
 	vecFloats := pad512(record.Embedding)
 	meta := record
-	meta.Schema = "ownward.derived/v5"
+	meta.Schema = boundedstore.CurrentDerivedSchema
 	meta.Embedding = nil
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	vecBytes := make([]byte, len(vecFloats)*4)
-	for i, v := range vecFloats {
-		binary.LittleEndian.PutUint32(vecBytes[i*4:], math.Float32bits(v))
-	}
-	crc := crc32.NewIEEE()
-	_, _ = crc.Write(metaBytes)
-	_, _ = crc.Write(vecBytes)
-	var buf bytes.Buffer
-	buf.Grow(16 + len(metaBytes) + len(vecBytes) + 4)
-	buf.WriteString("OWD3")
-	var lens [12]byte
-	binary.LittleEndian.PutUint32(lens[0:4], uint32(len(metaBytes)))
-	binary.LittleEndian.PutUint32(lens[4:8], uint32(len(vecBytes)))
-	binary.LittleEndian.PutUint32(lens[8:12], crc.Sum32())
-	buf.Write(lens[:])
-	buf.Write(metaBytes)
-	buf.Write(vecBytes)
-	buf.WriteString("DONE")
-	return buf.Bytes(), nil
+	return len(metaBytes) + len(vecFloats)*4, nil
 }
 
 func seedFrontierRuntime(ctx context.Context, root string, assets []domain.Information, records []derived.Record, vector contract.VectorCapability) (*frontierRuntime, error) {
-	assetsDir := filepath.Join(root, "assets")
-	genDir := filepath.Join(root, "state", "generations", "gen-frontier")
-	if err := os.MkdirAll(assetsDir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(genDir, 0o700); err != nil {
-		return nil, err
-	}
-	manifestBytes, _ := json.Marshal(map[string]any{"format": "ownward.asset-log/v3", "created_at": time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)})
-	if err := os.WriteFile(filepath.Join(assetsDir, "manifest.json"), append(manifestBytes, '\n'), 0o600); err != nil {
-		return nil, err
-	}
-	af, err := os.OpenFile(filepath.Join(assetsDir, "information.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	initRT, err := openFrontierRuntime(ctx, root, vector)
 	if err != nil {
 		return nil, err
 	}
-	aw := bufio.NewWriterSize(af, 256*1024)
-	for _, a := range assets {
-		line, err := json.Marshal(map[string]any{"operation": "create", "recorded_at": a.CreatedAt, "value": a})
-		if err != nil {
-			_ = af.Close()
-			return nil, err
-		}
-		_, _ = aw.Write(line)
-		_ = aw.WriteByte('\n')
-	}
-	if err := errors.Join(aw.Flush(), af.Close()); err != nil {
+	if err := initRT.Close(); err != nil {
 		return nil, err
 	}
-	var logBuf bytes.Buffer
+	space := ""
+	if vector != nil {
+		space = vector.Space().ID
+	}
+	recordsByAsset := make(map[string]derived.Record, len(records))
 	for _, r := range records {
-		if vector != nil && r.EmbeddingSpace == "" {
-			r.EmbeddingSpace = vector.Space().ID
+		if space != "" && r.EmbeddingSpace == "" {
+			r.EmbeddingSpace = space
 		}
 		r.InputsKnown = true
-		frame, err := encodeOWD3Frame(r)
-		if err != nil {
-			return nil, err
-		}
-		logBuf.Write(frame)
+		r.Embedding = pad512(r.Embedding)
+		recordsByAsset[r.AssetID] = r
 	}
-	logBytes := logBuf.Bytes()
-	if err := os.WriteFile(filepath.Join(genDir, "organization.binlog"), logBytes, 0o600); err != nil {
-		return nil, err
-	}
-	logSum := sha256.Sum256(logBytes)
-	genManifest, _ := json.Marshal(map[string]any{
-		"schema":       "ownward.derived-generation/v1",
-		"generation":   "gen-frontier",
-		"sealed_bytes": len(logBytes),
-		"log_sha256":   hex.EncodeToString(logSum[:]),
-	})
-	if err := os.WriteFile(filepath.Join(genDir, "manifest.json"), genManifest, 0o600); err != nil {
-		return nil, err
-	}
-	genSum := sha256.Sum256(genManifest)
-	currentBytes, _ := json.Marshal(map[string]any{
-		"schema":          "ownward.derived-current/v1",
-		"generation":      "gen-frontier",
-		"manifest_sha256": hex.EncodeToString(genSum[:]),
-	})
-	if err := os.WriteFile(filepath.Join(root, "state", "current.json"), currentBytes, 0o600); err != nil {
+	if err := boundedstore.SeedProductionItems(ctx, root, space, len(assets), func(index int) (domain.Information, derived.Record) {
+		asset := assets[index]
+		return asset, recordsByAsset[asset.ID]
+	}); err != nil {
 		return nil, err
 	}
 	return openFrontierRuntime(ctx, root, vector)
@@ -583,11 +525,11 @@ func measureFixture(ctx context.Context, value fixture, stages map[string]bool, 
 	records := cloneRecords(value.Records)
 	derivedBytes := 0
 	for _, record := range records {
-		encoded, err := encodeOWD3Frame(record)
+		encodedLen, err := serializedDerivedRecordBytes(record)
 		if err != nil {
 			return err
 		}
-		derivedBytes += len(encoded)
+		derivedBytes += encodedLen
 	}
 	organizationElapsed := time.Since(organizationStarted)
 
@@ -1593,7 +1535,7 @@ func legacyDerivedRecordSize(record derived.Record, work *semantics.Work, result
 		SemanticResult *semantics.Submission `json:"semantic_result,omitempty"`
 		EmbeddingSpace string                `json:"embedding_space,omitempty"`
 	}{
-		Schema: "ownward.derived/v3", AssetID: record.AssetID, AssetRevision: record.AssetRevision,
+		Schema: boundedstore.CurrentDerivedSchema, AssetID: record.AssetID, AssetRevision: record.AssetRevision,
 		GeneratedAt: record.GeneratedAt, Provider: record.Provider, Status: record.Status, Error: record.Error,
 		Analysis: record.Analysis, SemanticWork: work, SemanticResult: result, EmbeddingSpace: record.EmbeddingSpace,
 	}

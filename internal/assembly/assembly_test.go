@@ -32,10 +32,6 @@ func TestInvalidCompositionFailsBeforeEveryRuntimeSideEffect(t *testing.T) {
 	writeAbsoluteFile(t, acceptance, "unchanged")
 	calls := []string{}
 	resource := resources{
-		restore: func(context.Context, string, string, boundedstore.Options) error {
-			calls = append(calls, "restore")
-			return nil
-		},
 		openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
 			calls = append(calls, "vector")
 			return embedding.Unavailable{}, nil
@@ -67,10 +63,6 @@ func TestInvalidPackagedVectorFailsBeforeProductResources(t *testing.T) {
 		DataDir: dataDir, ProductSemantics: Collaborative,
 		VectorBundleDir: filepath.Join(t.TempDir(), "embedding"),
 	}, manifest, resources{
-		restore: func(context.Context, string, string, boundedstore.Options) error {
-			calls = append(calls, "restore")
-			return nil
-		},
 		openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
 			calls = append(calls, "vector")
 			return nil, errors.New("packaged vector identity mismatch")
@@ -155,7 +147,6 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 				request.VectorBundleDir = filepath.Join(t.TempDir(), "embedding")
 			}
 			runtime, err := openBoundedWith(request, manifest, resources{
-				restore: boundedstore.RestoreLegacyAssetArchive,
 				openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
 					return embedding.HashForTesting{Dimensions: 512}, nil
 				},
@@ -197,7 +188,6 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 		DataDir: filepath.Join(t.TempDir(), "degraded"), ProductSemantics: Collaborative,
 		VectorBundleDir: filepath.Join(t.TempDir(), "embedding"),
 	}, manifest, resources{
-		restore: boundedstore.RestoreLegacyAssetArchive,
 		openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
 			return embedding.Unavailable{Reason: "vector unavailable"}, nil
 		},
@@ -224,9 +214,7 @@ func TestOrganizedCapabilityMismatchFailsBeforeProductResources(t *testing.T) {
 	_, err := openBoundedWith(Request{
 		DataDir: dataDir, ProductSemantics: Organized,
 		OrganizedProvider: semantic, OrganizedVector: vector,
-	}, manifest, resources{
-		restore: boundedstore.RestoreLegacyAssetArchive,
-	})
+	}, manifest, resources{})
 	if err == nil || !strings.Contains(err.Error(), "语义能力身份") {
 		t.Fatalf("mismatched semantic capability was accepted: %v", err)
 	}
@@ -235,12 +223,10 @@ func TestOrganizedCapabilityMismatchFailsBeforeProductResources(t *testing.T) {
 	}
 }
 
-func TestAssemblyBackupRestoresSQLiteAndLegacyAssetArchives(t *testing.T) {
+func TestAssemblyBackupRestoresSQLiteAndRejectsUnsupportedArchives(t *testing.T) {
 	manifest := testManifest(t, Basic)
 	source := filepath.Join(t.TempDir(), "source")
-	runtime, err := openBoundedWith(Request{DataDir: source, ProductSemantics: Basic}, manifest, resources{
-		restore: boundedstore.RestoreLegacyAssetArchive,
-	})
+	runtime, err := openBoundedWith(Request{DataDir: source, ProductSemantics: Basic}, manifest, resources{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,9 +248,7 @@ func TestAssemblyBackupRestoresSQLiteAndLegacyAssetArchives(t *testing.T) {
 	}
 
 	destination := filepath.Join(t.TempDir(), "restored")
-	restored, err := openBoundedWith(Request{DataDir: destination, RestoreBackup: backup, ProductSemantics: Basic}, manifest, resources{
-		restore: boundedstore.RestoreLegacyAssetArchive,
-	})
+	restored, err := openBoundedWith(Request{DataDir: destination, RestoreBackup: backup, ProductSemantics: Basic}, manifest, resources{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,28 +270,17 @@ func TestAssemblyBackupRestoresSQLiteAndLegacyAssetArchives(t *testing.T) {
 		t.Fatalf("restored control state missing composition identity: %#v %v", controlState, err)
 	}
 
-	// Verify legacy ownward.backup/v1 archive restore through assembly.
+	// Verify unsupported non-SQLite ownward.backup/v1 archive is rejected cleanly.
 	legacyZip := filepath.Join(t.TempDir(), "legacy-v1.zip")
 	writeLegacyBackupV1Zip(t, legacyZip, domain.Information{
 		Schema: domain.AssetSchema, ID: "legacy-1", Revision: 1,
 		CreatedAt: time.Unix(1700000000, 0).UTC(), UpdatedAt: time.Unix(1700000000, 0).UTC(),
-		Kind: domain.KindGeneral, Content: "早期纯资产归档恢复成功。",
+		Kind: domain.KindGeneral, Content: "不兼容归档格式。",
 	})
 	legacyDest := filepath.Join(t.TempDir(), "legacy-restored")
-	legacyRuntime, err := openBoundedWith(Request{DataDir: legacyDest, RestoreBackup: legacyZip, ProductSemantics: Basic}, manifest, resources{
-		restore: boundedstore.RestoreLegacyAssetArchive,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacyRuntime.Close()
-	legacyToken, err := legacyRuntime.UserControl().InitializeOwner("owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyRead, err := legacyRuntime.Product().Read(informationcontrol.Authenticate(context.Background(), legacyToken), "legacy-1")
-	if err != nil || legacyRead.Content != "早期纯资产归档恢复成功。" {
-		t.Fatalf("legacy backup v1 restore mismatch: %#v %v", legacyRead, err)
+	if legacyRuntime, err := openBoundedWith(Request{DataDir: legacyDest, RestoreBackup: legacyZip, ProductSemantics: Basic}, manifest, resources{}); err == nil {
+		_ = legacyRuntime.Close()
+		t.Fatal("unsupported non-SQLite archive was accepted")
 	}
 }
 
@@ -381,7 +354,6 @@ func TestExplicitModeRejectsNilAndManifestMismatchBeforeOpen(t *testing.T) {
 		}(),
 	} {
 		_, err := openBoundedWith(request, manifest, resources{
-			restore: boundedstore.RestoreLegacyAssetArchive,
 			openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
 				return embedding.Unavailable{}, nil
 			},
@@ -467,8 +439,17 @@ func testManifestWithCapabilities(t *testing.T, mode ProductSemantics, semantic 
 		path := filepath.ToSlash(filepath.Join("components", role+".txt"))
 		writeTestFile(t, repository, path, role+"-v1")
 		config := map[string]any{"test_role": role}
+		if role == "authority-substrate" {
+			config["storage_format"] = boundedstore.StorageFormatV1
+			config["sqlite_format"] = boundedstore.CurrentSQLiteFormat
+			config["asset_schema"] = boundedstore.AssetSchemaV1
+			config["owner_work_schema"] = boundedstore.OwnerWorkSchemaV1
+			config["control_schema"] = contract.ControlStateSchema
+		}
 		if role == "kernel" {
 			config["mode"] = string(mode)
+			config["derived_schema"] = boundedstore.CurrentDerivedSchema
+			config["derived_layout"] = boundedstore.CurrentDerivedLayout
 		}
 		if role == "semantic" && semantic != nil {
 			identity := semantic.Identity()
@@ -476,11 +457,23 @@ func testManifestWithCapabilities(t *testing.T, mode ProductSemantics, semantic 
 			config["provider_version"] = identity.Version
 			config["provider_execution"] = identity.Execution
 		}
-		if role == "vector" && vector != nil {
-			space := vector.Space()
-			config["capability"] = vector.Name()
-			config["space"] = space.ID
-			config["dimensions"] = space.Dimensions
+		if role == "vector" {
+			if vector != nil {
+				space := vector.Space()
+				config["capability"] = vector.Name()
+				config["space"] = space.ID
+				config["dimensions"] = space.Dimensions
+				if mode == Collaborative {
+					config["bundle_schema"] = embedding.ManifestSchema
+				}
+			} else if mode == Collaborative {
+				h := embedding.HashForTesting{Dimensions: 512}
+				space := h.Space()
+				config["bundle_schema"] = embedding.ManifestSchema
+				config["capability"] = h.Name()
+				config["space"] = space.ID
+				config["dimensions"] = space.Dimensions
+			}
 		}
 		if role == "assembly" {
 			config["product_semantics"] = string(mode)

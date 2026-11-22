@@ -79,13 +79,19 @@ type File struct {
 // BufferedTempFile keeps at most 8 KiB of temporary data in an admitted buffer.
 // Larger data spills to the same quota-accounted file; durable data never uses it.
 func BufferedTempFile(ctx context.Context, dir, prefix string, fallback int64, budget *Budget) (*File, error) {
+	return BufferedTempFileSized(ctx, dir, prefix, 8192, fallback, budget)
+}
+
+// BufferedTempFileSized keeps at most maxBuffer bytes in an admitted memory buffer
+// before spilling seamlessly to an ephemeral disk file.
+func BufferedTempFileSized(ctx context.Context, dir, prefix string, maxBuffer int, fallback int64, budget *Budget) (*File, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
-	if budget == nil {
+	if budget == nil || maxBuffer <= 0 {
 		return TempFile(ctx, dir, prefix, fallback)
 	}
-	release, ok := budget.TryAcquire(8192)
+	release, ok := budget.TryAcquire(int64(maxBuffer))
 	if !ok {
 		return TempFile(ctx, dir, prefix, fallback)
 	}
@@ -93,7 +99,17 @@ func BufferedTempFile(ctx context.Context, dir, prefix string, fallback int64, b
 	if d == nil {
 		d = NewDisk(fallback)
 	}
-	return &File{disk: d, buffer: make([]byte, 0, 8192), dir: dir, prefix: prefix, release: release}, nil
+	return &File{disk: d, buffer: make([]byte, 0, maxBuffer), dir: dir, prefix: prefix, release: release}, nil
+}
+
+// InMemoryBytes returns the underlying slice when the file has not spilled to disk.
+func (f *File) InMemoryBytes() ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed || f.File != nil {
+		return nil, false
+	}
+	return f.buffer, true
 }
 
 func (f *File) spill() error {

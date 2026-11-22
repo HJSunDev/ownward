@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"math"
 	"sort"
@@ -16,18 +15,22 @@ import (
 )
 
 const vectorDimensions = 512
-const filterRowBytes = 264
-const filterPageMembers = 56
+const filterRowBytes = 260
+const filterPageMembers = 62
+const vectorBlockMaxMembers = 992
 
 type vectorHeader struct {
 	Version           int
 	Lo, Width, Center [vectorDimensions]float64
 	Radius, MaxNorm   float64
 }
+
 type vectorMember struct {
-	organization, asset string
-	values              []float32
+	organization int64
+	asset        string
+	values       []float32
 }
+
 type VectorStats struct {
 	Blocks, PrunedBlocks, Coarse, Fine, Exact, CorruptFilters int
 	PayloadBytes                                              int64
@@ -40,6 +43,7 @@ func vectorNorm(v []float32) float64 {
 	}
 	return math.Sqrt(sum)
 }
+
 func normalizeVector(v []float32) []float32 {
 	out := append([]float32(nil), v...)
 	n := vectorNorm(v)
@@ -48,17 +52,15 @@ func normalizeVector(v []float32) []float32 {
 	}
 	return out
 }
+
 func decodeVector(data, digest []byte) ([]float32, error) {
-	if len(data) != vectorDimensions*4 || len(digest) != 32 {
-		return nil, errors.New("原向量格式损坏")
-	}
-	actual := sha256.Sum256(data)
-	if string(actual[:]) != string(digest) {
-		return nil, errors.New("原向量校验失败")
+	raw, err := decodeRawVectorBytes(data, digest)
+	if err != nil {
+		return nil, err
 	}
 	v := make([]float32, vectorDimensions)
 	for i := range v {
-		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
 		if math.IsNaN(float64(v[i])) || math.IsInf(float64(v[i]), 0) {
 			return nil, errors.New("原向量包含非有限值")
 		}
@@ -68,7 +70,12 @@ func decodeVector(data, digest []byte) ([]float32, error) {
 
 func (s *Store) boundDelta(ctx context.Context) error {
 	if err := s.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM vector_delta WHERE NOT EXISTS(SELECT 1 FROM organizations o JOIN organization_current c ON c.organization=o.id JOIN generations g ON g.id=o.generation AND g.state<>'retired' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE o.id=vector_delta.organization)`)
+		_, err := tx.ExecContext(ctx, `DELETE FROM vector_delta WHERE NOT EXISTS(
+ SELECT 1 FROM organizations o
+ JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired'
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ WHERE o.id=vector_delta.organization AND o.state='active'
+)`)
 		return err
 	}); err != nil {
 		return err
@@ -80,7 +87,7 @@ func (s *Store) boundDelta(ctx context.Context) error {
 			if e := q.QueryRowContext(ctx, "SELECT count(*) FROM vector_delta").Scan(&count); e != nil {
 				return e
 			}
-			if count < 1024 {
+			if count < vectorBlockMaxMembers {
 				return nil
 			}
 			return q.QueryRowContext(ctx, "SELECT space FROM vector_delta GROUP BY space ORDER BY count(*) DESC,space LIMIT 1").Scan(&space)
@@ -88,7 +95,7 @@ func (s *Store) boundDelta(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if count < 1024 {
+		if count < vectorBlockMaxMembers {
 			return nil
 		}
 		packed, err := s.PackVectors(ctx, space, true)
@@ -113,7 +120,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 	defer release()
 	var members []vectorMember
 	var runEpoch int64
-	old := ""
+	var old int64
 	err = s.view(ctx, func(q queryer) error {
 		if e := q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&runEpoch); e != nil {
 			return e
@@ -124,23 +131,48 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		}
 		// Repack a depleted block even without new writes; otherwise coalesce a
 		// partial block rather than creating one tiny block per small import.
-		err := q.QueryRowContext(ctx, `SELECT id FROM (SELECT b.id,b.members,(SELECT count(*) FROM vector_members m JOIN organization_current c ON c.organization=m.organization JOIN organizations o ON o.id=m.organization JOIN generations g ON g.id=o.generation AND g.state<>'retired' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE m.block=b.id) AS live FROM vector_blocks b WHERE b.space=? AND b.state='active') WHERE members<1024 OR live*4<=members*3 ORDER BY (live*4<=members*3) DESC,members,id LIMIT 1`, space).Scan(&old)
+		err := q.QueryRowContext(ctx, `SELECT id FROM (
+ SELECT b.id,b.members,(
+  SELECT count(*) FROM vector_members m
+  JOIN organizations o ON o.id=m.organization AND o.state='active'
+  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
+  JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+  WHERE m.block=b.id
+ ) AS live
+ FROM vector_blocks b WHERE b.space=? AND b.state='active'
+) WHERE members<? OR live*4<=members*3 ORDER BY (live*4<=members*3) DESC,members,id LIMIT 1`, space, space, vectorBlockMaxMembers).Scan(&old)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if count < 256 && !force {
-			if old == "" {
+			if old == 0 {
 				return nil
 			}
 			var live, total int
-			if err = q.QueryRowContext(ctx, `SELECT b.members,(SELECT count(*) FROM vector_members m JOIN organization_current c ON c.organization=m.organization JOIN organizations o ON o.id=m.organization JOIN generations g ON g.id=o.generation AND g.state<>'retired' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE m.block=b.id) FROM vector_blocks b WHERE id=?`, old).Scan(&total, &live); err != nil {
+			if err = q.QueryRowContext(ctx, `SELECT b.members,(
+ SELECT count(*) FROM vector_members m
+ JOIN organizations o ON o.id=m.organization AND o.state='active'
+ JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ WHERE m.block=b.id
+) FROM vector_blocks b WHERE id=?`, space, old).Scan(&total, &live); err != nil {
 				return err
 			}
 			if live*4 > total*3 {
 				return nil
 			}
 		}
-		rows, err := q.QueryContext(ctx, `SELECT v.organization,o.asset,v.data,v.digest FROM vectors v JOIN organizations o ON o.id=v.organization JOIN organization_current c ON c.organization=o.id JOIN generations g ON g.id=o.generation AND g.state<>'retired' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE v.organization IN (SELECT organization FROM vector_members WHERE block=? UNION SELECT organization FROM vector_delta WHERE space=?) ORDER BY CASE WHEN v.organization IN(SELECT organization FROM vector_members WHERE block=?) THEN 0 ELSE 1 END,v.organization LIMIT 1024`, old, space, old)
+		rows, err := q.QueryContext(ctx, `SELECT v.organization,o.asset,v.data,v.digest
+ FROM vectors v
+ JOIN organizations o ON o.id=v.organization AND o.state='active'
+ JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ WHERE v.organization IN (
+  SELECT organization FROM vector_members WHERE block=?
+  UNION SELECT organization FROM vector_delta WHERE space=?
+ )
+ ORDER BY CASE WHEN v.organization IN (SELECT organization FROM vector_members WHERE block=?) THEN 0 ELSE 1 END,v.organization
+ LIMIT ?`, space, old, space, old, vectorBlockMaxMembers)
 		if err != nil {
 			return err
 		}
@@ -163,10 +195,14 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		return 0, err
 	}
 	if len(members) == 0 {
-		if old != "" {
+		if old != 0 {
 			err = s.write(ctx, func(tx *sql.Tx) error {
 				var live int
-				if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_members m JOIN organization_current c ON c.organization=m.organization JOIN organizations o ON o.id=m.organization JOIN generations g ON g.id=o.generation AND g.state<>'retired' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE m.block=?`, old).Scan(&live); e != nil {
+				if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_members m
+ JOIN organizations o ON o.id=m.organization AND o.state='active'
+ JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ WHERE m.block=?`, space, old).Scan(&live); e != nil {
 					return e
 				}
 				if live > 0 {
@@ -175,14 +211,15 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 				if _, e := tx.ExecContext(ctx, "UPDATE vector_blocks SET state='retired' WHERE id=?", old); e != nil {
 					return e
 				}
-				_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'vector_block','empty')", old)
+				_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'empty')", formatIntID(old))
 				return e
 			})
 			return 0, err
 		}
 		return 0, nil
 	}
-	h := vectorHeader{Version: 1}
+
+	h := vectorHeader{Version: vectorHeaderVersion}
 	for d := 0; d < vectorDimensions; d++ {
 		lo, hi := math.Inf(1), math.Inf(-1)
 		for _, m := range members {
@@ -212,31 +249,33 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 			r8 += (x - c8) * (x - c8)
 			rr += (x - h.Center[d]) * (x - h.Center[d])
 		}
-		binary.LittleEndian.PutUint64(coarse[j*filterRowBytes+256:], math.Float64bits(math.Nextafter(math.Sqrt(r4)+1e-12, math.Inf(1))))
-		binary.LittleEndian.PutUint64(fine[j*filterRowBytes+256:], math.Float64bits(math.Nextafter(math.Sqrt(r8)+1e-12, math.Inf(1))))
+		r4Up := roundUpFloat32(math.Nextafter(math.Sqrt(r4)+1e-12, math.Inf(1)))
+		r8Up := roundUpFloat32(math.Nextafter(math.Sqrt(r8)+1e-12, math.Inf(1)))
+		binary.LittleEndian.PutUint32(coarse[j*filterRowBytes+256:], math.Float32bits(r4Up))
+		binary.LittleEndian.PutUint32(fine[j*filterRowBytes+256:], math.Float32bits(r8Up))
 		h.Radius = math.Max(h.Radius, math.Nextafter(math.Sqrt(rr)+1e-12, math.Inf(1)))
 		h.MaxNorm = math.Max(h.MaxNorm, vectorNorm(m.values))
 	}
-	id, err := newID()
-	if err != nil {
-		return 0, err
-	}
-	data, err := json.Marshal(h)
-	if err != nil {
-		return 0, err
-	}
+
+	data := encodeVectorHeader(h)
 	digest := sha256.Sum256(data)
+	var id int64
 	if err = s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "INSERT INTO vector_blocks VALUES(?,?,?,'staging',?,?,?)", id, space, vectorDimensions, data, digest[:], len(members))
+		res, e := tx.ExecContext(ctx, "INSERT INTO vector_blocks(space,dimensions,state,header,digest,members) VALUES(?,?,'staging',?,?,?)", space, vectorDimensions, data, digest[:], len(members))
+		if e != nil {
+			return e
+		}
+		id, e = res.LastInsertId()
 		return e
 	}); err != nil {
 		return 0, err
 	}
+	idStr := formatIntID(id)
 	complete := false
 	defer func() {
 		if !complete {
 			_ = s.write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
-				_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'vector_block','aborted')", id)
+				_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'aborted')", idStr)
 				return e
 			})
 		}
@@ -247,12 +286,12 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 			for level, plane := range [][]byte{coarse, fine} {
 				part := plane[start*filterRowBytes : end*filterRowBytes]
 				sum := sha256.Sum256(part)
-				if _, e := tx.ExecContext(ctx, "INSERT INTO vector_filter_pages VALUES(?,?,?,?,?)", id, level, page, part, sum[:]); e != nil {
+				if _, e := tx.ExecContext(ctx, "INSERT INTO vector_filter_pages(key,data,digest) VALUES(?,?,?)", filterPageKey(id, level, page), part, sum[:]); e != nil {
 					return e
 				}
 			}
 			for j := start; j < end; j++ {
-				if _, e := tx.ExecContext(ctx, "INSERT INTO vector_members VALUES(?,?,?)", id, j, members[j].organization); e != nil {
+				if _, e := tx.ExecContext(ctx, "INSERT INTO vector_members(block,ordinal,organization) VALUES(?,?,?)", id, j, members[j].organization); e != nil {
 					return e
 				}
 			}
@@ -268,13 +307,18 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&currentEpoch); e != nil {
 			return e
 		}
-		if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_members m JOIN vectors v ON v.organization=m.organization JOIN organizations o ON o.id=m.organization JOIN organization_current c ON c.organization=o.id JOIN generations g ON g.id=o.generation AND g.state<>'retired' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision WHERE m.block=?`, id).Scan(&currentMembers); e != nil {
+		if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_members m
+ JOIN vectors v ON v.organization=m.organization
+ JOIN organizations o ON o.id=m.organization AND o.state='active'
+ JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
+ WHERE m.block=?`, space, id).Scan(&currentMembers); e != nil {
 			return e
 		}
 		if currentEpoch != runEpoch || currentMembers != len(members) {
 			return errors.New("构块期间资料已变化，未发布旧筛选数据")
 		}
-		if old != "" {
+		if old != 0 {
 			var state string
 			if e := tx.QueryRowContext(ctx, "SELECT state FROM vector_blocks WHERE id=?", old).Scan(&state); e != nil {
 				return e
@@ -285,7 +329,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 			if _, e := tx.ExecContext(ctx, "UPDATE vector_blocks SET state='retired' WHERE id=?", old); e != nil {
 				return e
 			}
-			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'vector_block','replaced')", old); e != nil {
+			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'replaced')", formatIntID(old)); e != nil {
 				return e
 			}
 		}
@@ -296,7 +340,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return errors.Join(errors.New("待发布向量块已失效"), err)
 		}
-		_, e = tx.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization IN(SELECT organization FROM vector_members WHERE block=?)", id)
+		_, e = tx.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization IN (SELECT organization FROM vector_members WHERE block=?)", id)
 		return e
 	})
 	complete = err == nil
@@ -357,9 +401,17 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 		}
 	}
 	err = s.view(ctx, func(q queryer) error {
-		valid := func(org string) (string, bool, error) {
+		var genSeq int64 = -1
+		var genSpace string
+		if e := q.QueryRowContext(ctx, "SELECT seq,space FROM generations WHERE id=?", generation).Scan(&genSeq, &genSpace); e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return e
+		}
+		valid := func(org int64) (string, bool, error) {
+			if genSeq <= 0 {
+				return "", false, nil
+			}
 			var id string
-			e := q.QueryRowContext(ctx, `SELECT o.asset FROM organizations o JOIN organization_current c ON c.organization=o.id AND c.generation=? JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE o.id=?`, generation, org).Scan(&id)
+			e := q.QueryRowContext(ctx, `SELECT o.asset FROM organizations o JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE o.id=? AND o.gen_id=? AND o.state='active'`, org, genSeq).Scan(&id)
 			if errors.Is(e, sql.ErrNoRows) {
 				return "", false, nil
 			}
@@ -373,13 +425,16 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 			ok, e = matchStoredContexts(ctx, q, "organization_contexts", "organization", org, contexts)
 			return id, ok, e
 		}
-		eval := func(org string) error {
+		eval := func(org int64) error {
 			id, ok, e := valid(org)
 			if e != nil || !ok {
 				return e
 			}
+			if genSpace != space {
+				return sql.ErrNoRows
+			}
 			var data, digest []byte
-			if e = q.QueryRowContext(ctx, "SELECT data,digest FROM vectors WHERE organization=? AND space=?", org, space).Scan(&data, &digest); e != nil {
+			if e = q.QueryRowContext(ctx, "SELECT data,digest FROM vectors WHERE organization=?", org).Scan(&data, &digest); e != nil {
 				return e
 			}
 			v, e := decodeVector(data, digest)
@@ -396,7 +451,7 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 			return e
 		}
 		for rows.Next() {
-			var org string
+			var org int64
 			if e = rows.Scan(&org); e != nil {
 				rows.Close()
 				return e
@@ -413,7 +468,7 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 		}
 		// Block headers and sort keys live in a connection-local B-tree; the
 		// directory never becomes a corpus-sized in-memory slice.
-		if _, e = q.ExecContext(ctx, "CREATE TEMP TABLE IF NOT EXISTS vector_order(id TEXT PRIMARY KEY,priority REAL) WITHOUT ROWID; DELETE FROM vector_order;"); e != nil {
+		if _, e = q.ExecContext(ctx, "CREATE TEMP TABLE IF NOT EXISTS vector_order_v7(id INTEGER PRIMARY KEY,priority REAL); DELETE FROM vector_order_v7;"); e != nil {
 			return e
 		}
 		rows, e = q.QueryContext(ctx, "SELECT id,header,digest FROM vector_blocks WHERE space=? AND state='active' ORDER BY id", space)
@@ -421,21 +476,20 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 			return e
 		}
 		for rows.Next() {
-			var id string
+			var id int64
 			var data, digest []byte
 			if e = rows.Scan(&id, &data, &digest); e != nil {
 				rows.Close()
 				return e
 			}
 			priority := math.MaxFloat64
-			var h vectorHeader
-			if checkedBlob(data, digest) && json.Unmarshal(data, &h) == nil && h.Version == 1 {
+			if h, ok := decodeVectorHeader(data, digest); ok {
 				priority = 0
 				for d, x := range qv {
 					priority += float64(x) * h.Center[d]
 				}
 			}
-			if _, e = q.ExecContext(ctx, "INSERT INTO vector_order VALUES(?,?)", id, priority); e != nil {
+			if _, e = q.ExecContext(ctx, "INSERT INTO vector_order_v7 VALUES(?,?)", id, priority); e != nil {
 				rows.Close()
 				return e
 			}
@@ -445,13 +499,13 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 		if e != nil {
 			return e
 		}
-		rows, e = q.QueryContext(ctx, "SELECT b.id,b.header,b.digest,b.members FROM vector_order o JOIN vector_blocks b ON b.id=o.id ORDER BY o.priority DESC,o.id")
+		rows, e = q.QueryContext(ctx, "SELECT b.id,b.header,b.digest,b.members FROM vector_order_v7 o JOIN vector_blocks b ON b.id=o.id ORDER BY o.priority DESC,o.id")
 		if e != nil {
 			return e
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var id string
+			var id int64
 			var data, digest []byte
 			var count int
 			if e = rows.Scan(&id, &data, &digest, &count); e != nil {
@@ -459,11 +513,11 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 			}
 			stats.Blocks++
 			stats.PayloadBytes += int64(len(data))
-			var h vectorHeader
-			good := checkedBlob(data, digest) && json.Unmarshal(data, &h) == nil && h.Version == 1 && count > 0 && count <= 1024
+			h, hdrOK := decodeVectorHeader(data, digest)
+			good := hdrOK && count > 0 && count <= vectorBlockMaxMembers
 			exactBlock := func() error {
 				if err := s.write(context.WithValue(ctx, snapshotWriteKey{}, true), func(tx *sql.Tx) error {
-					_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'vector_filter','corrupt')", id)
+					_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_filter',?,'corrupt')", formatIntID(id))
 					return err
 				}); err != nil {
 					return err
@@ -474,7 +528,7 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 				}
 				defer members.Close()
 				for members.Next() {
-					var org string
+					var org int64
 					if e = members.Scan(&org); e != nil {
 						return e
 					}
@@ -501,28 +555,28 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 				continue
 			}
 			var coarse []byte
-			for level := 0; level < 1; level++ {
-				pages, e := q.QueryContext(ctx, "SELECT data,digest FROM vector_filter_pages WHERE block=? AND level=? ORDER BY page", id, level)
-				if e != nil {
+			loKey := filterPageKey(id, 0, 0)
+			hiKey := filterPageKey(id, 1, 0)
+			pages, e := q.QueryContext(ctx, "SELECT data,digest FROM vector_filter_pages WHERE key>=? AND key<? ORDER BY key", loKey, hiKey)
+			if e != nil {
+				return e
+			}
+			for pages.Next() {
+				var pData, pDigest []byte
+				if e = pages.Scan(&pData, &pDigest); e != nil {
+					pages.Close()
 					return e
 				}
-				for pages.Next() {
-					var data, digest []byte
-					if e = pages.Scan(&data, &digest); e != nil {
-						pages.Close()
-						return e
-					}
-					if !checkedBlob(data, digest) {
-						good = false
-					}
-					stats.PayloadBytes += int64(len(data))
-					coarse = append(coarse, data...)
+				if !checkedBlob(pData, pDigest) {
+					good = false
 				}
-				e = pages.Err()
-				pages.Close()
-				if e != nil {
-					return e
-				}
+				stats.PayloadBytes += int64(len(pData))
+				coarse = append(coarse, pData...)
+			}
+			e = pages.Err()
+			pages.Close()
+			if e != nil {
+				return e
 			}
 			if !good || len(coarse) != count*filterRowBytes {
 				stats.CorruptFilters++
@@ -543,7 +597,7 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 					code := (row[d/2] >> uint(4*(d%2))) & 15
 					approx += float64(x) * (h.Lo[d] + float64(int(code)*16+8)*h.Width[d])
 				}
-				radius := math.Float64frombits(binary.LittleEndian.Uint64(row[256:]))
+				radius := float64(math.Float32frombits(binary.LittleEndian.Uint32(row[256:])))
 				upper := approx + qn*radius + epsilon
 				candidates = append(candidates, candidate{j, approx, upper})
 				stats.Coarse++
@@ -557,13 +611,13 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 				page := c.ordinal / filterPageMembers
 				fine, loaded := finePages[page]
 				if !loaded {
-					var digest []byte
-					e := q.QueryRowContext(ctx, "SELECT data,digest FROM vector_filter_pages WHERE block=? AND level=1 AND page=?", id, page).Scan(&fine, &digest)
+					var fDigest []byte
+					e := q.QueryRowContext(ctx, "SELECT data,digest FROM vector_filter_pages WHERE key=?", filterPageKey(id, 1, page)).Scan(&fine, &fDigest)
 					if e != nil && !errors.Is(e, sql.ErrNoRows) {
 						return e
 					}
 					stats.PayloadBytes += int64(len(fine))
-					if e != nil || !checkedBlob(fine, digest) || len(fine) != min(filterPageMembers, count-page*filterPageMembers)*filterRowBytes {
+					if e != nil || !checkedBlob(fine, fDigest) || len(fine) != min(filterPageMembers, count-page*filterPageMembers)*filterRowBytes {
 						stats.CorruptFilters++
 						if e = exactBlock(); e != nil {
 							return e
@@ -579,12 +633,12 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 					code := (row[d/2] >> uint(4*(d%2))) & 15
 					approx += float64(x) * (float64(code) - 7.5) * h.Width[d]
 				}
-				radius := math.Float64frombits(binary.LittleEndian.Uint64(row[256:]))
+				radius := float64(math.Float32frombits(binary.LittleEndian.Uint32(row[256:])))
 				stats.Fine++
 				if math.Min(c.upper, approx+qn*radius+epsilon) < threshold() {
 					continue
 				}
-				var org string
+				var org int64
 				if e = q.QueryRowContext(ctx, "SELECT organization FROM vector_members WHERE block=? AND ordinal=?", id, c.ordinal).Scan(&org); e != nil {
 					return e
 				}
@@ -597,7 +651,11 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 	})
 	return best, stats, err
 }
+
 func checkedBlob(data, digest []byte) bool {
+	if len(digest) != 32 {
+		return false
+	}
 	sum := sha256.Sum256(data)
-	return string(sum[:]) == string(digest)
+	return sum == *(*[32]byte)(digest)
 }

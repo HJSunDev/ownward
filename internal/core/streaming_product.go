@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -236,8 +237,16 @@ func (s *StreamingAssets) SemanticStatus() map[string]int {
 	return out
 }
 func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[string]int, error) {
+	if e := s.Store.CheckAccess(ctx); e != nil {
+		return nil, e
+	}
+	ctx = boundedstore.WithRebuildAccess(ctx)
 	if rebuild {
 		if e := s.rebuildStreaming(ctx); e != nil {
+			return nil, e
+		}
+	} else {
+		if e := s.Store.PackAllVectors(ctx); e != nil {
 			return nil, e
 		}
 	}

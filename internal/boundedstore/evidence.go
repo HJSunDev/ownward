@@ -30,7 +30,7 @@ func (t textFile) Open(context.Context) (io.ReadCloser, error) {
 }
 func (s *Store) spoolContent(ctx context.Context, m contract.AssetMeta) (textFile, error) {
 	var out textFile
-	f, e := resourcebudget.TempFile(ctx, s.directory, "evidence-", 256*resourcebudget.MiB)
+	f, e := resourcebudget.BufferedTempFileSized(ctx, s.directory, "evidence-", ChunkBytes, 256*resourcebudget.MiB, resourcebudget.FromContext(ctx, s.budget))
 	if e != nil {
 		return out, e
 	}

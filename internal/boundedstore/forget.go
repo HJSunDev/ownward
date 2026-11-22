@@ -80,7 +80,10 @@ func (s *Store) StageForget(ctx context.Context, op string, targets []ForgetTarg
 
 func (s *Store) CommitForget(ctx context.Context, op string) error {
 	ctx = workContext(ctx, controlWork)
-	return contract.Commit(ctx, func() error {
+	var revokedSessions []string
+	var newRunEpoch uint64
+	var committed bool
+	err := contract.Commit(ctx, func() error {
 		return s.write(ctx, func(tx *sql.Tx) error {
 			if e := management(ctx, tx); e != nil {
 				return e
@@ -120,9 +123,25 @@ func (s *Store) CommitForget(ctx context.Context, op string) error {
 					return e
 				}
 			}
-			return nil
+			if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&newRunEpoch); e != nil {
+				return e
+			}
+			committed = true
+			var rErr error
+			revokedSessions, rErr = s.revokeUpgradeSessionsTx(ctx, tx)
+			return rErr
 		})
 	})
+	if err == nil {
+		if len(revokedSessions) > 0 {
+			s.signalRevokedUpgradeSessions(revokedSessions)
+		}
+		if committed {
+			s.evictLexicalSessionsBeforeEpoch(ctx, newRunEpoch)
+			s.wakeMaintenance()
+		}
+	}
+	return err
 }
 func (s *Store) ForgetState(ctx context.Context, op string) (string, error) {
 	ctx = workContext(ctx, controlWork)
@@ -150,6 +169,7 @@ func (s *Store) forgetBatch(ctx context.Context, tx *sql.Tx) (bool, error) {
 		args []any
 	}{
 		{"INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget) VALUES(?,0,'',1)", []any{asset}},
+		{"DELETE FROM precomputed_vectors WHERE asset=?", []any{asset}},
 		{"DELETE FROM semantic_jobs WHERE asset=?", []any{asset}},
 		{"DELETE FROM assets WHERE id=?", []any{asset}},
 		{"INSERT OR IGNORE INTO reclaim_jobs VALUES(?,'forgotten')", []any{payload}},
@@ -163,6 +183,11 @@ func (s *Store) forgetBatch(ctx context.Context, tx *sql.Tx) (bool, error) {
 }
 
 func (s *Store) finishForget(ctx context.Context) (bool, error) {
+	if s.deferForget.Load() {
+		// Unswitched staging/verifying/probing stores MUST NOT purge sibling copies
+		// or mark forget_operations='complete' while controlled recovery copies remain.
+		return false, nil
+	}
 	var op string
 	e := s.view(ctx, func(q queryer) error {
 		return q.QueryRowContext(ctx, "SELECT id FROM forget_operations WHERE state='cleaning' LIMIT 1").Scan(&op)
@@ -173,14 +198,45 @@ func (s *Store) finishForget(ctx context.Context) (bool, error) {
 	if e != nil {
 		return false, e
 	}
-	// All earlier durable cleanup queues have drained. Stop old snapshots before
-	// removing WAL copies; secure_delete also clears freed main-database cells.
+	pendingForgetWork := func(q queryer) (bool, error) {
+		var pending bool
+		err := q.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM forget_targets t JOIN assets a ON a.id=t.asset WHERE t.operation=?) OR
+			EXISTS(SELECT 1 FROM forget_targets t JOIN owner_drafts d ON d.target=t.asset WHERE t.operation=?) OR
+			EXISTS(SELECT 1 FROM forget_targets t JOIN asset_originals o ON o.asset=t.asset WHERE t.operation=?) OR
+			EXISTS(SELECT 1 FROM invalidation_jobs WHERE forget=1) OR
+			EXISTS(SELECT 1 FROM reclaim_jobs) OR
+			EXISTS(SELECT 1 FROM derived_reclaim WHERE kind IN ('organization','generation','vector_block','vector_filter'))`, op, op, op).Scan(&pending)
+		return pending, err
+	}
+	var stillPending bool
+	if e = s.view(ctx, func(q queryer) error {
+		var err error
+		stillPending, err = pendingForgetWork(q)
+		return err
+	}); e != nil {
+		return false, e
+	}
+	if stillPending {
+		// CommitForget landed after earlier Maintain steps; loop immediately so
+		// forgetOwnerWork/forgetBatch/invalidation/reclaim physically erase targets first.
+		return true, nil
+	}
+	// All earlier durable cleanup queues have drained. Stop old snapshots and
+	// purge all non-active upgrade copies (both Regime B sessions via L4 and
+	// retained rollback sources) before removing WAL copies and completing forget.
+	if more, e := s.cleanUpgradeCopiesForForget(ctx); e != nil || more {
+		return more, e
+	}
 	if more, e := s.cleanCopies(ctx, true); e != nil || more {
 		return more, e
 	}
+	if blocked, e := s.hasBlockingLexicalWorkspaces(ctx); e != nil || blocked {
+		return false, e
+	}
 	var copies bool
 	if e = s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM controlled_copies)").Scan(&copies)
+		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM controlled_copies) OR EXISTS(SELECT 1 FROM upgrade_sessions) OR EXISTS(SELECT 1 FROM staging_owners WHERE kind='lexical_workspace' AND epoch<(SELECT value FROM store_meta WHERE key='run_epoch')) OR EXISTS(SELECT 1 FROM derived_reclaim WHERE kind='lexical_workspace')").Scan(&copies)
 	}); e != nil || copies {
 		return false, e
 	}
@@ -199,9 +255,29 @@ func (s *Store) finishForget(ctx context.Context) (bool, error) {
 	if !ok {
 		return false, nil
 	}
+	retMore := true
 	e = s.write(workContext(ctx, controlWork), func(tx *sql.Tx) error {
+		pending, err := pendingForgetWork(tx)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return nil
+		}
+		var curRunEpoch uint64
+		if err := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&curRunEpoch); err != nil {
+			return err
+		}
+		var hasCopies bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM controlled_copies) OR EXISTS(SELECT 1 FROM upgrade_sessions) OR EXISTS(SELECT 1 FROM staging_owners WHERE kind='lexical_workspace' AND epoch<?) OR EXISTS(SELECT 1 FROM derived_reclaim WHERE kind='lexical_workspace')", curRunEpoch).Scan(&hasCopies); err != nil {
+			return err
+		}
+		if hasCopies || s.hasBlockingDiskLexicalWorkspace(curRunEpoch) {
+			retMore = false
+			return nil
+		}
 		_, e := tx.ExecContext(ctx, "UPDATE forget_operations SET state='complete' WHERE id=? AND state='cleaning'", op)
 		return e
 	})
-	return true, e
+	return retMore, e
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 )
 
 // InitializeDeploymentSpace is restricted to a closed migration gate. It can
@@ -31,10 +32,13 @@ func (s *Store) InitializeDeploymentSpace(ctx context.Context, space string) err
 		return e
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
-		if _, e := tx.ExecContext(ctx, "INSERT INTO generations VALUES(?,?,'active')", id, space); e != nil {
+		if _, e := tx.ExecContext(ctx, "INSERT INTO generations(id,space,state) VALUES(?,?,'active')", id, space); e != nil {
 			return e
 		}
-		_, e := tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1)", id)
+		if _, e := tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1)", id); e != nil {
+			return e
+		}
+		_, e := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES('derived_state_mode',?),('derived_schema',?),('derived_layout',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", DerivedStatePopulated, CurrentDerivedSchema, strconv.Itoa(CurrentDerivedLayout))
 		return e
 	})
 }

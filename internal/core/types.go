@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -28,6 +29,11 @@ const semanticWorkRequiredAction = "ownward_semantic_work"
 // window. Long assets remain authoritative and are represented after semantic
 // submission rather than being truncated for the embedding transport.
 const semanticEmbeddingChunkBytes = 320
+
+// MaxRawEmbeddingBytes is the sole canonical upper bound for embedding raw
+// asset content prior to semantic organization. Assets exceeding this bound
+// without a valid semantic result remain pending rather than being truncated.
+const MaxRawEmbeddingBytes = semanticEmbeddingChunkBytes
 
 type OrganizationState = contract.OrganizationState
 type MutationResult = contract.MutationResult
@@ -251,6 +257,47 @@ func aggregateSemanticVectors(vectors [][]float32) ([]float32, error) {
 		result[index] = float32(float64(result[index]) / norm)
 	}
 	return result, nil
+}
+
+// EmbedCanonicalRepresentation computes the exact retrieval vector using the
+// single canonical product representation rule shared by live indexing,
+// streaming rebuild, and Regime B online pre-warming:
+//   - Valid semantic results embed semanticEmbeddingChunks(analysis) in bounded
+//     batches and aggregate via aggregateSemanticVectors.
+//   - Assets without semantic results embed raw text ONLY when
+//     contentBytes <= MaxRawEmbeddingBytes (never truncating long documents).
+//   - Long assets without semantic results return (nil, false, nil) and stay pending.
+func EmbedCanonicalRepresentation(ctx context.Context, embedder contract.VectorCapability, hasSemantic bool, analysis semantics.Analysis, rawShortText string, contentBytes int64) ([]float32, bool, error) {
+	if embedder == nil {
+		return nil, false, nil
+	}
+	var chunks []string
+	if hasSemantic {
+		chunks = semanticEmbeddingChunks(analysis)
+	} else if contentBytes <= MaxRawEmbeddingBytes && int64(len(rawShortText)) <= MaxRawEmbeddingBytes && strings.TrimSpace(rawShortText) != "" {
+		chunks = []string{rawShortText}
+	}
+	if len(chunks) == 0 {
+		return nil, false, nil
+	}
+	var vectors [][]float32
+	for at := 0; at < len(chunks); {
+		end := boundedEmbeddingBatchEnd(chunks, at)
+		out, err := embedder.EmbedDocuments(ctx, chunks[at:end])
+		if err != nil {
+			return nil, false, err
+		}
+		if len(out) != end-at {
+			return nil, false, errors.New("重建向量数量不一致")
+		}
+		vectors = append(vectors, out...)
+		at = end
+	}
+	agg, err := aggregateSemanticVectors(vectors)
+	if err != nil {
+		return nil, false, err
+	}
+	return agg, true, nil
 }
 
 func organizationState(record derived.Record) OrganizationState {

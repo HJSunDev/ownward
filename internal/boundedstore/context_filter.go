@@ -47,7 +47,7 @@ func foldNode(ctx context.Context, n streamjson.Node) ([32]byte, error) {
 }
 
 // Table and key names are internal constants, never request data.
-func matchStoredContexts(ctx context.Context, q queryer, table, key, id string, contexts []domain.Context) (bool, error) {
+func matchStoredContexts(ctx context.Context, q queryer, table, key string, id any, contexts []domain.Context) (bool, error) {
 	return visitRequiredContexts(ctx, contexts, func(kd, vd [32]byte) (bool, error) {
 		var declared, compatible int
 		err := q.QueryRowContext(ctx, "SELECT count(*),coalesce(sum(value=?),0) FROM "+table+" WHERE "+key+"=? AND key=?", vd[:], id, kd[:]).Scan(&declared, &compatible)

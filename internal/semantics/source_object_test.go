@@ -28,7 +28,7 @@ func TestSourceObjectEndpointsWithoutPublishedInventory(t *testing.T) {
 		"invented unit":         func(x *Organization) { x.Links[0].Target.UnitID = "fake" },
 		"invented mention":      func(x *Organization) { x.Links[0].Target.MentionID = "fake" },
 		"invented snapshot":     func(x *Organization) { x.Links[0].Target.Snapshot = "fake" },
-		"legacy schema":         func(x *Organization) { x.Schema = LegacyOrganizationSchema },
+		"legacy schema":         func(x *Organization) { x.Schema = "ownward.organization/v1" },
 		"statement equivalence": func(x *Organization) { x.Links[0].Type = "same_as" },
 		"ordinary relation":     func(x *Organization) { x.Links[0].Type = "related_to" },
 		"object condition":      func(x *Organization) { x.Links[0].Conditions = []GraphEndpoint{x.Links[0].Target} },
@@ -42,8 +42,8 @@ func TestSourceObjectEndpointsWithoutPublishedInventory(t *testing.T) {
 			}
 		})
 	}
-	legacy := &Organization{Schema: LegacyOrganizationSchema, Units: []SemanticUnit{{ID: "u", Selector: domain.TextSelector{Exact: a.Content}}}}
-	if _, err := NormalizeOrganization(a, legacy, nil); err != nil {
-		t.Fatalf("existing v1 data rejected: %v", err)
+	legacy := &Organization{Schema: "ownward.organization/v1", Units: []SemanticUnit{{ID: "u", Selector: domain.TextSelector{Exact: a.Content}}}}
+	if _, err := NormalizeOrganization(a, legacy, nil); err == nil {
+		t.Fatal("retired v1 organization schema was accepted")
 	}
 }

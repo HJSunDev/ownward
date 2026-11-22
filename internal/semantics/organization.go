@@ -14,8 +14,6 @@ import (
 
 const OrganizationSchema = "ownward.organization/v2"
 
-const LegacyOrganizationSchema = "ownward.organization/v1"
-
 // Organization 是可重建的原文组织；字段仅承接外部智能的判断。
 type Organization struct {
 	Schema   string         `json:"schema"`
@@ -103,7 +101,7 @@ func NormalizeOrganization(asset domain.Information, value *Organization, candid
 		return nil, nil
 	}
 	result := CloneOrganization(value)
-	if (result.Schema != OrganizationSchema && result.Schema != LegacyOrganizationSchema) || len(result.Units) > 128 || len(result.Links) > 128 {
+	if result.Schema != OrganizationSchema || len(result.Units) > 128 || len(result.Links) > 128 {
 		return nil, errors.New("关系组织格式或工作量无效")
 	}
 	units := map[string]bool{}

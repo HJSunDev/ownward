@@ -80,7 +80,7 @@ var roles = map[string]roleSpec{
 		contracts: []contractKey{{contract.ProductRulesContract, 1}},
 	},
 	"kernel": {
-		contracts:    []contractKey{{contract.KernelLifecycleContract, 1}, {contract.ProductCapabilityContract, 2}},
+		contracts:    []contractKey{{contract.KernelLifecycleContract, 2}, {contract.ProductCapabilityContract, 2}},
 		dependencies: []string{"authority-substrate", "product-rules", "semantic", "vector"},
 	},
 	"access": {

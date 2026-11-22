@@ -9,11 +9,12 @@ import (
 const AccessControlStateSchema = "ownward.control-state/v3"
 
 type Location struct {
-	ServiceID   string `json:"service_id"`
-	SystemID    string `json:"system_id,omitempty"`
-	Endpoint    string `json:"endpoint"`
-	Certificate string `json:"certificate"`
-	Composition string `json:"composition"`
+	ServiceID     string `json:"service_id"`
+	SystemID      string `json:"system_id,omitempty"`
+	Endpoint      string `json:"endpoint"`
+	Certificate   string `json:"certificate"`
+	Composition   string `json:"composition"`
+	Compatibility string `json:"compatibility,omitempty"`
 }
 
 func (l Location) Validate() error {

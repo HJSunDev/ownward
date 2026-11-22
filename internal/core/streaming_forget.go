@@ -17,8 +17,21 @@ func (s *StreamingAssets) StopUsing(targets, recovered []contract.AssetVersion, 
 }
 
 func (s *StreamingAssets) CleanForgotten() error {
+	if s.Store.IsMaintenanceDeferred() {
+		return contract.ErrForgetCleanupDeferred
+	}
 	if e := s.cleanDeliveryMaterials(false); e != nil {
 		return e
 	}
-	return s.Store.DrainMaintenance(context.Background())
+	if e := s.Store.DrainMaintenance(context.Background()); e != nil {
+		return e
+	}
+	pending, e := s.Store.HasPendingForget(context.Background())
+	if e != nil {
+		return e
+	}
+	if pending {
+		return contract.ErrForgetCleanupDeferred
+	}
+	return nil
 }

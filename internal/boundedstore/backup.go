@@ -41,6 +41,7 @@ type StorageSnapshot struct {
 	SHA256          string
 	ControlRevision uint64
 	WorkRevision    uint64
+	Stamp           StoreStamp
 }
 
 func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
@@ -68,8 +69,10 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 		return StorageSnapshot{}, e
 	}
 	defer release()
-	var epoch, controlRevision, workRevision int64
-	e = s.write(ctx, func(tx *sql.Tx) error {
+	var snapStamp StoreStamp
+	// Keep controlWork priority while tagging controlled_copies bookkeeping so
+	// Snapshot itself does not advance write_seq/business_write_seq.
+	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 		if e := management(ctx, tx); e != nil {
 			return e
 		}
@@ -80,16 +83,12 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 		if pending {
 			return errors.New("遗忘清理尚未完成")
 		}
-		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&epoch); e != nil {
-			return e
+		var sErr error
+		snapStamp, sErr = ReadStoreStamp(ctx, tx)
+		if sErr != nil {
+			return sErr
 		}
-		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='owner_work_epoch'").Scan(&workRevision); e != nil {
-			return e
-		}
-		if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM access_header WHERE singleton=1),0)").Scan(&controlRevision); e != nil {
-			return e
-		}
-		if _, e := tx.ExecContext(ctx, "INSERT INTO controlled_copies VALUES(?,?,'building')", id, epoch); e != nil {
+		if _, e := tx.ExecContext(ctx, "INSERT INTO controlled_copies VALUES(?,?,'building')", id, snapStamp.AssetEpoch); e != nil {
 			return e
 		}
 		s.freezeCopy(true)
@@ -144,21 +143,15 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 	if e != nil {
 		return StorageSnapshot{}, e
 	}
-	e = s.write(ctx, func(tx *sql.Tx) error {
+	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 		if e := management(ctx, tx); e != nil {
 			return e
 		}
-		var now, controlNow, workNow int64
-		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&now); e != nil {
-			return e
+		nowStamp, sErr := ReadStoreStamp(ctx, tx)
+		if sErr != nil {
+			return sErr
 		}
-		if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM access_header WHERE singleton=1),0)").Scan(&controlNow); e != nil {
-			return e
-		}
-		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='owner_work_epoch'").Scan(&workNow); e != nil {
-			return e
-		}
-		if now != epoch || controlNow != controlRevision || workNow != workRevision {
+		if nowStamp != snapStamp {
 			return errors.New("备份期间控制状态变化，快照未发布")
 		}
 		_, e := tx.ExecContext(ctx, "UPDATE controlled_copies SET state='ready' WHERE id=?", id)
@@ -168,7 +161,13 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 		return StorageSnapshot{}, e
 	}
 	complete = true
-	return StorageSnapshot{Path: path, SHA256: hex.EncodeToString(hash.Sum(nil)), ControlRevision: uint64(controlRevision), WorkRevision: uint64(workRevision)}, nil
+	return StorageSnapshot{
+		Path:            path,
+		SHA256:          hex.EncodeToString(hash.Sum(nil)),
+		ControlRevision: snapStamp.ControlRevision,
+		WorkRevision:    snapStamp.WorkRevision,
+		Stamp:           snapStamp,
+	}, nil
 }
 
 func (s *Store) removeCopyFiles(id string) error {
@@ -183,7 +182,38 @@ func (s *Store) removeCopyFiles(id string) error {
 	}
 	return nil
 }
+
+// releaseTemporaryCopy removes a temporary private snapshot and removes its
+// controlled_copies ledger row ONLY AFTER physical removal succeeds (R17-4).
+// If physical removal fails (e.g., transient file lock), the ledger row is kept
+// and marked state='building' so background maintenance, restart recovery, and
+// forget cleanup MUST continue retrying removal before completing forget!
+func (s *Store) releaseTemporaryCopy(ctx context.Context, copyID string, copyMuHeld bool) {
+	if !copyMuHeld {
+		s.copyMu.Lock()
+	}
+	remErr := s.removeCopyFiles(copyID)
+	if !copyMuHeld {
+		s.copyMu.Unlock()
+	}
+	cleanCtx := withBookkeepingSeq(workContext(context.WithoutCancel(ctx), controlWork))
+	if remErr == nil {
+		_ = s.write(cleanCtx, func(tx *sql.Tx) error {
+			_, e := tx.ExecContext(cleanCtx, "DELETE FROM controlled_copies WHERE id=?", copyID)
+			return e
+		})
+		return
+	}
+	_ = s.write(cleanCtx, func(tx *sql.Tx) error {
+		_, e := tx.ExecContext(cleanCtx, "UPDATE controlled_copies SET state='building' WHERE id=?", copyID)
+		return e
+	})
+	s.wakeMaintenance()
+}
 func (s *Store) cleanCopies(ctx context.Context, all bool) (bool, error) {
+	if !all && s.deferForget.Load() {
+		return false, nil
+	}
 	if !s.copyMu.TryLock() {
 		return false, nil
 	}
@@ -201,7 +231,7 @@ func (s *Store) cleanCopies(ctx context.Context, all bool) (bool, error) {
 	if e = s.removeCopyFiles(id); e != nil {
 		return false, e
 	}
-	e = s.write(workContext(ctx, controlWork), func(tx *sql.Tx) error {
+	e = s.write(withBookkeepingSeq(workContext(ctx, controlWork)), func(tx *sql.Tx) error {
 		_, e := tx.ExecContext(ctx, "DELETE FROM controlled_copies WHERE id=?", id)
 		return e
 	})
@@ -367,10 +397,12 @@ func (s *Store) RestoreSnapshot(ctx context.Context, source StorageSnapshot, des
 		return nil, e
 	}
 	options.paused = true
+	options.AllowFormatUpgrade = true
 	restored, e := Open(ctx, destination, options)
 	if e != nil {
 		return nil, e
 	}
+	_, _ = restored.writer.ExecContext(ctx, "DELETE FROM upgrade_sessions; DELETE FROM rebuild_state;")
 	var native bool
 	if e = restored.writer.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='authority_header')").Scan(&native); e == nil && native {
 		e = restored.invalidateRestoreCredentials(ctx)
@@ -394,7 +426,10 @@ func (s *Store) RestoreSnapshot(ctx context.Context, source StorageSnapshot, des
 		restored.Close()
 		return nil, e
 	}
-	restored.startMaintenance()
+	restored.allowMaintenanceStart = !options.PauseMaintenance
+	if restored.allowMaintenanceStart && !options.DeferForgetCompletion {
+		restored.startMaintenance()
+	}
 	complete = true
 	return restored, nil
 }

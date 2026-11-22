@@ -34,22 +34,30 @@ type navigationState struct {
 // position. Storage failures and corrupt cursor state are separate errors.
 var ErrNavigationExpired = errors.New("导航接续已失效，请从原资产重新导航")
 
-func nextAdjacent(ctx context.Context, q queryer, generation, id string, after adjacencyPosition) (Edge, bool, adjacencyPosition, error) {
-	var owner, org string
+func nextAdjacent(ctx context.Context, q queryer, genSeq int64, id string, after adjacencyPosition) (Edge, bool, adjacencyPosition, error) {
+	if genSeq <= 0 {
+		return Edge{}, false, adjacencyPosition{}, sql.ErrNoRows
+	}
+	var owner, lSrc, lDst, lType string
+	var orgID int64
 	var grounded bool
 	var data []byte
 	var next adjacencyPosition
-	err := q.QueryRowContext(ctx, `SELECT o.asset,o.id,l.grounded,l.data,l.direction,p.sequence,l.ordinal FROM (
- SELECT organization,ordinal,grounded,data,0 AS direction FROM graph_links WHERE source=? AND grounded=0
- UNION ALL SELECT organization,ordinal,grounded,data,1 FROM graph_links WHERE target=? AND grounded=0
- UNION ALL SELECT organization,ordinal,grounded,data,2 FROM graph_links WHERE grounded=1 AND (source=? OR target=?)
- ) l JOIN organizations o ON o.id=l.organization JOIN organization_publications p ON p.organization=o.id JOIN organization_current c ON c.organization=o.id AND c.generation=? JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
- WHERE l.direction>? OR (l.direction=? AND (p.sequence>? OR (p.sequence=? AND l.ordinal>?)))
- ORDER BY l.direction,p.sequence,l.ordinal LIMIT 1`, id, id, id, id, generation, after.Direction, after.Direction, after.Sequence, after.Sequence, after.Ordinal).Scan(&owner, &org, &grounded, &data, &next.Direction, &next.Sequence, &next.Ordinal)
+	err := q.QueryRowContext(ctx, `SELECT o.asset,o.id,l.source,l.target,l.type,l.grounded,l.data,l.direction,o.pub_seq,l.ordinal FROM (
+ SELECT organization,ordinal,source,target,type,grounded,data,0 AS direction FROM graph_links WHERE source=? AND grounded=0
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,1 FROM graph_links WHERE target=? AND grounded=0
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE grounded=1 AND (source=? OR target=?)
+ ) l
+ JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ WHERE l.direction>? OR (l.direction=? AND (o.pub_seq>? OR (o.pub_seq=? AND l.ordinal>?)))
+ ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT 1`,
+		id, id, id, id, genSeq, after.Direction, after.Direction, after.Sequence, after.Sequence, after.Ordinal).Scan(
+		&owner, &orgID, &lSrc, &lDst, &lType, &grounded, &data, &next.Direction, &next.Sequence, &next.Ordinal)
 	if err != nil {
 		return Edge{}, false, next, err
 	}
-	edge, valid, err := graphEdge(ctx, q, generation, owner, org, grounded, data)
+	edge, valid, err := graphEdge(ctx, q, genSeq, owner, orgID, lSrc, lDst, lType, grounded, data)
 	return edge, valid, next, err
 }
 
@@ -73,6 +81,10 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 		}
 		err := q.QueryRowContext(ctx, "SELECT epoch FROM derived_state WHERE singleton=1").Scan(&derivedEpoch)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var genSeq int64 = -1
+		if err = q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if len(start) == 1 && strings.HasPrefix(start[0], "nav2:") {
@@ -111,7 +123,7 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 				state.Queue = state.Queue[:len(state.Queue)-1]
 				continue
 			}
-			edge, valid, after, e := nextAdjacent(ctx, q, generation, pos.ID, pos.After)
+			edge, valid, after, e := nextAdjacent(ctx, q, genSeq, pos.ID, pos.After)
 			if errors.Is(e, sql.ErrNoRows) {
 				state.Queue = state.Queue[:len(state.Queue)-1]
 				continue

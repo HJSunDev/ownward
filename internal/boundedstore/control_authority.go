@@ -24,9 +24,20 @@ type ControlAuthority struct{ store *Store }
 var _ contract.ControlAuthority = (*ControlAuthority)(nil)
 var _ contract.SelectedControlAuthority = (*ControlAuthority)(nil)
 
+// ControlOpenPolicy authorizes compatible composition opening after read-only
+// DataContract admission has already verified compatibility.
+type ControlOpenPolicy struct {
+	AcceptCompatible bool
+	DataContract     *DataContract
+}
+
 // OpenControlAuthority converts the control snapshot once. Thereafter decisions
 // load only their principal, operation and bounded in-flight handoff records.
-func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.ControlState) (*ControlAuthority, error) {
+func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.ControlState, policies ...ControlOpenPolicy) (*ControlAuthority, error) {
+	var policy ControlOpenPolicy
+	if len(policies) > 0 {
+		policy = policies[0]
+	}
 	if e := initial.Validate(); e != nil {
 		return nil, e
 	}
@@ -60,7 +71,8 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 		}
 	}
 	// The migration changes the physical implementation identity, not ownership.
-	e := s.write(ctx, func(tx *sql.Tx) error {
+	// Use audit sequence classification so opening/probing does not bump business_write_seq.
+	e := s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
 		var b []byte
 		if e := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&b); e != nil {
 			return e
@@ -69,7 +81,10 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 		if e := json.Unmarshal(b, &h); e != nil {
 			return e
 		}
-		if exists && (h.ActiveComposition != initial.ActiveComposition || h.ActiveKernelGeneration != initial.ActiveKernelGeneration) {
+		if e := validateControlHeader(h); e != nil {
+			return e
+		}
+		if exists && !policy.AcceptCompatible && (h.ActiveComposition != initial.ActiveComposition || h.ActiveKernelGeneration != initial.ActiveKernelGeneration) {
 			return errors.New("存储的组合身份不兼容，需要显式迁移")
 		}
 		// Old control records have no event timestamp. Retain only the latest
@@ -92,8 +107,23 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 		if e != nil {
 			return e
 		}
-		_, e = tx.ExecContext(ctx, "UPDATE authority_header SET data=? WHERE singleton=1", b)
-		return e
+		if _, e = tx.ExecContext(ctx, "UPDATE authority_header SET data=? WHERE singleton=1", b); e != nil {
+			return e
+		}
+		if policy.DataContract != nil {
+			var hasGen bool
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM derived_state WHERE singleton=1)").Scan(&hasGen); e != nil {
+				return e
+			}
+			mode := DerivedStateEmpty
+			if hasGen {
+				mode = DerivedStatePopulated
+			}
+			if e := writeStoreCompatTx(ctx, tx, *policy.DataContract, mode); e != nil {
+				return e
+			}
+		}
+		return nil
 	})
 	if e != nil {
 		return nil, e
@@ -460,6 +490,9 @@ func (a *ControlAuthority) CompareAndSwapControl(expected uint64, next contract.
 		return contract.ControlState{}, e
 	}
 	ctx := workContext(context.Background(), controlWork)
+	var revokedSessions []string
+	var forgetRunEpoch uint64
+	var publishedForget bool
 	e := a.store.write(ctx, func(tx *sql.Tx) error {
 		var data []byte
 		if e := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&data); e != nil {
@@ -514,9 +547,15 @@ func (a *ControlAuthority) CompareAndSwapControl(expected uint64, next contract.
 			}
 			for _, op := range info.Operations {
 				if op.Request.Operation == "forget" && op.Status == "stopping" {
-					if e := publishAuthorizedForget(ctx, tx, op); e != nil {
+					revoked, e := publishAuthorizedForget(ctx, tx, op)
+					if e != nil {
 						return e
 					}
+					revokedSessions = append(revokedSessions, revoked...)
+					if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&forgetRunEpoch); e != nil {
+						return e
+					}
+					publishedForget = true
 				}
 				b, e := json.Marshal(op)
 				if e != nil {
@@ -569,6 +608,13 @@ func (a *ControlAuthority) CompareAndSwapControl(expected uint64, next contract.
 	})
 	if e != nil {
 		return contract.ControlState{}, e
+	}
+	if len(revokedSessions) > 0 {
+		a.store.signalRevokedUpgradeSessions(revokedSessions)
+	}
+	if publishedForget {
+		a.store.evictLexicalSessionsBeforeEpoch(ctx, forgetRunEpoch)
+		a.store.wakeMaintenance()
 	}
 	return next, nil
 }

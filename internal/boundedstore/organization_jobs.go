@@ -15,40 +15,13 @@ CREATE TABLE IF NOT EXISTS organization_execution(
  asset TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
  request_id TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', system TEXT NOT NULL DEFAULT '', principal TEXT NOT NULL DEFAULT '',
  principal_revision INTEGER NOT NULL DEFAULT 0, deletion_epoch INTEGER NOT NULL DEFAULT 0,
- revision INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL DEFAULT 0
+ revision INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL DEFAULT 0,
+ background INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS organization_execution_attempt ON organization_execution(system,principal,request_id);
 `
 
 var ErrOrganizationLease = errors.New("组织工作需有效执行凭据；请重新领取或接续当前持有者")
-
-func upgradeOrganizationJobs(ctx context.Context, tx *sql.Tx) error {
-	rows, e := tx.QueryContext(ctx, "PRAGMA table_info(organization_execution)")
-	if e != nil {
-		return e
-	}
-	found := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, kind string
-		var def sql.NullString
-		if e = rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); e != nil {
-			rows.Close()
-			return e
-		}
-		found = found || name == "background"
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return e
-	}
-	if found {
-		return nil
-	}
-	_, e = tx.ExecContext(ctx, "ALTER TABLE organization_execution ADD COLUMN background INTEGER NOT NULL DEFAULT 0")
-	return e
-}
 
 type organizationExecution struct{ asset, token string }
 type organizationExecutionKey struct{}

@@ -3,25 +3,19 @@ package boundedstore
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
+	"database/sql"
 	"encoding/json"
 	"errors"
-	"hash/crc32"
-	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
-	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
-	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
 func deploymentOptions() DeploymentOptions {
@@ -29,7 +23,7 @@ func deploymentOptions() DeploymentOptions {
 	return DeploymentOptions{Options: Options{Budget: b}}
 }
 
-func assertLegacyManifestFormat(t *testing.T, root, wantFormat string) {
+func assertActiveMarkerFormat(t *testing.T, root, wantFormat string) {
 	t.Helper()
 	var m struct {
 		Format string `json:"format"`
@@ -39,93 +33,6 @@ func assertLegacyManifestFormat(t *testing.T, root, wantFormat string) {
 	}
 	if m.Format != wantFormat {
 		t.Fatalf("manifest format = %q, want %q", m.Format, wantFormat)
-	}
-}
-
-func writeLegacyControlEnvelope(t *testing.T, root string, state contract.ControlState) {
-	t.Helper()
-	stateBytes, err := json.Marshal(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest, err := compactDigest(bytes.NewReader(stateBytes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	envelope := struct {
-		Schema string          `json:"schema"`
-		SHA256 string          `json:"sha256"`
-		State  json.RawMessage `json:"state"`
-	}{
-		Schema: "ownward.control-state-envelope/v1",
-		SHA256: digest,
-		State:  stateBytes,
-	}
-	if err := os.MkdirAll(filepath.Join(root, "authority"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeDurableJSON(filepath.Join(root, "authority", "control.json"), envelope); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func writeLegacyDerivedGeneration(t *testing.T, root, gen string, record derived.Record) {
-	t.Helper()
-	vectorFloats := record.Embedding
-	metaRecord := record
-	metaRecord.Schema = "ownward.derived/v5"
-	metaRecord.Embedding = nil
-	metaBytes, err := json.Marshal(metaRecord)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vecBytes := make([]byte, len(vectorFloats)*4)
-	for i, v := range vectorFloats {
-		binary.LittleEndian.PutUint32(vecBytes[i*4:], math.Float32bits(v))
-	}
-	crc := crc32.NewIEEE()
-	_, _ = crc.Write(metaBytes)
-	_, _ = crc.Write(vecBytes)
-	var frame bytes.Buffer
-	frame.WriteString("OWD3")
-	var lens [12]byte
-	binary.LittleEndian.PutUint32(lens[0:4], uint32(len(metaBytes)))
-	binary.LittleEndian.PutUint32(lens[4:8], uint32(len(vecBytes)))
-	binary.LittleEndian.PutUint32(lens[8:12], crc.Sum32())
-	frame.Write(lens[:])
-	frame.Write(metaBytes)
-	frame.Write(vecBytes)
-	frame.WriteString("DONE")
-
-	genDir := filepath.Join(root, "state", "generations", gen)
-	if err := os.MkdirAll(genDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	logBytes := frame.Bytes()
-	if err := os.WriteFile(filepath.Join(genDir, "organization.binlog"), logBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	logSum := sha256.Sum256(logBytes)
-	manifestBytes, err := json.Marshal(map[string]any{
-		"schema":       "ownward.derived-generation/v1",
-		"generation":   gen,
-		"sealed_bytes": len(logBytes),
-		"log_sha256":   hex.EncodeToString(logSum[:]),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifestPath := filepath.Join(genDir, "manifest.json")
-	if err := os.WriteFile(manifestPath, manifestBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	manifestSum := sha256.Sum256(manifestBytes)
-	if err := writeDurableJSON(filepath.Join(root, "state", "current.json"), map[string]any{
-		"schema":          "ownward.derived-current/v1",
-		"generation":      gen,
-		"manifest_sha256": hex.EncodeToString(manifestSum[:]),
-	}); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -164,292 +71,659 @@ func TestDeploymentIdentityDoesNotTakeActiveWriterLock(t *testing.T) {
 	}
 }
 
-func legacyFixture(t *testing.T, root string) string {
-	t.Helper()
-	dir := filepath.Join(root, "assets")
-	if e := os.MkdirAll(dir, 0700); e != nil {
-		t.Fatal(e)
-	}
-	if e := writeDurableJSON(filepath.Join(dir, "manifest.json"), map[string]any{"format": "ownward.asset-log/v3", "created_at": time.Now().UTC()}); e != nil {
-		t.Fatal(e)
-	}
-	body := "  " + strings.Repeat("原文🙂\n引号\"\\", 14000) + "\r\n"
-	now := time.Unix(100, 0).UTC()
-	v := domain.Information{Schema: domain.AssetSchema, ID: "asset", Revision: 4, CreatedAt: now, UpdatedAt: now, Kind: domain.KindKnowledge, Content: body, Contexts: []domain.Context{{Key: "项目", Value: "长期资料"}}}
-	f, e := os.Create(filepath.Join(dir, "information.jsonl"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = json.NewEncoder(f).Encode(map[string]any{"operation": "snapshot", "value": v}); e != nil {
-		t.Fatal(e)
-	}
-	f.Close()
-	return body
-}
-
-func TestDeploymentResumesEveryDurableBoundary(t *testing.T) {
-	for _, phase := range []string{"intent", "isolated-marker", "validated", "pointer", "activated", "cleaned"} {
+func TestDeploymentResumesEveryInitBoundary(t *testing.T) {
+	for _, phase := range []string{"intent", "isolated-marker", "pointer", "activated", "cleaned"} {
 		t.Run(phase, func(t *testing.T) {
-			root := t.TempDir()
-			body := legacyFixture(t, root)
-			o := deploymentOptions()
-			interrupted := errors.New("power loss")
-			o.checkpoint = func(p string) error {
-				if p == phase {
-					return interrupted
-				}
-				return nil
-			}
-			s, e := OpenDeployment(context.Background(), root, o)
-			if s != nil {
-				s.Close()
-			}
-			if !errors.Is(e, interrupted) {
-				t.Fatal(e)
-			}
-			s, e = OpenDeployment(context.Background(), root, deploymentOptions())
-			if e != nil {
-				t.Fatal(e)
-			}
-			if got := readTest(t, s, "asset"); got != body {
-				t.Fatal("raw changed")
-			}
-			m, e := s.ReadAssetMeta(context.Background(), "asset", 0)
-			if e != nil || m.Revision != 4 {
-				t.Fatal(m, e)
-			}
-			if lock, e := LockDirectory(filepath.Join(root, "assets", ".ownward.lock")); e == nil {
-				lock.Close()
-				t.Fatal("second opener acquired lock while active store held lock")
-			}
-			if e = s.Close(); e != nil {
-				t.Fatal(e)
-			}
-			assertLegacyManifestFormat(t, root, retiredFormat)
-			if _, e = os.Stat(filepath.Join(root, "assets", "information.jsonl")); !errors.Is(e, os.ErrNotExist) {
-				t.Fatal("old raw retained", e)
-			}
-			s, e = OpenDeployment(context.Background(), root, deploymentOptions())
-			if e != nil {
-				t.Fatal(e)
-			}
-			if got := readTest(t, s, "asset"); got != body {
-				t.Fatal("restart changed raw")
-			}
-			s.Close()
-		})
-	}
-}
-
-func TestDeploymentDoesNotInitializeOverUnownedTarget(t *testing.T) {
-	root := t.TempDir()
-	os.MkdirAll(filepath.Join(root, "stores", "orphan"), 0700)
-	s, e := OpenDeployment(context.Background(), root, deploymentOptions())
-	if s != nil {
-		s.Close()
-	}
-	if e == nil {
-		t.Fatal("orphan target was overwritten")
-	}
-}
-
-func TestDeploymentKeepsControlAndDerivedWithoutInference(t *testing.T) {
-	// Initialize real ControlState via an isolated temporary SQLite store so
-	// principal digest and schema match production informationcontrol rules.
-	seedStore := retrievalStore(t)
-	seedAuth, err := seedStore.OpenControlAuthority(context.Background(), contract.ControlState{
-		Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "composition", ActiveKernelGeneration: "kernel",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := informationcontrol.New(seedAuth).InitializeOwner("owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	controlBefore := seedAuth.ReadControl()
-
-	root := t.TempDir()
-	legacyFixture(t, root)
-	writeLegacyControlEnvelope(t, root, controlBefore)
-	record := derived.Record{
-		AssetID: "asset", AssetRevision: 4, GeneratedAt: time.Now().UTC(), Status: "ready", Provider: "external",
-		InputsKnown: true, EmbeddingSpace: "space", Embedding: make([]float32, 512),
-		Analysis: semantics.Analysis{Summary: "保留的原组织", Topics: []string{"主题"}},
-	}
-	record.Embedding[1] = 1
-	writeLegacyDerivedGeneration(t, root, "gen-1", record)
-
-	s, e := OpenDeployment(context.Background(), root, deploymentOptions())
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer s.Close()
-	_, r, e := s.OpenControl(context.Background(), "authority")
-	if e != nil {
-		t.Fatal(e)
-	}
-	var after contract.ControlState
-	e = json.NewDecoder(r).Decode(&after)
-	r.Close()
-	if e != nil || after.Revision != controlBefore.Revision || after.InformationControl.SystemID != controlBefore.InformationControl.SystemID {
-		t.Fatal("control changed", e)
-	}
-	sum := sha256.Sum256([]byte(token))
-	if _, e = s.BeginAccess(context.Background(), hex.EncodeToString(sum[:]), contract.ReadPermission); e != nil {
-		t.Fatal("credential lost", e)
-	}
-	v, e := s.CurrentOrganization(context.Background(), "legacy-migration", "asset")
-	if e != nil {
-		t.Fatal(e)
-	}
-	h, e := s.RecordHeader(context.Background(), v)
-	if e != nil || h.Analysis.Summary != record.Analysis.Summary {
-		t.Fatal("organization lost", e)
-	}
-	generation, space, e := s.Generation(context.Background())
-	if e != nil || space != "space" {
-		t.Fatal(generation, space, e)
-	}
-	hits, _, e := s.VectorSearch(context.Background(), generation, space, record.Embedding, nil, 10)
-	if e != nil || len(hits) != 1 {
-		t.Fatal(hits, e)
-	}
-}
-
-func TestDeploymentCancelBeforeActivationAndRejectAfter(t *testing.T) {
-	for _, phase := range []string{"intent", "isolated-marker", "validated", "pointer", "activated"} {
-		t.Run(phase, func(t *testing.T) {
-			root := t.TempDir()
-			legacyFixture(t, root)
-			o := deploymentOptions()
-			o.checkpoint = func(p string) error {
-				if p == phase {
-					return errors.New("interrupted")
-				}
-				return nil
-			}
-			s, e := OpenDeployment(context.Background(), root, o)
-			if s != nil {
-				s.Close()
-			}
-			if e == nil {
-				t.Fatal("did not stop")
-			}
-			e = CancelDeployment(context.Background(), root)
-			if phase == "activated" {
-				if e == nil {
-					t.Fatal("rolled back activated store")
-				}
-				s, e = OpenDeployment(context.Background(), root, deploymentOptions())
-				if e != nil {
-					t.Fatal(e)
-				}
-				s.Close()
-				return
-			}
-			if !errors.Is(e, ErrMigrationCancelled) && e != nil {
-				t.Fatal(e)
-			}
-			assertLegacyManifestFormat(t, root, "ownward.asset-log/v3")
-			if _, err := os.Stat(filepath.Join(root, "assets", "information.jsonl")); err != nil {
-				t.Fatalf("legacy asset log missing after rollback: %v", err)
-			}
-		})
-	}
-}
-
-func TestDeploymentCancelKeepsUncertainTargetIsolated(t *testing.T) {
-	for _, damage := range []string{"missing", "corrupt"} {
-		t.Run(damage, func(t *testing.T) {
 			ctx := context.Background()
 			root := t.TempDir()
-			body := legacyFixture(t, root)
-			interrupted := errors.New("interrupted after activation")
-			o := deploymentOptions()
-			o.checkpoint = func(phase string) error {
-				if phase == "activated" {
-					return interrupted
+			interrupted := errors.New("power loss")
+			makeOpts := func(stopAt string) DeploymentOptions {
+				o := deploymentOptions()
+				o.VectorSpace = "space-init"
+				o.Initialize = func(ctx context.Context, s *Store, _ string) error {
+					if _, err := s.OpenControlAuthority(ctx, contract.ControlState{
+						Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "comp", ActiveKernelGeneration: "kern",
+					}); err != nil {
+						return err
+					}
+					return s.InitializeDeploymentSpace(ctx, "space-init")
 				}
-				return nil
-			}
-			if s, err := OpenDeployment(ctx, root, o); !errors.Is(err, interrupted) {
-				if s != nil {
-					s.Close()
+				if stopAt != "" {
+					o.checkpoint = func(p string) error {
+						if p == stopAt {
+							return interrupted
+						}
+						return nil
+					}
 				}
-				t.Fatal(err)
+				return o
 			}
-			var state migrationState
-			if err := readSmallJSON(filepath.Join(root, "migration.json"), &state); err != nil {
-				t.Fatal(err)
+			s, err := OpenDeployment(ctx, root, makeOpts(phase))
+			if s != nil {
+				_ = s.Close()
 			}
-			path := filepath.Join(root, "stores", state.ID, "ownward.sqlite")
-			if err := os.Rename(path, path+".preserved"); err != nil {
-				t.Fatal(err)
+			if !errors.Is(err, interrupted) {
+				t.Fatalf("expected %v at %s, got %v", interrupted, phase, err)
 			}
-			if damage == "corrupt" {
-				if err := os.WriteFile(path, []byte("invalid database"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := CancelDeployment(ctx, root); err == nil {
-				t.Fatal("uncertain activation allowed rollback")
-			}
-			assertLegacyManifestFormat(t, root, retiredFormat)
-			if _, err := os.Stat(filepath.Join(root, "storage.json")); err != nil {
-				t.Fatal("lost recovery pointer", err)
-			}
-			if damage == "corrupt" {
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.Rename(path+".preserved", path); err != nil {
-				t.Fatal(err)
-			}
-			s, err := OpenDeployment(ctx, root, deploymentOptions())
+			s, err = OpenDeployment(ctx, root, makeOpts(""))
 			if err != nil {
-				t.Fatal("forward recovery", err)
+				t.Fatalf("resume after %s failed: %v", phase, err)
 			}
-			defer s.Close()
-			if got := readTest(t, s, "asset"); got != body {
-				t.Fatal("forward recovery changed original")
+			if _, err := os.Stat(filepath.Join(root, ".init.json")); !errors.Is(err, os.ErrNotExist) {
+				_ = s.Close()
+				t.Fatalf(".init.json remained after clean resume: %v", err)
+			}
+			if lock, err := LockDirectory(filepath.Join(root, "assets", ".ownward.lock")); err == nil {
+				_ = lock.Close()
+				_ = s.Close()
+				t.Fatal("second opener acquired lock while active store held lock")
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			assertActiveMarkerFormat(t, root, ActiveMarkerFormat)
+		})
+	}
+}
+
+func TestDeploymentRejectsNonBlankUnownedOrLegacyDirectoryWithoutMutation(t *testing.T) {
+	cases := map[string]func(t *testing.T, root string){
+		"orphan-stores-dir": func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "stores", "orphan"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"old-flatfile-assets": func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "assets"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "assets", "information.jsonl"), []byte(`{"operation":"create"}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"old-derived-state": func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "state"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "state", "current.json"), []byte(`{"generation":"g1"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"arbitrary-user-file": func(t *testing.T, root string) {
+			if err := os.WriteFile(filepath.Join(root, "notes.txt"), []byte("precious user file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, populate := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			populate(t, root)
+
+			ins, err := InspectDeployment(ctx, root)
+			if err != nil {
+				t.Fatalf("InspectDeployment returned unexpected error: %v", err)
+			}
+			if ins.Kind != DeploymentUnsupported {
+				t.Fatalf("expected DeploymentUnsupported for %s, got %+v", name, ins)
+			}
+
+			s, oErr := OpenDeployment(ctx, root, deploymentOptions())
+			if s != nil {
+				_ = s.Close()
+			}
+			if oErr == nil {
+				t.Fatalf("expected OpenDeployment to reject non-blank directory %s", name)
+			}
+			if _, statErr := os.Stat(filepath.Join(root, "storage.json")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("rejected OpenDeployment created storage.json in %s", name)
+			}
+			if name != "orphan-stores-dir" {
+				if _, statErr := os.Stat(filepath.Join(root, "stores")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("rejected OpenDeployment created stores/ in %s", name)
+				}
 			}
 		})
 	}
 }
 
-func TestDeploymentCancelResumesDurableRollback(t *testing.T) {
+func TestOpenRejectsHistoricalDevFormat1AndFutureFormatsZeroMutation(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	legacyFixture(t, root)
-	o := deploymentOptions()
-	o.checkpoint = func(phase string) error {
-		if phase == "pointer" {
-			return errors.New("interrupted before activation")
+	budget := testCompatBudget(t)
+
+	cases := map[string]string{
+		"dev-format1-missing-store-compat": `
+PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;
+CREATE TABLE store_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+INSERT INTO store_meta VALUES('format',1);
+CREATE TABLE payloads(id TEXT PRIMARY KEY);
+PRAGMA wal_checkpoint(TRUNCATE);`,
+		"dev-format1-text-organizations-pk": `
+PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;
+` + schema + lexicalSchema + ownerSchema + organizationJobsSchema + `
+CREATE TABLE derived_reclaim(kind TEXT NOT NULL,id TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;
+CREATE TABLE generations(id TEXT PRIMARY KEY, space TEXT NOT NULL, state TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE derived_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL, epoch INTEGER NOT NULL);
+CREATE TABLE organizations(id TEXT PRIMARY KEY, asset TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active') WITHOUT ROWID;
+CREATE TABLE organization_headers(organization TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE organization_chunks(organization TEXT NOT NULL, ordinal INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
+CREATE TABLE vectors(organization TEXT PRIMARY KEY, data BLOB NOT NULL, digest BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE vector_blocks(id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'ready');
+CREATE TABLE vector_filter_pages(block TEXT NOT NULL, level INTEGER NOT NULL, page INTEGER NOT NULL, PRIMARY KEY(block,level,page)) WITHOUT ROWID;
+CREATE TABLE graph_links(organization TEXT NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
+CREATE TABLE graph_units(organization TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(organization,id)) WITHOUT ROWID;
+CREATE TABLE navigation_cursors(id TEXT PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID;
+` + maintenanceSchema + `
+PRAGMA wal_checkpoint(TRUNCATE);`,
+		"future-format-7": `
+PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;
+CREATE TABLE store_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+INSERT INTO store_meta VALUES('format',7);
+PRAGMA wal_checkpoint(TRUNCATE);`,
+	}
+
+	for name, ddl := range cases {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			storeID := "111111111111111111111111111111111111111111111111"
+			dbDir := filepath.Join(root, "stores", storeID)
+			if err := os.MkdirAll(dbDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(dbDir, "ownward.sqlite")
+			db, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(ddl); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			_ = db.Close()
+			beforeBytes, err := os.ReadFile(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(root, "assets"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			markerBytes, _ := json.Marshal(storagePointer{Format: ActiveMarkerFormat, ID: storeID})
+			if err := os.WriteFile(filepath.Join(root, "assets", "manifest.json"), markerBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ptrBytes, _ := json.Marshal(storagePointer{Format: StorageFormatV1, ID: storeID})
+			if err := os.WriteFile(filepath.Join(root, "storage.json"), ptrBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ins, iErr := InspectDeployment(ctx, root)
+			if iErr != nil {
+				t.Fatalf("InspectDeployment failed: %v", iErr)
+			}
+			if name == "future-format-7" {
+				if ins.SQLiteFormat != 7 {
+					t.Fatalf("expected SQLiteFormat=7, got %+v", ins)
+				}
+			} else if ins.StructureValid {
+				t.Fatalf("expected StructureValid=false for %s, got %+v", name, ins)
+			}
+
+			s, oErr := Open(ctx, dbPath, Options{Budget: budget, PauseMaintenance: true})
+			if s != nil {
+				_ = s.Close()
+			}
+			if oErr == nil {
+				t.Fatalf("expected Open to reject %s", name)
+			}
+			afterBytes, err := os.ReadFile(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatalf("rejected Open mutated SQLite file for %s (%d -> %d bytes)", name, len(beforeBytes), len(afterBytes))
+			}
+		})
+	}
+}
+
+func TestOpenRejectsCommittedWALStoreZeroMutation(t *testing.T) {
+	ctx := context.Background()
+	budget := testCompatBudget(t)
+
+	// Build a valid v1 main DB on disk, then commit format=7 ONLY into an uncheckpointed WAL!
+	srcDir := t.TempDir()
+	sValid, err := Open(ctx, filepath.Join(srcDir, "valid.sqlite"), Options{Budget: budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sValid.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawOpen, err := sql.Open("sqlite", filepath.Join(srcDir, "valid.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOpen.SetMaxOpenConns(1)
+	if _, err := rawOpen.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE store_meta SET value=7 WHERE key='format';"); err != nil {
+		_ = rawOpen.Close()
+		t.Fatal(err)
+	}
+	mainBefore, mErr := os.ReadFile(filepath.Join(srcDir, "valid.sqlite"))
+	walBefore, wErr := os.ReadFile(filepath.Join(srcDir, "valid.sqlite-wal"))
+	_ = rawOpen.Close()
+	if mErr != nil || wErr != nil || len(walBefore) == 0 {
+		t.Fatalf("failed to construct committed WAL fixture: mainErr=%v walErr=%v walLen=%d", mErr, wErr, len(walBefore))
+	}
+
+	isoDir := t.TempDir()
+	dbPath := filepath.Join(isoDir, "ownward.sqlite")
+	if err := os.WriteFile(dbPath, mainBefore, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath+"-wal", walBefore, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sRefused, oErr := Open(ctx, dbPath, Options{Budget: budget, PauseMaintenance: true})
+	if sRefused != nil {
+		_ = sRefused.Close()
+	}
+	if oErr == nil {
+		t.Fatal("expected Open to replay committed WAL and reject format=7")
+	}
+
+	mainAfter, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	walAfter, err := os.ReadFile(dbPath + "-wal")
+	if err != nil {
+		t.Fatalf("rejected Open unlinked committed WAL: %v", err)
+	}
+	if !bytes.Equal(mainBefore, mainAfter) {
+		t.Fatalf("rejected Open mutated main DB (%d -> %d bytes)", len(mainBefore), len(mainAfter))
+	}
+	if !bytes.Equal(walBefore, walAfter) {
+		t.Fatalf("rejected Open mutated WAL (%d -> %d bytes)", len(walBefore), len(walAfter))
+	}
+	if _, shmErr := os.Stat(dbPath + "-shm"); !errors.Is(shmErr, os.ErrNotExist) {
+		t.Fatalf("rejected Open left unexpected -shm file: %v", shmErr)
+	}
+}
+
+func TestOpenCrashDuringWALPrecheckLeavesZeroUnregisteredCopy(t *testing.T) {
+	ctx := context.Background()
+	if childPath := os.Getenv("OWNWARD_TEST_WAL_PRECHECK_CRASH_DB"); childPath != "" {
+		testInspectShapeQueryerHook = func(q queryer) queryer {
+			os.Exit(73)
+			return q
 		}
-		return nil
+		s, err := Open(ctx, childPath, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+		if s != nil {
+			_ = s.Close()
+		}
+		t.Fatalf("expected crash hook to exit 73 before Open returned: %v", err)
 	}
-	if s, err := OpenDeployment(ctx, root, o); err == nil {
-		s.Close()
-		t.Fatal("did not stop before activation")
-	}
-	var state migrationState
-	if err := readSmallJSON(filepath.Join(root, "migration.json"), &state); err != nil {
+
+	root := t.TempDir()
+	base := filepath.Join(root, "base.sqlite")
+	s, err := Open(ctx, base, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if err != nil {
 		t.Fatal(err)
 	}
-	state.Phase = "rollback"
-	if err := writeDurableJSON(filepath.Join(root, "migration.json"), state); err != nil {
+	putRetrievalAsset(t, s, domain.Information{ID: "precheck-crash-asset", Revision: 1, Content: "Sensitive record that must never leak into unregistered copies"})
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(root, "storage.json")); err != nil {
+
+	raw, err := sql.Open("sqlite", filepath.ToSlash(base))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CancelDeployment(ctx, root); !errors.Is(err, ErrMigrationCancelled) && err != nil {
+	raw.SetMaxOpenConns(1)
+	if _, err := raw.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE store_meta SET value=value+1 WHERE key='run_epoch';"); err != nil {
+		_ = raw.Close()
 		t.Fatal(err)
 	}
-	assertLegacyManifestFormat(t, root, "ownward.asset-log/v3")
-	if _, err := os.Stat(filepath.Join(root, "assets", "information.jsonl")); err != nil {
-		t.Fatalf("legacy asset log missing after resumed rollback: %v", err)
+	storeDir := filepath.Join(root, "isolated")
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(storeDir, "ownward.sqlite")
+	for _, ext := range []string{"", "-wal"} {
+		b, rErr := os.ReadFile(base + ext)
+		if rErr != nil || len(b) == 0 {
+			_ = raw.Close()
+			t.Fatalf("read %s: %v", ext, rErr)
+		}
+		if wErr := os.WriteFile(dbPath+ext, b, 0o600); wErr != nil {
+			_ = raw.Close()
+			t.Fatal(wErr)
+		}
+	}
+	_ = raw.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenCrashDuringWALPrecheckLeavesZeroUnregisteredCopy$")
+	cmd.Env = append(os.Environ(), "OWNWARD_TEST_WAL_PRECHECK_CRASH_DB="+dbPath)
+	out, cErr := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(cErr, &exitErr) || exitErr.ExitCode() != 73 {
+		t.Fatalf("unexpected child exit %v: %s", cErr, out)
+	}
+
+	if matches, _ := filepath.Glob(filepath.Join(storeDir, ".open-precheck-*")); len(matches) != 0 {
+		t.Fatalf("WAL precheck created unregistered disk copy on crash: %v", matches)
+	}
+
+	reopened, err := Open(ctx, dbPath, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	_ = reopened.Close()
+}
+
+func TestOpenRejectsUnsupportedStorePreservingAllSiblingEntriesAndHotJournal(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Sibling ordinary user entries (including .open-precheck-* and scratch/) stay 100% intact on rejection.
+	dir := t.TempDir()
+	badDB := filepath.Join(dir, "ownward.sqlite")
+	rawBad, err := sql.Open("sqlite", filepath.ToSlash(badDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawBad.Exec("CREATE TABLE store_meta(key TEXT PRIMARY KEY, value INTEGER); INSERT INTO store_meta VALUES('format', 7);"); err != nil {
+		_ = rawBad.Close()
+		t.Fatal(err)
+	}
+	_ = rawBad.Close()
+
+	siblingNote := filepath.Join(dir, ".open-precheck-notes")
+	siblingSub := filepath.Join(dir, ".open-precheck-archive", "note.txt")
+	siblingScratch := filepath.Join(dir, "scratch", "user-draft.txt")
+	for _, p := range []string{siblingNote, siblingSub, siblingScratch} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("unrelated synthetic note"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sBad, oErr := Open(ctx, badDB, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true}); oErr == nil {
+		_ = sBad.Close()
+		t.Fatal("expected unsupported format=7 DB to be rejected")
+	}
+	for _, p := range []string{siblingNote, siblingSub, siblingScratch} {
+		got, rErr := os.ReadFile(p)
+		if rErr != nil || string(got) != "unrelated synthetic note" {
+			t.Fatalf("rejected Open destroyed or altered unowned sibling %s: err=%v content=%q", p, rErr, got)
+		}
+	}
+	if _, lockErr := os.Stat(filepath.Join(dir, ".ownward.lock")); !errors.Is(lockErr, os.ErrNotExist) {
+		t.Fatalf("rejected Open left .ownward.lock in unowned dir: %v", lockErr)
+	}
+
+	// 2. Real SQLite hot rollback journal (-journal): ordinary Open requires exclusive recovery
+	// via registered isolated copy (ErrNeedsExclusiveRecovery), touching 0 bytes of main DB or -journal
+	// and leaving zero lock residue.
+	jrnlRoot := t.TempDir()
+	srcJrnlDB := filepath.Join(jrnlRoot, "source.sqlite")
+	sValid, err := Open(ctx, srcJrnlDB, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRetrievalAsset(t, sValid, domain.Information{ID: "jrnl-asset", Revision: 1, Content: "Committed asset before crash"})
+	if err := sValid.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawJ, err := sql.Open("sqlite", filepath.ToSlash(srcJrnlDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJ.SetMaxOpenConns(1)
+	if _, err := rawJ.Exec("PRAGMA journal_mode=DELETE;"); err != nil {
+		_ = rawJ.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawJ.Exec("UPDATE store_meta SET value=7 WHERE key='format';"); err != nil {
+		_ = rawJ.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawJ.Exec("PRAGMA cache_size=1; BEGIN EXCLUSIVE; UPDATE store_meta SET value=1 WHERE key='format'; CREATE TABLE flush_spill2(id INT PRIMARY KEY, pad BLOB); INSERT INTO flush_spill2 VALUES(1, zeroblob(32768)), (2, zeroblob(32768));"); err != nil {
+		_ = rawJ.Close()
+		t.Fatal(err)
+	}
+	rejDir := filepath.Join(jrnlRoot, "reject-hotjrnl")
+	if err := os.MkdirAll(rejDir, 0o700); err != nil {
+		_ = rawJ.Close()
+		t.Fatal(err)
+	}
+	rejDB := filepath.Join(rejDir, "ownward.sqlite")
+	mainBefore, err := os.ReadFile(srcJrnlDB)
+	if err != nil {
+		_ = rawJ.Close()
+		t.Fatal(err)
+	}
+	jrnlBefore, err := os.ReadFile(srcJrnlDB + "-journal")
+	if err != nil || len(jrnlBefore) == 0 {
+		_ = rawJ.Close()
+		t.Fatalf("read hot journal: %v", err)
+	}
+	_ = rawJ.Close()
+	if err := os.WriteFile(rejDB, mainBefore, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rejDB+"-journal", jrnlBefore, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sRej, rErr := Open(ctx, rejDB, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if rErr == nil {
+		_ = sRej.Close()
+		t.Fatal("expected hot-journal Open without isolated recovery to return ErrNeedsExclusiveRecovery")
+	}
+	if !errors.Is(rErr, ErrNeedsExclusiveRecovery) {
+		t.Fatalf("expected ErrNeedsExclusiveRecovery on hot-journal Open, got %v", rErr)
+	}
+	mainAfter, err := os.ReadFile(rejDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jrnlAfter, err := os.ReadFile(rejDB + "-journal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mainBefore, mainAfter) || !bytes.Equal(jrnlBefore, jrnlAfter) {
+		t.Fatalf("rejected hot-journal Open mutated main DB or -journal")
+	}
+	if _, lockErr := os.Stat(filepath.Join(rejDir, ".ownward.lock")); !errors.Is(lockErr, os.ErrNotExist) {
+		t.Fatalf("rejected hot-journal Open left .ownward.lock: %v", lockErr)
+	}
+}
+
+type readonlyRecoveryFault struct{}
+
+func (readonlyRecoveryFault) Error() string { return "injected SQLite readonly recovery" }
+func (readonlyRecoveryFault) Code() int     { return 264 }
+
+type readonlyFaultQuery struct {
+	queryer
+	hits *int
+}
+
+func (q readonlyFaultQuery) QueryContext(ctx context.Context, sqlStr string, args ...any) (*sql.Rows, error) {
+	*q.hits++
+	return nil, readonlyRecoveryFault{}
+}
+
+func TestNativeRecoveryAtProductionBudgetAndWalReadonlyRecoveryPropagation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 27.6 MiB hot rollback journal (384 * 64 KiB chunks) at 20 MiB production budget:
+	//    - preverifyExistingSQLiteFile returns ErrNeedsExclusiveRecovery immediately with 0 held budget;
+	//    - CopyQuiescentStore recovers all 384 original chunks natively inside dstDir within the 20 MiB budget
+	//      while leaving srcDir main DB and -journal 100% byte-for-byte untouched!
+	d := t.TempDir()
+	src := filepath.Join(d, "src.sqlite")
+	s, err := Open(ctx, src, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.ToSlash(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	if _, err := raw.Exec("PRAGMA journal_mode=DELETE; PRAGMA cache_size=4; BEGIN; INSERT INTO payloads(id,operation,state,content_bytes,details_bytes) VALUES('p','p','published',25165824,0); WITH RECURSIVE a(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM a WHERE n<383) INSERT INTO content_chunks(payload,part,ordinal,bytes) SELECT 'p',0,n,zeroblob(65536) FROM a; COMMIT;"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("BEGIN IMMEDIATE; UPDATE content_chunks SET bytes=randomblob(length(bytes)) WHERE payload='p';"); err != nil {
+		t.Fatal(err)
+	}
+	prodSrcDir := filepath.Join(d, "product-src")
+	if err := os.MkdirAll(prodSrcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prodDB := filepath.Join(prodSrcDir, "ownward.sqlite")
+	for _, ext := range []string{"", "-journal"} {
+		b, rErr := os.ReadFile(src + ext)
+		if rErr != nil || len(b) == 0 {
+			t.Fatalf("read %s: %v", ext, rErr)
+		}
+		if wErr := os.WriteFile(prodDB+ext, b, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+	_, _ = raw.Exec("ROLLBACK")
+	srcMainBefore, _ := os.ReadFile(prodDB)
+	srcJrnlBefore, _ := os.ReadFile(prodDB + "-journal")
+
+	prodBudget, err := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(srcJrnlBefore)) <= 20*resourcebudget.MiB {
+		t.Fatalf("expected hot journal > 20 MiB budget, got %d", len(srcJrnlBefore))
+	}
+	c, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+	pErr := preverifyExistingSQLiteFile(c, prodDB, Options{Budget: prodBudget})
+	if !errors.Is(pErr, ErrNeedsExclusiveRecovery) {
+		t.Fatalf("expected ErrNeedsExclusiveRecovery, got %v", pErr)
+	}
+	if prodBudget.Used() != 0 {
+		t.Fatalf("expected 0 budget retained after preflight, got %d", prodBudget.Used())
+	}
+
+	isolatedDst := filepath.Join(d, "isolated-dst")
+	if _, err := CopyQuiescentStore(ctx, prodSrcDir, isolatedDst, prodBudget, true); err != nil {
+		t.Fatalf("CopyQuiescentStore native isolated recovery failed at 20 MiB budget: %v", err)
+	}
+	if prodBudget.Used() != 0 {
+		t.Fatalf("expected 0 budget retained after CopyQuiescentStore, got %d", prodBudget.Used())
+	}
+	srcMainAfter, _ := os.ReadFile(prodDB)
+	srcJrnlAfter, _ := os.ReadFile(prodDB + "-journal")
+	if !bytes.Equal(srcMainBefore, srcMainAfter) || !bytes.Equal(srcJrnlBefore, srcJrnlAfter) {
+		t.Fatalf("CopyQuiescentStore mutated source DB or -journal")
+	}
+	recovered, err := sql.Open("sqlite", filepath.ToSlash(filepath.Join(isolatedDst, "ownward.sqlite"))+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var original int
+	if err := recovered.QueryRow("SELECT count(*) FROM content_chunks WHERE bytes=zeroblob(length(bytes))").Scan(&original); err != nil {
+		_ = recovered.Close()
+		t.Fatal(err)
+	}
+	_ = recovered.Close()
+	if original != 384 {
+		t.Fatalf("expected all 384 original 64 KiB chunks recovered, got %d", original)
+	}
+
+	// 2. WAL SQLITE_READONLY_RECOVERY (264) when no -journal exists MUST return ErrNeedsExclusiveRecovery (never nil!).
+	walPath := filepath.Join(t.TempDir(), "ownward.sqlite")
+	sWal, err := Open(ctx, walPath, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sWal.Close()
+	wConn, err := sql.Open("sqlite", filepath.ToSlash(walPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wConn.Close()
+	if _, err := wConn.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE store_meta SET value=value+1 WHERE key='run_epoch'"); err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	testInspectShapeQueryerHook = func(q queryer) queryer { return readonlyFaultQuery{q, &hits} }
+	defer func() { testInspectShapeQueryerHook = nil }()
+	wErr := preverifyExistingSQLiteFile(ctx, walPath, Options{Budget: deploymentOptions().Budget, PauseMaintenance: true})
+	if hits != 1 || !errors.Is(wErr, ErrNeedsExclusiveRecovery) {
+		t.Fatalf("expected hits=1 and ErrNeedsExclusiveRecovery on WAL readonly recovery, got hits=%d err=%v", hits, wErr)
+	}
+}
+
+func TestDeploymentAllowsRuntimeStartupShellAndRejectsUnknownRuntimeFile(t *testing.T) {
+	ctx := context.Background()
+
+	shellRoot := t.TempDir()
+	rtDir := filepath.Join(shellRoot, "runtime")
+	if err := os.MkdirAll(rtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"mcp-service.lock", "mcp-service.log", "service-probing.flag"} {
+		if err := os.WriteFile(filepath.Join(rtDir, name), []byte("startup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins, err := InspectDeployment(ctx, shellRoot)
+	if err != nil || ins.Kind != DeploymentFresh {
+		t.Fatalf("expected DeploymentFresh for product runtime startup shell, got %+v err=%v", ins, err)
+	}
+	s, err := OpenDeployment(ctx, shellRoot, deploymentOptions())
+	if err != nil {
+		t.Fatalf("OpenDeployment rejected product runtime startup shell: %v", err)
+	}
+	_ = s.Close()
+	if _, err := os.Stat(filepath.Join(shellRoot, "storage.json")); err != nil {
+		t.Fatalf("expected storage.json published on startup shell: %v", err)
+	}
+
+	for _, rel := range []string{
+		filepath.Join("runtime", "alien.txt"),
+		filepath.Join("runtime", "stream-family-archive", "personal-note.txt"),
+		"notes.txt",
+	} {
+		alienRoot := t.TempDir()
+		target := filepath.Join(alienRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("user"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if sBad, badErr := OpenDeployment(ctx, alienRoot, deploymentOptions()); badErr == nil {
+			_ = sBad.Close()
+			t.Fatalf("expected OpenDeployment to reject unknown entry %s", rel)
+		}
+		if _, err := os.Stat(filepath.Join(alienRoot, "storage.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected OpenDeployment created storage.json for %s: %v", rel, err)
+		}
+		if _, err := os.Stat(filepath.Join(alienRoot, "assets")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected OpenDeployment created assets/ inside unowned dir (%s): %v", rel, err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "user" {
+			t.Fatalf("rejected OpenDeployment altered %s: %v %q", rel, err, got)
+		}
 	}
 }

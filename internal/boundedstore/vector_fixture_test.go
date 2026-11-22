@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"io"
 	"math"
 	"os"
@@ -40,6 +39,10 @@ func TestFrozenVectorFixture(t *testing.T) {
 	count := int(binary.LittleEndian.Uint32(read(4)))
 	records := make([]derived.Record, count)
 	check(s.write(ctx, func(tx *sql.Tx) error {
+		var genSeq int64
+		if e := tx.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id='g'").Scan(&genSeq); e != nil {
+			return e
+		}
 		for i := range records {
 			id := string(read(int(binary.LittleEndian.Uint32(read(4)))))
 			data := read(2048)
@@ -48,22 +51,27 @@ func TestFrozenVectorFixture(t *testing.T) {
 				vector[j] = math.Float32frombits(binary.LittleEndian.Uint32(data[4*j:]))
 			}
 			records[i] = derived.Record{AssetID: id, AssetRevision: 1, Status: "ready", InputsKnown: true, Embedding: vector, EmbeddingSpace: "space"}
-			org := fmt.Sprintf("o%06d", i)
 			digest := sha256.Sum256(data)
-			for _, v := range []struct {
-				q    string
-				args []any
-			}{
-				{"INSERT INTO payloads(id,operation,state) VALUES(?,'fixture','published')", []any{id}},
-				{"INSERT INTO assets VALUES(?,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','information',?,0)", []any{id, id}},
-				{"INSERT INTO organizations VALUES(?,'g',?,1,'','published','ready','','')", []any{org, id}},
-				{"INSERT INTO organization_current VALUES('g',?,?)", []any{id, org}},
-				{"INSERT INTO vectors VALUES(?,'space',512,?,?)", []any{org, data, digest[:]}},
-				{"INSERT INTO vector_delta VALUES(?,'space')", []any{org}},
-			} {
-				if _, e := tx.ExecContext(ctx, v.q, v.args...); e != nil {
-					return e
-				}
+			encoded := encodeVectorBytes(data)
+			if _, e := tx.ExecContext(ctx, "INSERT INTO payloads(id,operation,state) VALUES(?,'fixture','published')", id); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT INTO assets VALUES(?,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','information',?,0)", id, id); e != nil {
+				return e
+			}
+			res, e := tx.ExecContext(ctx, "INSERT INTO organizations(gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq) VALUES(?,?,1,'','active','ready','',0,?)", genSeq, id, i+1)
+			if e != nil {
+				return e
+			}
+			orgID, e := res.LastInsertId()
+			if e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT INTO vectors(organization,data,digest) VALUES(?,?,?)", orgID, encoded, digest[:]); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT INTO vector_delta(organization,space) VALUES(?,'space')", orgID); e != nil {
+				return e
 			}
 		}
 		return nil

@@ -3,11 +3,7 @@ package assembly
 import (
 	"archive/zip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,7 +21,20 @@ func ValidateHandoffData(destination string) error {
 
 func controlOptions() boundedstore.Options {
 	b, _ := resourcebudget.New(16*resourcebudget.MiB, 4*resourcebudget.MiB)
-	return boundedstore.Options{Budget: b}
+	return boundedstore.Options{
+		Budget:                b,
+		PauseMaintenance:      true,
+		DeferForgetCompletion: true,
+		DeferProbingMutations: true,
+	}
+}
+
+func retiredCleanOptions() boundedstore.Options {
+	b, _ := resourcebudget.New(16*resourcebudget.MiB, 4*resourcebudget.MiB)
+	return boundedstore.Options{
+		Budget:           b,
+		PauseMaintenance: true,
+	}
 }
 
 func ReadControlAt(root string) (contract.ControlState, error) {
@@ -39,7 +48,7 @@ func ReadLocalIdentity(ctx context.Context, root string) (contract.ControlState,
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return contract.ControlState{}, err
 	}
-	return ReadControlAtContext(ctx, root)
+	return contract.ControlState{}, os.ErrNotExist
 }
 
 func ReadControlAtContext(ctx context.Context, root string) (contract.ControlState, error) {
@@ -48,58 +57,16 @@ func ReadControlAtContext(ctx context.Context, root string) (contract.ControlSta
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return contract.ControlState{}, e
 	}
-	if _, e := os.Stat(filepath.Join(root, "migration.json")); e == nil {
-		return contract.ControlState{}, errors.New("存储迁移尚未完成")
-	}
-	return readLegacyControlFile(root)
-}
-
-func readLegacyControlFile(root string) (contract.ControlState, error) {
-	data, err := os.ReadFile(filepath.Join(root, "authority", "control.json"))
-	if err != nil {
-		return contract.ControlState{}, err
-	}
-	var envelope struct {
-		Schema string                `json:"schema"`
-		State  contract.ControlState `json:"state"`
-		SHA256 string                `json:"sha256"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		return contract.ControlState{}, fmt.Errorf("解析权威控制状态: %w", err)
-	}
-	if envelope.Schema != "ownward.control-state-envelope/v1" || envelope.State.Validate() != nil {
-		return contract.ControlState{}, errors.New("权威控制状态格式无效")
-	}
-	stateJSON, err := json.Marshal(envelope.State)
-	if err != nil {
-		return contract.ControlState{}, err
-	}
-	digest := sha256.Sum256(stateJSON)
-	if envelope.SHA256 != hex.EncodeToString(digest[:]) {
-		return contract.ControlState{}, errors.New("权威控制状态完整性校验失败")
-	}
-	return envelope.State, nil
+	return contract.ControlState{}, os.ErrNotExist
 }
 
 func CleanRetiredData(ctx context.Context, root string) error {
 	if _, e := os.Stat(filepath.Join(root, "storage.json")); e == nil {
-		return boundedstore.CleanRetiredDeployment(ctx, root, controlOptions())
+		return boundedstore.CleanRetiredDeployment(ctx, root, retiredCleanOptions())
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	state, e := readLegacyControlFile(root)
-	if e != nil {
-		return e
-	}
-	if state.Access == nil || state.Access.Handoff == nil || state.Access.Handoff.Phase != "retired" {
-		return errors.New("只能清理已退役部署")
-	}
-	for _, name := range []string{"assets", "state"} {
-		if e = os.RemoveAll(filepath.Join(root, name)); e != nil {
-			return e
-		}
-	}
-	return nil
+	return os.ErrNotExist
 }
 
 func ActivateHandoff(root string, permit contract.Handoff) error {
@@ -159,7 +126,7 @@ func StageHandoff(path, destination string) (contract.ControlState, error) {
 	if !native {
 		return zero, errors.New("不支持旧目录格式交接包")
 	}
-	state, e := boundedstore.RestoreArchive(context.Background(), f.Name(), destination, controlOptions(), true)
+	state, e := boundedstore.RestoreArchive(context.Background(), f.Name(), destination, retiredCleanOptions(), true)
 	if e != nil {
 		return zero, e
 	}
@@ -167,6 +134,46 @@ func StageHandoff(path, destination string) (contract.ControlState, error) {
 		return zero, errors.New("迁移包不是冻结中的权威快照")
 	}
 	return state, nil
+}
+
+// StageHandoffForContract stages a frozen handoff snapshot into destination,
+// validates its DataContract against targetContract, and applies verified
+// CompatibleSpace relabeling inside the private staging directory if needed.
+func StageHandoffForContract(path, destination string, targetContract boundedstore.DataContract) (contract.ControlState, error) {
+	state, err := StageHandoff(path, destination)
+	if err != nil {
+		return contract.ControlState{}, err
+	}
+	ins, err := boundedstore.InspectDeployment(context.Background(), destination)
+	if err != nil {
+		return contract.ControlState{}, err
+	}
+	verdict := AssessCompatibility(ins, targetContract)
+	switch verdict.Action {
+	case ActionDirectOpen:
+		return state, nil
+	case ActionUpgradeRequired:
+		// Only allow verified CompatibleSpaceRelabel on staged handoff; incompatible
+		// vector spaces require explicit upgrade rather than silent rebuild on receive.
+		if len(verdict.Reasons) == 1 && verdict.Reasons[0] == ReasonCompatibleSpaceRelabel {
+			s, openErr := boundedstore.OpenDeployment(context.Background(), destination, boundedstore.DeploymentOptions{Options: controlOptions()})
+			if openErr != nil {
+				return contract.ControlState{}, openErr
+			}
+			relErr := s.RelabelVectorSpace(context.Background(), ins.ActiveVectorSpace, targetContract.VectorSpace)
+			if relErr == nil {
+				relErr = s.RecordStoreCompat(context.Background(), targetContract)
+			}
+			relErr = errors.Join(relErr, s.Close())
+			if relErr != nil {
+				return contract.ControlState{}, relErr
+			}
+			return state, nil
+		}
+		return contract.ControlState{}, &CompatibilityError{Err: ErrUpgradeRequired, Verdict: verdict}
+	default:
+		return contract.ControlState{}, &CompatibilityError{Err: ErrIncompatibleStore, Verdict: verdict}
+	}
 }
 
 func WriteHandoffArchive(root string, destination io.Writer) error {

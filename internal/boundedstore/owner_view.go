@@ -86,8 +86,8 @@ func (s *Store) OwnerAsset(ctx context.Context, id string) (v OwnerAssetRow, err
  EXISTS(SELECT 1 FROM asset_originals x WHERE x.asset=a.id)
  FROM live_assets a JOIN payloads p ON p.id=a.payload
  LEFT JOIN derived_state ds ON ds.singleton=1
- LEFT JOIN organization_current oc ON oc.generation=ds.generation AND oc.asset=a.id
- LEFT JOIN organizations o ON o.id=oc.organization AND o.revision=a.revision
+ LEFT JOIN generations g ON g.id=ds.generation
+ LEFT JOIN organizations o ON o.gen_id=g.seq AND o.asset=a.id AND o.state='active' AND o.revision=a.revision
  WHERE a.id=? AND a.deleted=0`, id).Scan(&v.Meta.ID, &v.Meta.Revision, &created, &updated, &v.Meta.Kind, &v.Meta.ContentBytes, &v.Meta.ContentSHA256, &v.State, &v.Original)
 		if errors.Is(e, sql.ErrNoRows) {
 			return ErrNotFound
@@ -186,8 +186,8 @@ func (s *Store) OwnerAssets(ctx context.Context, after, query, state string, kin
  EXISTS(SELECT 1 FROM asset_originals x WHERE x.asset=a.id)
  FROM live_assets a JOIN payloads p ON p.id=a.payload
  LEFT JOIN derived_state ds ON ds.singleton=1
- LEFT JOIN organization_current oc ON oc.generation=ds.generation AND oc.asset=a.id
- LEFT JOIN organizations o ON o.id=oc.organization AND o.revision=a.revision
+ LEFT JOIN generations g ON g.id=ds.generation
+ LEFT JOIN organizations o ON o.gen_id=g.seq AND o.asset=a.id AND o.state='active' AND o.revision=a.revision
  WHERE `+strings.Join(conditions, " AND ")+` ORDER BY a.id LIMIT ?`, args...)
 		if e != nil {
 			return e
@@ -400,7 +400,7 @@ func (s *Store) OwnerText(ctx context.Context, id string, revision uint64, part 
 	return
 }
 
-func readOwnerText(ctx context.Context, q queryer, table, column, id string, part int, offset, start, end int64, out *contract.OwnerText) error {
+func readOwnerText(ctx context.Context, q queryer, table, column string, id any, part int, offset, start, end int64, out *contract.OwnerText) error {
 	// table and column are internal constants, never request parameters.
 	from := start + offset
 	stop := from + contract.OwnerTextBytes + utf8.UTFMax
@@ -458,11 +458,15 @@ func (s *Store) OwnerMeaning(ctx context.Context, ref GraphText, offset int64) (
 	if offset < 0 || ref.End < ref.Start {
 		return out, errors.New("关系位置无效")
 	}
+	orgID, err := parseIntID(ref.Organization)
+	if err != nil {
+		return out, ErrNotFound
+	}
 	err = s.view(ctx, func(q queryer) error {
 		if _, e := requireOwner(ctx, q, false); e != nil {
 			return e
 		}
-		return readOwnerText(ctx, q, "organization_chunks", "organization", ref.Organization, 0, offset, ref.Start, ref.End, &out)
+		return readOwnerText(ctx, q, "organization_chunks", "organization", orgID, 0, offset, ref.Start, ref.End, &out)
 	})
 	return
 }

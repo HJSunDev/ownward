@@ -424,7 +424,8 @@ func (s *Store) visitOwnerLinks(ctx context.Context, id string, details streamjs
 			if e != nil {
 				return e
 			}
-			link.StartRune, link.EndRune, e = streamjson.ResolveSelector(ctx, s.directory, body, prefix, exact, suffix)
+			bCtx := resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.budget))
+			link.StartRune, link.EndRune, e = streamjson.ResolveSelector(bCtx, s.directory, body, prefix, exact, suffix)
 			if errors.Is(e, streamjson.ErrSelectorMismatch) {
 				changes.QuoteMissing++
 				return nil

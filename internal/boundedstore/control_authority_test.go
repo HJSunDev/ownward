@@ -105,12 +105,21 @@ func TestSelectedControlRevocationEnrollmentAndDurability(t *testing.T) {
 func TestSelectedControlForgetCommitAndChangedTarget(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	legacyFixture(t, root)
 	s, e := OpenDeployment(ctx, root, deploymentOptions())
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer s.Close()
+	for rev := uint64(1); rev <= 4; rev++ {
+		op := operation(fmt.Sprintf("seed-asset-%d", rev))
+		w := stageTest(t, s, op, "asset", fmt.Sprintf("revision %d", rev), rev)
+		if rev > 1 {
+			w.ExpectedRevision = rev - 1
+		}
+		if e = s.Publish(ctx, receipt(op, w), []AssetWrite{w}); e != nil {
+			t.Fatal(e)
+		}
+	}
 	a, e := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "c", ActiveKernelGeneration: "k"})
 	if e != nil {
 		t.Fatal(e)

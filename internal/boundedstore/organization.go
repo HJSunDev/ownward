@@ -11,14 +11,89 @@ import (
 	"strings"
 
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
+func decodeRecordFromStreamDoc(root streamjson.Node) (derived.Record, bool, string, string, streamjson.Node, error) {
+	var out derived.Record
+	var orgNode streamjson.Node
+	for _, f := range []struct {
+		key   string
+		value any
+	}{
+		{"schema", &out.Schema}, {"asset_id", &out.AssetID}, {"asset_revision", &out.AssetRevision},
+		{"generated_at", &out.GeneratedAt}, {"provider", &out.Provider}, {"status", &out.Status},
+		{"error", &out.Error}, {"inputs_known", &out.InputsKnown}, {"input_assets", &out.InputAssets},
+		{"embedding_space", &out.EmbeddingSpace}, {"semantic_work_reference", &out.SemanticWorkReference},
+		{"semantic_receipt", &out.SemanticReceipt},
+	} {
+		if err := nodeDecode(root, f.key, f.value); err != nil {
+			return out, false, "", "", orgNode, err
+		}
+	}
+	analysis, ok, err := root.Field("analysis")
+	if err != nil || !ok {
+		return out, false, "", "", orgNode, err
+	}
+	for _, f := range []struct {
+		key   string
+		value any
+	}{
+		{"summary", &out.Analysis.Summary}, {"cues", &out.Analysis.Cues}, {"topics", &out.Analysis.Topics},
+		{"inferred_contexts", &out.Analysis.Contexts}, {"relations", &out.Analysis.Relations},
+	} {
+		if err := nodeDecode(analysis, f.key, f.value); err != nil {
+			return out, false, "", "", orgNode, err
+		}
+	}
+	orgN, hasOrg, err := analysis.Field("organization")
+	if err != nil {
+		return out, false, "", "", orgNode, err
+	}
+	hasOrg = hasOrg && orgN.Kind != 'n'
+	orgSchema := ""
+	orgSnapshot := ""
+	if hasOrg {
+		if orgN.Kind != '{' {
+			return out, false, "", "", orgNode, errors.New("活动组织字段必须为 JSON 对象")
+		}
+		orgNode = orgN
+		if err := nodeDecode(orgN, "schema", &orgSchema); err != nil {
+			return out, false, "", "", orgNode, err
+		}
+		if err := nodeDecode(orgN, "snapshot", &orgSnapshot); err != nil {
+			return out, false, "", "", orgNode, err
+		}
+	}
+	return out, hasOrg, orgSchema, orgSnapshot, orgNode, nil
+}
+
 type OrganizationVersion struct {
 	ID, Generation, Asset, Snapshot, Status, WorkID, Expected string
 	Revision                                                  uint64
+}
+
+func assignGenerationPubSeqTx(ctx context.Context, tx *sql.Tx, genSeq int64) error {
+	var baseSeq int64
+	if err := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='pub_seq'").Scan(&baseSeq); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `WITH ordered AS (
+ SELECT id, row_number() OVER (ORDER BY asset) AS rn
+ FROM organizations
+ WHERE gen_id=? AND state='active'
+)
+UPDATE organizations
+SET pub_seq=?+ordered.rn
+FROM ordered
+WHERE organizations.id=ordered.id`, genSeq, baseSeq); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE store_meta SET value=max(value,coalesce((SELECT max(pub_seq) FROM organizations WHERE gen_id=? AND state='active'),value)) WHERE key='pub_seq'`, genSeq)
+	return err
 }
 
 func (s *Store) CreateGeneration(ctx context.Context, id, space string) error {
@@ -29,10 +104,11 @@ func (s *Store) CreateGeneration(ctx context.Context, id, space string) error {
 		if err := checkAccess(ctx, tx); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO generations VALUES(?,?,'building')", id, space)
+		_, err := tx.ExecContext(ctx, "INSERT INTO generations(id,space,state) VALUES(?,?,'building')", id, space)
 		return err
 	})
 }
+
 func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) error {
 	return contract.Commit(ctx, func() error {
 		return s.write(ctx, func(tx *sql.Tx) error {
@@ -40,6 +116,7 @@ func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) err
 				return err
 			}
 			var old, state string
+			var genSeq int64
 			err := tx.QueryRowContext(ctx, "SELECT generation FROM derived_state WHERE singleton=1").Scan(&old)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
@@ -47,60 +124,59 @@ func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) err
 			if old != expected {
 				return errors.New("派生世代已变化")
 			}
-			if err = tx.QueryRowContext(ctx, "SELECT state FROM generations WHERE id=?", id).Scan(&state); err != nil {
+			if err = tx.QueryRowContext(ctx, "SELECT seq,state FROM generations WHERE id=?", id).Scan(&genSeq, &state); err != nil {
 				return err
 			}
 			if state != "building" {
 				return errors.New("派生世代不可发布")
 			}
 			var missing int
-			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM live_assets a WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM organization_current c JOIN organizations o ON o.id=c.organization WHERE c.generation=? AND c.asset=a.id AND o.revision=a.revision)`, id).Scan(&missing); err != nil {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM live_assets a WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.gen_id=? AND o.asset=a.id AND o.state='active' AND o.revision=a.revision)`, genSeq).Scan(&missing); err != nil {
 				return err
 			}
 			if missing > 0 {
 				return errors.New("派生世代尚未覆盖当前资产")
 			}
-			rows, e := tx.QueryContext(ctx, "SELECT organization FROM organization_current WHERE generation=?", id)
+			rows, e := tx.QueryContext(ctx, "SELECT id FROM organizations WHERE gen_id=? AND state='active'", genSeq)
 			if e != nil {
 				return e
 			}
+			var orgIDs []int64
 			for rows.Next() {
-				var org string
-				if e = rows.Scan(&org); e != nil {
+				var orgID int64
+				if e = rows.Scan(&orgID); e != nil {
 					rows.Close()
 					return e
 				}
-				valid, e := organizationInputsCurrent(ctx, tx, org)
-				if e != nil {
-					rows.Close()
-					return e
-				}
-				if !valid {
-					rows.Close()
-					return errors.New("派生世代包含失效输入")
-				}
+				orgIDs = append(orgIDs, orgID)
 			}
 			e = rows.Err()
 			rows.Close()
 			if e != nil {
 				return e
 			}
+			for _, orgID := range orgIDs {
+				valid, e := organizationInputsCurrent(ctx, tx, orgID)
+				if e != nil {
+					return e
+				}
+				if !valid {
+					return errors.New("派生世代包含失效输入")
+				}
+			}
 			if old != "" {
 				if _, err = tx.ExecContext(ctx, "UPDATE generations SET state='retired' WHERE id=?", old); err != nil {
 					return err
 				}
-				if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'generation','replaced')", old); err != nil {
+				if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('generation',?,'replaced')", old); err != nil {
 					return err
 				}
 			}
 			// A rebuilt index starts in asset order, then live replacements append.
-			if _, err = tx.ExecContext(ctx, "DELETE FROM organization_publications WHERE organization IN (SELECT organization FROM organization_current WHERE generation=?)", id); err != nil {
+			if err = assignGenerationPubSeqTx(ctx, tx, genSeq); err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO organization_publications(organization) SELECT organization FROM organization_current WHERE generation=? ORDER BY asset", id); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, "UPDATE generations SET state='active' WHERE id=?", id); err != nil {
+			if _, err = tx.ExecContext(ctx, "UPDATE generations SET state='active' WHERE seq=?", genSeq); err != nil {
 				return err
 			}
 			_, err = tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1) ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation,epoch=epoch+1", id)
@@ -108,6 +184,7 @@ func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) err
 		})
 	})
 }
+
 func (s *Store) Generation(ctx context.Context) (string, string, error) {
 	var generation, space string
 	err := s.view(ctx, func(q queryer) error {
@@ -115,6 +192,7 @@ func (s *Store) Generation(ctx context.Context) (string, string, error) {
 	})
 	return generation, space, err
 }
+
 func nodeString(n streamjson.Node, key string) (string, error) {
 	v, ok, err := n.Field(key)
 	if err != nil || !ok {
@@ -122,17 +200,23 @@ func nodeString(n streamjson.Node, key string) (string, error) {
 	}
 	return v.String(64 * 1024)
 }
+
 func nodeDecode(n streamjson.Node, key string, out any) error {
 	v, ok, err := n.Field(key)
 	if err != nil || !ok {
 		return err
 	}
-	return v.DecodeSmall(out, 256*1024)
+	return v.DecodeSmall(out, 2*1024*1024)
 }
 
 // StageOrganization accepts the kernel's normalized record, not an AI response.
-// Original semantic content is preserved in chunks; indexes are projections.
+//Bounded header metadata is stored compactly in organization_headers while the
+// semantic organization subtree (when non-null) is stored once in 64 KiB chunks.
 func (s *Store) StageOrganization(ctx context.Context, generation string, source contract.ContentSource) (OrganizationVersion, error) {
+	return s.stageOrganization(ctx, generation, source, nil, "")
+}
+
+func (s *Store) stageOrganization(ctx context.Context, generation string, source contract.ContentSource, rawVector []byte, rawVectorSpace string) (OrganizationVersion, error) {
 	var v OrganizationVersion
 	v.Generation = generation
 	r, err := source.Open(ctx)
@@ -146,10 +230,6 @@ func (s *Store) StageOrganization(ctx context.Context, generation string, source
 	}
 	defer doc.Close()
 	root := doc.Root()
-	v.ID, err = newID()
-	if err != nil {
-		return v, err
-	}
 	v.Asset, err = nodeString(root, "asset_id")
 	if err != nil {
 		return v, err
@@ -190,133 +270,143 @@ func (s *Store) StageOrganization(ctx context.Context, generation string, source
 			return v, err
 		}
 	}
+
+	var genSeq, expectedID int64
+	var genSpace string
 	err = s.view(ctx, func(q queryer) error {
-		e := q.QueryRowContext(ctx, "SELECT coalesce((SELECT organization FROM organization_heads WHERE generation=? AND asset=?),(SELECT organization FROM organization_current WHERE generation=? AND asset=?),'')", generation, v.Asset, generation, v.Asset).Scan(&v.Expected)
-		if errors.Is(e, sql.ErrNoRows) {
-			return nil
+		if e := q.QueryRowContext(ctx, "SELECT seq,space FROM generations WHERE id=?", generation).Scan(&genSeq, &genSpace); e != nil {
+			return e
 		}
+		return q.QueryRowContext(ctx, `SELECT coalesce(
+ (SELECT organization FROM organization_heads WHERE gen_id=? AND asset=?),
+ (SELECT id FROM organizations WHERE gen_id=? AND asset=? AND state='active'),
+ 0)`, genSeq, v.Asset, genSeq, v.Asset).Scan(&expectedID)
+	})
+	if err != nil {
+		return v, err
+	}
+	v.Expected = formatIntID(expectedID)
+
+	var orgID int64
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		res, e := tx.ExecContext(ctx, `INSERT INTO organizations(gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq)
+ VALUES(?,?,?,?,'staging',?,?,?,0)`, genSeq, v.Asset, v.Revision, v.Snapshot, v.Status, v.WorkID, expectedID)
+		if e != nil {
+			return e
+		}
+		orgID, e = res.LastInsertId()
 		return e
 	})
 	if err != nil {
 		return v, err
 	}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "INSERT INTO organizations VALUES(?,?,?,?,?,'staging',?,?,?)", v.ID, generation, v.Asset, v.Revision, v.Snapshot, v.Status, v.WorkID, v.Expected)
-		return err
-	})
-	if err != nil {
-		return v, err
-	}
+	v.ID = formatIntID(orgID)
+
 	complete := false
 	defer func() {
 		if !complete {
 			_ = s.write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
-				_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'organization','aborted')", v.ID)
+				_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'aborted')", v.ID)
 				return e
 			})
 		}
 	}()
-	// Keep vectors in their native representation, without a second JSON copy.
-	metadata, err := streamjson.Build(ctx, s.directory, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB, func(w io.Writer) error {
-		io.WriteString(w, "{")
-		first := true
-		cursor := root.Children()
-		for {
-			n, e := cursor.Next()
-			if e == io.EOF {
-				break
-			}
-			if e != nil {
-				return e
-			}
-			key, e := n.Key()
-			if e != nil {
-				return e
-			}
-			if key == "embedding" {
-				continue
-			}
-			if !first {
-				io.WriteString(w, ",")
-			}
-			first = false
-			if e = streamjson.WriteString(ctx, w, strings.NewReader(key)); e != nil {
-				return e
-			}
-			io.WriteString(w, ":")
-			if e = n.Copy(w); e != nil {
-				return e
-			}
-		}
-		_, e := io.WriteString(w, "}")
-		return e
-	})
-	if err != nil {
-		return v, err
-	}
-	defer metadata.Close()
-	r, err = (streamjson.RawSource{Node: metadata.Root()}).Open(ctx)
-	if err != nil {
-		return v, err
-	}
-	buffer := make([]byte, ChunkBytes)
-	ordinal := 0
-	for {
-		n, e := io.ReadFull(r, buffer)
-		if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
-			r.Close()
-			return v, e
-		}
-		if n == 0 {
-			break
-		}
-		if err = s.write(ctx, func(tx *sql.Tx) error {
-			_, e := tx.ExecContext(ctx, "INSERT INTO organization_chunks VALUES(?,?,?)", v.ID, ordinal, buffer[:n])
-			return e
-		}); err != nil {
-			r.Close()
+
+	var orgDoc *streamjson.Document
+	var indexedOrg streamjson.Node
+	if hasOrg {
+		orgDoc, err = streamjson.Build(ctx, s.directory, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB, func(w io.Writer) error {
+			return org.Copy(w)
+		})
+		if err != nil {
 			return v, err
 		}
-		ordinal++
-		if e != nil {
-			break
-		}
-	}
-	r.Close()
-	var vector []float32
-	if err = nodeDecode(root, "embedding", &vector); err != nil {
-		return v, err
-	}
-	if len(vector) > 0 {
-		if len(vector) != 512 {
-			return v, errors.New("向量维度与固定空间不一致")
-		}
-		space, e := nodeString(root, "embedding_space")
+		defer orgDoc.Close()
+		indexedOrg = orgDoc.Root()
+		rc, e := (streamjson.RawSource{Node: indexedOrg}).Open(ctx)
 		if e != nil {
 			return v, e
 		}
-		data := make([]byte, len(vector)*4)
-		for i, x := range vector {
+		buffer := make([]byte, ChunkBytes)
+		ordinal := 0
+		for {
+			n, rErr := io.ReadFull(rc, buffer)
+			if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+				rc.Close()
+				return v, rErr
+			}
+			if n == 0 {
+				break
+			}
+			if err = s.write(ctx, func(tx *sql.Tx) error {
+				_, e := tx.ExecContext(ctx, "INSERT INTO organization_chunks(organization,ordinal,bytes) VALUES(?,?,?)", orgID, ordinal, buffer[:n])
+				return e
+			}); err != nil {
+				rc.Close()
+				return v, err
+			}
+			ordinal++
+			if rErr != nil {
+				break
+			}
+		}
+		rc.Close()
+	}
+
+	var raw []byte
+	var space string
+	if len(rawVector) > 0 {
+		if len(rawVector) != vectorDimensions*4 {
+			return v, errors.New("向量维度与固定空间不一致")
+		}
+		for i := 0; i < len(rawVector); i += 4 {
+			x := math.Float32frombits(binary.LittleEndian.Uint32(rawVector[i : i+4]))
 			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
 				return v, errors.New("向量包含非有限值")
 			}
-			binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(x))
 		}
-		digest := sha256.Sum256(data)
+		raw = rawVector
+		space = rawVectorSpace
+	} else {
+		var vector []float32
+		if err = nodeDecode(root, "embedding", &vector); err != nil {
+			return v, err
+		}
+		if len(vector) > 0 {
+			if len(vector) != vectorDimensions {
+				return v, errors.New("向量维度与固定空间不一致")
+			}
+			space, err = nodeString(root, "embedding_space")
+			if err != nil {
+				return v, err
+			}
+			raw = make([]byte, len(vector)*4)
+			for i, x := range vector {
+				if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+					return v, errors.New("向量包含非有限值")
+				}
+				binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(x))
+			}
+		}
+	}
+	if len(raw) > 0 {
+		digest := sha256.Sum256(raw)
+		encoded := encodeVectorBytes(raw)
 		if err = s.write(ctx, func(tx *sql.Tx) error {
 			var expected string
-			if e := tx.QueryRowContext(ctx, "SELECT space FROM generations WHERE id=?", generation).Scan(&expected); e != nil {
+			if e := tx.QueryRowContext(ctx, "SELECT space FROM generations WHERE seq=?", genSeq).Scan(&expected); e != nil {
 				return e
 			}
 			if space != expected {
 				return errors.New("向量空间不匹配")
 			}
-			_, e := tx.ExecContext(ctx, "INSERT INTO vectors VALUES(?,?,?,?,?)", v.ID, space, len(vector), data, digest[:])
+			_, e := tx.ExecContext(ctx, "INSERT INTO vectors(organization,data,digest) VALUES(?,?,?)", orgID, encoded, digest[:])
 			return e
 		}); err != nil {
 			return v, err
 		}
 	}
+
 	dependency := func(n streamjson.Node) error {
 		var ref semantics.CandidateReference
 		if err := n.DecodeSmall(&ref, 64*1024); err != nil {
@@ -326,7 +416,7 @@ func (s *Store) StageOrganization(ctx context.Context, generation string, source
 			return nil
 		}
 		return s.write(ctx, func(tx *sql.Tx) error {
-			_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO dependencies VALUES(?,?,?,?)", v.ID, ref.ID, ref.Revision, ref.OrganizationSnapshot)
+			_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO dependencies(organization,asset,revision,snapshot) VALUES(?,?,?,?)", orgID, ref.ID, ref.Revision, ref.OrganizationSnapshot)
 			return e
 		})
 	}
@@ -350,33 +440,39 @@ func (s *Store) StageOrganization(ctx context.Context, generation string, source
 		vd, _ := foldDigest(strings.NewReader(c.Value))
 		return s.write(ctx, func(tx *sql.Tx) error {
 			lk, _ := lowerDigest(strings.NewReader(c.Key))
-			_, e := tx.ExecContext(ctx, "INSERT INTO organization_contexts SELECT ?,coalesce(max(ordinal)+1,0),?,?,? FROM organization_contexts WHERE organization=?", v.ID, kd[:], vd[:], lk[:], v.ID)
+			_, e := tx.ExecContext(ctx, "INSERT INTO organization_contexts(organization,ordinal,key,value,lower_key) SELECT ?,coalesce(max(ordinal)+1,0),?,?,? FROM organization_contexts WHERE organization=?", orgID, kd[:], vd[:], lk[:], orgID)
 			return e
 		})
 	}); err != nil {
 		return v, err
 	}
-	indexedAnalysis, _, err := metadata.Root().Field("analysis")
+
+	rec, _, orgSchema, _, _, err := decodeRecordFromStreamDoc(root)
 	if err != nil {
 		return v, err
 	}
-	indexedOrg, _, err := indexedAnalysis.Field("organization")
+	hdrBlob, err := encodeCompactHeader(rec, genSpace, hasOrg, orgSchema)
 	if err != nil {
 		return v, err
 	}
-	if err = s.stageOrganizationHeader(ctx, v, metadata.Root(), indexedAnalysis); err != nil {
+	if err = s.write(ctx, func(tx *sql.Tx) error {
+		_, e := tx.ExecContext(ctx, "INSERT INTO organization_headers(organization,data) VALUES(?,?)", orgID, hdrBlob)
+		return e
+	}); err != nil {
 		return v, err
 	}
-	if err = s.stageGraph(ctx, v, indexedAnalysis, indexedOrg, hasOrg); err != nil {
+
+	if err = s.stageGraph(ctx, v, orgID, analysis, indexedOrg, hasOrg); err != nil {
 		return v, err
 	}
 	err = s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "UPDATE organizations SET state='ready' WHERE id=?", v.ID)
+		_, e := tx.ExecContext(ctx, "UPDATE organizations SET state='ready' WHERE id=?", orgID)
 		return e
 	})
 	complete = err == nil
 	return v, err
 }
+
 func visitArray(root streamjson.Node, key string, fn func(streamjson.Node) error) error {
 	n, ok, err := root.Field(key)
 	if err != nil {
@@ -404,6 +500,10 @@ func visitArray(root streamjson.Node, key string, fn func(streamjson.Node) error
 }
 
 func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) error {
+	orgID, err := parseIntID(v.ID)
+	if err != nil {
+		return sql.ErrNoRows
+	}
 	if err := s.awaitReclaim(ctx); err != nil {
 		return err
 	}
@@ -417,32 +517,36 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 		return err
 	}
 	var rejected error
+	var pubSpace string
 	err = contract.Commit(ctx, func() error {
 		return s.write(ctx, func(tx *sql.Tx) error {
 			if err := checkAccess(ctx, tx); err != nil {
 				return err
 			}
-			var generation, asset, state, expected string
+			var genSeq, expectedID int64
+			var generation, gstate, genSpace, asset, state string
 			var revision uint64
-			if err := tx.QueryRowContext(ctx, "SELECT generation,asset,revision,state,expected FROM organizations WHERE id=?", v.ID).Scan(&generation, &asset, &revision, &state, &expected); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT o.gen_id,g.id,g.state,g.space,o.asset,o.revision,o.state,o.expected
+ FROM organizations o JOIN generations g ON g.seq=o.gen_id WHERE o.id=?`, orgID).Scan(&genSeq, &generation, &gstate, &genSpace, &asset, &revision, &state, &expectedID); err != nil {
 				return err
 			}
+			pubSpace = genSpace
 			if err := checkOrganizationExecution(ctx, tx, asset); err != nil {
 				return err
 			}
 			if generation != v.Generation || asset != v.Asset || revision != v.Revision {
 				return errors.New("派生发布身份不一致")
 			}
-			var current string
-			err := tx.QueryRowContext(ctx, "SELECT organization FROM organization_current WHERE generation=? AND asset=?", generation, asset).Scan(&current)
+			var currentID int64
+			err := tx.QueryRowContext(ctx, "SELECT id FROM organizations WHERE gen_id=? AND asset=? AND state='active'", genSeq, asset).Scan(&currentID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if current == v.ID {
+			if currentID == orgID {
 				return nil
 			}
-			var head string
-			if err = tx.QueryRowContext(ctx, "SELECT coalesce((SELECT organization FROM organization_heads WHERE generation=? AND asset=?),? )", generation, asset, current).Scan(&head); err != nil {
+			var headID int64
+			if err = tx.QueryRowContext(ctx, "SELECT coalesce((SELECT organization FROM organization_heads WHERE gen_id=? AND asset=?), ?)", genSeq, asset, currentID).Scan(&headID); err != nil {
 				return err
 			}
 			if state != "ready" {
@@ -451,9 +555,9 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 			// 永久失效与回收登记同一事务提交；临时错误或取消仍保留可重试候选。
 			reject := func(reason error) error {
 				rejected = reason
-				return s.retireOrganization(ctx, tx, v.ID)
+				return s.retireOrganization(ctx, tx, orgID)
 			}
-			if head != expected {
+			if headID != expectedID {
 				return reject(errors.New("派生结果已被替换"))
 			}
 			var actual uint64
@@ -466,41 +570,39 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 			if actual != revision {
 				return reject(errors.New("语义来源已变化"))
 			}
-			var gstate string
-			if err = tx.QueryRowContext(ctx, "SELECT state FROM generations WHERE id=?", generation).Scan(&gstate); err != nil {
-				return err
-			}
 			if gstate == "retired" {
 				return reject(errors.New("派生世代已退出使用"))
 			}
-			valid, err := organizationInputsCurrent(ctx, tx, v.ID)
+			valid, err := organizationInputsCurrent(ctx, tx, orgID)
 			if err != nil {
 				return err
 			}
 			if !valid {
 				return reject(errors.New("语义判断的实际输入已变化"))
 			}
-			if current != "" {
-				if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'organization','replaced')", current); err != nil {
+			// Retire previous active organization BEFORE activating orgID so organizations_active stays unique.
+			if currentID != 0 {
+				if _, err = tx.ExecContext(ctx, "UPDATE organizations SET state='retired' WHERE id=?", currentID); err != nil {
 					return err
 				}
-				if _, err = tx.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization=?", current); err != nil {
+				if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'replaced')", formatIntID(currentID)); err != nil {
+					return err
+				}
+				if _, err = tx.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization=?", currentID); err != nil {
 					return err
 				}
 			}
-			if _, err = tx.ExecContext(ctx, "UPDATE organizations SET state='active' WHERE id=?", v.ID); err != nil {
+			var pubSeq int64
+			if err = tx.QueryRowContext(ctx, "UPDATE store_meta SET value=value+1 WHERE key='pub_seq' RETURNING value").Scan(&pubSeq); err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO organization_current VALUES(?,?,?) ON CONFLICT(generation,asset) DO UPDATE SET organization=excluded.organization", generation, asset, v.ID); err != nil {
+			if _, err = tx.ExecContext(ctx, "UPDATE organizations SET state='active',pub_seq=? WHERE id=?", pubSeq, orgID); err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO organization_heads VALUES(?,?,?) ON CONFLICT(generation,asset) DO UPDATE SET organization=excluded.organization", generation, asset, v.ID); err != nil {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM organization_heads WHERE gen_id=? AND asset=?", genSeq, asset); err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO organization_publications(organization) VALUES(?)", v.ID); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO vector_delta SELECT organization,space FROM vectors WHERE organization=?", v.ID); err != nil {
+			if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO vector_delta(organization,space) SELECT ?,? WHERE EXISTS(SELECT 1 FROM vectors WHERE organization=?)", orgID, genSpace, orgID); err != nil {
 				return err
 			}
 			if _, err = tx.ExecContext(ctx, "UPDATE derived_state SET epoch=epoch+1 WHERE singleton=1"); err != nil {
@@ -524,7 +626,7 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 					return err
 				}
 			}
-			_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget) VALUES(?,0,?,0)", asset, v.Snapshot)
+			_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,?,0,0)", asset, v.Snapshot)
 			return err
 		})
 	})
@@ -534,27 +636,27 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 	if rejected != nil {
 		return rejected
 	}
-	var space string
-	err = s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT space FROM generations WHERE id=?", v.Generation).Scan(&space)
-	})
-	if err != nil {
-		return err
+	if pubSpace == "" {
+		if err = s.view(ctx, func(q queryer) error {
+			return q.QueryRowContext(ctx, "SELECT space FROM generations WHERE id=?", v.Generation).Scan(&pubSpace)
+		}); err != nil {
+			return err
+		}
 	}
 	return s.write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim VALUES(?,'vector_pack','published')", space)
+		_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_pack',?,'published')", pubSpace)
 		return e
 	})
 }
 
 // Dependencies are checked recursively at read/publication time. UNION uses a
 // disk-backed visited set, so cycles and high fan-out do not grow a Go map.
-func organizationInputsCurrent(ctx context.Context, q queryer, id string) (bool, error) {
+func organizationInputsCurrent(ctx context.Context, q queryer, id int64) (bool, error) {
 	var invalid int
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE closure(id) AS (
- SELECT ? UNION SELECT c.organization FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations o ON o.id=x.id JOIN organization_current c ON c.generation=o.generation AND c.asset=d.asset WHERE d.snapshot<>''
+ SELECT ? UNION SELECT target.id FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations o ON o.id=x.id JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active' WHERE d.snapshot<>''
 ) SELECT EXISTS(SELECT 1 FROM closure x JOIN organizations o ON o.id=x.id LEFT JOIN live_assets owner ON owner.id=o.asset AND owner.deleted=0 WHERE owner.id IS NULL OR owner.revision<>o.revision
- UNION ALL SELECT 1 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations owner ON owner.id=x.id LEFT JOIN live_assets a ON a.id=d.asset AND a.deleted=0 LEFT JOIN organization_current c ON c.generation=owner.generation AND c.asset=d.asset LEFT JOIN organizations target ON target.id=c.organization
+ UNION ALL SELECT 1 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations owner ON owner.id=x.id LEFT JOIN live_assets a ON a.id=d.asset AND a.deleted=0 LEFT JOIN organizations target ON target.gen_id=owner.gen_id AND target.asset=d.asset AND target.state='active'
  WHERE a.id IS NULL OR (d.revision<>0 AND a.revision<>d.revision) OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision)))`, id).Scan(&invalid)
 	return invalid == 0, err
 }
@@ -562,17 +664,24 @@ func organizationInputsCurrent(ctx context.Context, q queryer, id string) (bool,
 func (s *Store) CurrentOrganization(ctx context.Context, generation, asset string) (OrganizationVersion, error) {
 	var v OrganizationVersion
 	err := s.view(ctx, func(q queryer) error {
-		err := q.QueryRowContext(ctx, "SELECT o.id,o.generation,o.asset,o.revision,o.snapshot,o.status,o.work_id,o.expected FROM organization_current c JOIN organizations o ON o.id=c.organization JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE c.generation=? AND c.asset=?", generation, asset).Scan(&v.ID, &v.Generation, &v.Asset, &v.Revision, &v.Snapshot, &v.Status, &v.WorkID, &v.Expected)
+		var orgID, expectedID int64
+		err := q.QueryRowContext(ctx, `SELECT o.id,g.id,o.asset,o.revision,o.snapshot,o.status,o.work_id,o.expected
+ FROM generations g
+ JOIN organizations o ON o.gen_id=g.seq AND o.asset=? AND o.state='active'
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ WHERE g.id=?`, asset, generation).Scan(&orgID, &v.Generation, &v.Asset, &v.Revision, &v.Snapshot, &v.Status, &v.WorkID, &expectedID)
 		if err != nil {
 			return err
 		}
-		valid, err := organizationInputsCurrent(ctx, q, v.ID)
+		valid, err := organizationInputsCurrent(ctx, q, orgID)
 		if err != nil {
 			return err
 		}
 		if !valid {
 			return ErrNotFound
 		}
+		v.ID = formatIntID(orgID)
+		v.Expected = formatIntID(expectedID)
 		return nil
 	})
 	return v, err

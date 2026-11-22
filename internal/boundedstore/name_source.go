@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"io"
 	"strings"
 	"unicode"
@@ -94,18 +95,20 @@ func (s *Store) visitNameWords(ctx context.Context, source contract.ContentSourc
 		}
 	}
 }
-func (s *Store) stageNameSource(ctx context.Context, organization string, source contract.ContentSource) error {
+
+func (s *Store) stageNameSource(ctx context.Context, orgID int64, source contract.ContentSource) error {
 	return s.visitNameWords(ctx, source, func(r io.Reader) error {
 		h := sha256.New()
 		if _, e := io.CopyBuffer(h, r, make([]byte, ChunkBytes)); e != nil {
 			return e
 		}
 		return s.write(ctx, func(tx *sql.Tx) error {
-			_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO graph_names VALUES(?,?)", hex.EncodeToString(h.Sum(nil)), organization)
+			_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO graph_names(term,organization) VALUES(?,?)", hex.EncodeToString(h.Sum(nil)), orgID)
 			return e
 		})
 	})
 }
+
 func (s *Store) NameSource(ctx context.Context, generation string, source contract.ContentSource, limit int) ([]Ranked, error) {
 	if _, ok := ctx.Value(snapshotKey{}).(snapshot); !ok {
 		var out []Ranked
@@ -121,9 +124,16 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
 		return nil, nil
 	}
 	var hasNames bool
+	var genSeq int64
 	if e := s.view(ctx, func(q queryer) error {
+		if e := q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return nil
+			}
+			return e
+		}
 		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM graph_names LIMIT 1)").Scan(&hasNames)
-	}); e != nil || !hasNames {
+	}); e != nil || !hasNames || genSeq <= 0 {
 		return nil, e
 	}
 	limit = min(limit, 100)
@@ -165,7 +175,6 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
 				return e
 			}
 			return sorted.Add(r)
-
 		})
 	})
 	if e != nil {
@@ -201,17 +210,23 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
 			}
 			ordinal++
 		}
-		rows, e := q.QueryContext(ctx, `SELECT o.id,o.asset FROM source_names t JOIN graph_names n ON n.term=t.term JOIN organizations o ON o.id=n.organization JOIN organization_current c ON c.organization=o.id AND c.generation=? JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 ORDER BY t.ordinal,o.asset LIMIT ?`, generation, limit*16)
+		rows, e := q.QueryContext(ctx, `SELECT o.id,o.asset
+ FROM source_names t
+ JOIN graph_names n ON n.term=t.term
+ JOIN organizations o ON o.id=n.organization AND o.gen_id=? AND o.state='active'
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ ORDER BY t.ordinal,o.asset LIMIT ?`, genSeq, limit*16)
 		if e != nil {
 			return e
 		}
 		for rows.Next() {
-			var org, id string
-			if e = rows.Scan(&org, &id); e != nil {
+			var orgID int64
+			var id string
+			if e = rows.Scan(&orgID, &id); e != nil {
 				rows.Close()
 				return e
 			}
-			valid, e := organizationInputsCurrent(ctx, q, org)
+			valid, e := organizationInputsCurrent(ctx, q, orgID)
 			if e != nil {
 				rows.Close()
 				return e

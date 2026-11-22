@@ -51,11 +51,15 @@ func (s *Store) invalidateRestoreCredentials(ctx context.Context) error {
 		after = id
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
-		// A historical backup preserves private work, never active work grants.
+		// A historical backup preserves private work, never active work grants
+		// or the origin deployment's transient migration handoff runtime state (R15-6).
 		if _, e := tx.ExecContext(ctx, "DELETE FROM owner_draft_grants"); e != nil {
 			return e
 		}
 		if _, e := tx.ExecContext(ctx, "DELETE FROM owner_draft_invitations"); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "DELETE FROM authority_items WHERE kind='cancelled'"); e != nil {
 			return e
 		}
 		var b []byte
@@ -70,6 +74,10 @@ func (s *Store) invalidateRestoreCredentials(ctx context.Context) error {
 		if h.InformationControl != nil {
 			h.InformationControl.DeletionRevision++
 		}
+		if h.Access != nil {
+			h.Access.Handoff = nil
+			h.Access.Cancelled = nil
+		}
 		b, e := json.Marshal(h)
 		if e != nil {
 			return e
@@ -77,7 +85,7 @@ func (s *Store) invalidateRestoreCredentials(ctx context.Context) error {
 		if _, e = tx.ExecContext(ctx, "UPDATE authority_header SET data=?", b); e != nil {
 			return e
 		}
-		_, e = tx.ExecContext(ctx, "UPDATE access_header SET revision=revision+1,deletion_epoch=deletion_epoch+1")
+		_, e = tx.ExecContext(ctx, "UPDATE access_header SET revision=revision+1,deletion_epoch=deletion_epoch+1,frozen=0,retired=0")
 		return e
 	})
 }

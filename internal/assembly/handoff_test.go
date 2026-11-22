@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/composition"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
@@ -22,7 +21,6 @@ func TestHandoffPreservesAuthorityDerivedWorkAndMutationReceipt(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "source")
 	target := filepath.Join(t.TempDir(), "target")
 	res := resources{
-		restore: boundedstore.RestoreLegacyAssetArchive,
 		openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
 			return embedding.Unavailable{}, nil
 		},

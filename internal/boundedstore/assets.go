@@ -118,6 +118,9 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				var created, oldPayload string
 				var deleted bool
 				err = tx.QueryRowContext(ctx, "SELECT revision,created,payload,deleted FROM live_assets WHERE id=?", m.ID).Scan(&rev, &created, &oldPayload, &deleted)
+				if _, lsErr := tx.ExecContext(ctx, "INSERT OR IGNORE INTO lexical_stats VALUES(1,0,0)"); lsErr != nil {
+					return lsErr
+				}
 				if v.ExpectedRevision == 0 {
 					if !errors.Is(err, sql.ErrNoRows) || m.Revision != 1 {
 						return errors.New("新建资产已存在或版本无效")
@@ -140,11 +143,11 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO reclaim_jobs(payload,reason) SELECT ?,'superseded' WHERE NOT EXISTS(SELECT 1 FROM asset_originals WHERE payload=?)", oldPayload, oldPayload); err != nil {
 						return err
 					}
-					if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET terms=terms-(SELECT length FROM lexical_documents WHERE payload=?) WHERE singleton=1", oldPayload); err != nil {
+					if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET terms=max(0,terms-coalesce((SELECT max(length,0) FROM lexical_documents WHERE payload=?),0)) WHERE singleton=1", oldPayload); err != nil {
 						return err
 					}
 				}
-				if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET terms=terms+(SELECT length FROM lexical_documents WHERE payload=?) WHERE singleton=1", v.Payload.ID); err != nil {
+				if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET terms=terms+coalesce((SELECT max(length,0) FROM lexical_documents WHERE payload=?),0) WHERE singleton=1", v.Payload.ID); err != nil {
 					return err
 				}
 				if _, err = tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) SELECT id,1 FROM (SELECT ? AS id UNION SELECT target FROM explicit_links WHERE payload IN (?,?) AND qualifies=1) WHERE true ON CONFLICT(id) DO UPDATE SET revision=source_epochs.revision+1", m.ID, oldPayload, v.Payload.ID); err != nil {

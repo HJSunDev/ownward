@@ -6,12 +6,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"strconv"
 
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
-// InitializeGeneration initializes only a new empty store. Existing stores
-// change vector spaces through staged generations, never silent replacement.
+// InitializeGeneration initializes a new empty store or a legitimately
+// stripped empty-derived store (e.g. after ordinary backup restore). Existing
+// stores with derived generations change vector spaces through staged
+// generations, never silent replacement.
 func (s *Store) InitializeGeneration(ctx context.Context, space string) (string, error) {
 	s.organizationMu.Lock()
 	defer s.organizationMu.Unlock()
@@ -38,34 +41,67 @@ func (s *Store) InitializeGeneration(ctx context.Context, space string) (string,
 			return e
 		}
 		if count != 0 {
-			return errors.New("已有资产需通过派生世代构建接入")
+			// Permit bootstrapping the first generation ONLY when the store is
+			// explicitly marked empty-derived (stripped ordinary backup restore)
+			// and physically holds zero generations, organizations, and vectors.
+			var derivedMode string
+			modeErr := tx.QueryRowContext(ctx, "SELECT value FROM store_compat WHERE key='derived_state_mode'").Scan(&derivedMode)
+			var genCount, orgCount, vecCount int
+			if modeErr == nil && derivedMode == DerivedStateEmpty {
+				if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM generations").Scan(&genCount); e != nil {
+					return e
+				}
+				if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM organizations").Scan(&orgCount); e != nil {
+					return e
+				}
+				if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM vectors").Scan(&vecCount); e != nil {
+					return e
+				}
+			}
+			if modeErr != nil || derivedMode != DerivedStateEmpty || genCount != 0 || orgCount != 0 || vecCount != 0 {
+				return errors.New("已有资产需通过派生世代构建接入")
+			}
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT INTO generations VALUES(?,?,'active')", id, space); e != nil {
+		if _, e := tx.ExecContext(ctx, "INSERT INTO generations(id,space,state) VALUES(?,?,'active')", id, space); e != nil {
 			return e
 		}
-		_, e := tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1)", id)
+		if _, e := tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1)", id); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES('derived_state_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", DerivedStatePopulated); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES('derived_schema',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", CurrentDerivedSchema); e != nil {
+			return e
+		}
+		_, e := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES('derived_layout',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", strconv.Itoa(CurrentDerivedLayout))
 		return e
 	})
 	return id, e
 }
 
 func (s *Store) RawEmbedding(ctx context.Context, v OrganizationVersion) ([]float32, error) {
+	orgID, err := parseIntID(v.ID)
+	if err != nil {
+		return nil, nil
+	}
 	var out []float32
 	e := s.view(ctx, func(q queryer) error {
 		var data, digest []byte
-		e := q.QueryRowContext(ctx, "SELECT data,digest FROM vectors WHERE organization=?", v.ID).Scan(&data, &digest)
+		e := q.QueryRowContext(ctx, "SELECT data,digest FROM vectors WHERE organization=?", orgID).Scan(&data, &digest)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil
 		}
 		if e != nil {
 			return e
 		}
-		if !checkedBlob(data, digest) || len(data) != vectorDimensions*4 {
-			return errors.New("原向量校验失败")
+		raw, e := decodeRawVectorBytes(data, digest)
+		if e != nil {
+			return e
 		}
 		out = make([]float32, vectorDimensions)
 		for i := range out {
-			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
 		}
 		return nil
 	})
@@ -74,6 +110,15 @@ func (s *Store) RawEmbedding(ctx context.Context, v OrganizationVersion) ([]floa
 
 func (s *Store) ReferencesCurrent(ctx context.Context, generation string, refs []semantics.CandidateReference) error {
 	return s.view(ctx, func(q queryer) error {
+		var genSeq int64
+		hasGen := false
+		if len(refs) > 0 {
+			if e := q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); e == nil {
+				hasGen = true
+			} else if !errors.Is(e, sql.ErrNoRows) {
+				return e
+			}
+		}
 		for _, ref := range refs {
 			var revision uint64
 			if e := q.QueryRowContext(ctx, "SELECT revision FROM live_assets WHERE id=? AND deleted=0", ref.ID).Scan(&revision); e != nil {
@@ -83,14 +128,18 @@ func (s *Store) ReferencesCurrent(ctx context.Context, generation string, refs [
 				return errors.New("语义实际输入版本已变化")
 			}
 			if ref.OrganizationSnapshot != "" {
-				var org, snapshot string
-				if e := q.QueryRowContext(ctx, "SELECT o.id,o.snapshot FROM organization_current c JOIN organizations o ON o.id=c.organization WHERE c.generation=? AND c.asset=?", generation, ref.ID).Scan(&org, &snapshot); e != nil {
+				if !hasGen {
+					return sql.ErrNoRows
+				}
+				var orgID int64
+				var snapshot string
+				if e := q.QueryRowContext(ctx, "SELECT id,snapshot FROM organizations WHERE gen_id=? AND asset=? AND state='active'", genSeq, ref.ID).Scan(&orgID, &snapshot); e != nil {
 					return e
 				}
 				if snapshot != ref.OrganizationSnapshot {
 					return errors.New("语义实际组织输入已变化")
 				}
-				ok, e := organizationInputsCurrent(ctx, q, org)
+				ok, e := organizationInputsCurrent(ctx, q, orgID)
 				if e != nil {
 					return e
 				}
@@ -104,9 +153,13 @@ func (s *Store) ReferencesCurrent(ctx context.Context, generation string, refs [
 }
 
 func (s *Store) DependsOn(ctx context.Context, v OrganizationVersion, id string) (bool, error) {
+	orgID, err := parseIntID(v.ID)
+	if err != nil {
+		return false, nil
+	}
 	var yes bool
 	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM dependencies WHERE organization=? AND asset=?)", v.ID, id).Scan(&yes)
+		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM dependencies WHERE organization=? AND asset=?)", orgID, id).Scan(&yes)
 	})
 	return yes, e
 }
@@ -114,7 +167,13 @@ func (s *Store) DependsOn(ctx context.Context, v OrganizationVersion, id string)
 func (s *Store) HasVectors(ctx context.Context) (bool, error) {
 	var yes bool
 	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM vectors v JOIN organization_current c ON c.organization=v.organization JOIN derived_state d ON d.generation=c.generation)").Scan(&yes)
+		return q.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM derived_state d
+ JOIN generations g ON g.id=d.generation
+ JOIN organizations o ON o.gen_id=g.seq AND o.state='active'
+ JOIN vectors v ON v.organization=o.id
+ WHERE d.singleton=1
+)`).Scan(&yes)
 	})
 	return yes, e
 }

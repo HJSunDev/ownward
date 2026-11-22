@@ -8,12 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -65,8 +62,7 @@ func (s *Store) exportArchive(ctx context.Context, destination string, derived b
 	copyID := filepath.Base(snapshot.Path)
 	copyID = copyID[:len(copyID)-len(".sqlite")]
 	defer func() {
-		_ = s.removeCopyFiles(copyID)
-		_, _ = s.writer.ExecContext(context.WithoutCancel(ctx), "DELETE FROM controlled_copies WHERE id=?", copyID)
+		s.releaseTemporaryCopy(ctx, copyID, true)
 	}()
 	revision := snapshot.ControlRevision
 	if !derived {
@@ -211,7 +207,8 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	if hex.EncodeToString(h.Sum(nil)) != meta.SHA256 {
 		return zero, errors.New("备份正文摘要不匹配")
 	}
-	s, e := Open(ctx, dbpath, Options{Budget: options.Budget, paused: true})
+	preserve := len(preserveConnection) > 0 && preserveConnection[0]
+	s, e := Open(ctx, dbpath, Options{Budget: options.Budget, AllowFormatUpgrade: !preserve, paused: true})
 	if e != nil {
 		return zero, e
 	}
@@ -224,7 +221,7 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 		e = s.checkActivated(ctx, meta.ID)
 	}
 	if e == nil {
-		_, e = s.writer.ExecContext(ctx, "DELETE FROM controlled_copies")
+		_, e = s.writer.ExecContext(ctx, "DELETE FROM controlled_copies; DELETE FROM upgrade_sessions; DELETE FROM rebuild_state;")
 	}
 	if e == nil && (len(preserveConnection) == 0 || !preserveConnection[0]) {
 		e = s.invalidateRestoreCredentials(ctx)
@@ -242,7 +239,7 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	if e = os.MkdirAll(filepath.Join(stage, "assets"), 0700); e != nil {
 		return zero, e
 	}
-	if e = writeDurableJSON(filepath.Join(stage, "assets", "manifest.json"), storagePointer{retiredFormat, meta.ID}); e != nil {
+	if e = writeDurableJSON(filepath.Join(stage, "assets", "manifest.json"), storagePointer{ActiveMarkerFormat, meta.ID}); e != nil {
 		return zero, e
 	}
 	if e = writeDurableJSON(filepath.Join(stage, "storage.json"), storagePointer{storageFormat, meta.ID}); e != nil {
@@ -250,6 +247,15 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	}
 	// Hold the original lock while installing entries into an existing empty
 	// root, so another opener cannot observe a half-installed pointer.
+	if _, jStatErr := os.Lstat(filepath.Join(destination, "restore.json")); errors.Is(jStatErr, os.ErrNotExist) {
+		blank, bErr := isBlankDeploymentRoot(destination)
+		if bErr != nil {
+			return zero, bErr
+		}
+		if !blank {
+			return zero, errors.New("恢复目标必须为空")
+		}
+	}
 	if e = os.MkdirAll(filepath.Join(destination, "assets"), 0700); e != nil {
 		return zero, e
 	}
@@ -275,23 +281,12 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	} else if !errors.Is(journalErr, os.ErrNotExist) {
 		return zero, journalErr
 	} else {
-		entries, e := os.ReadDir(destination)
-		if e != nil {
-			return zero, e
+		blank, bErr := isBlankDeploymentRoot(destination)
+		if bErr != nil {
+			return zero, bErr
 		}
-		for _, entry := range entries {
-			if entry.Name() != "assets" {
-				return zero, errors.New("恢复目标必须为空")
-			}
-		}
-		entries, e = os.ReadDir(filepath.Join(destination, "assets"))
-		if e != nil {
-			return zero, e
-		}
-		for _, entry := range entries {
-			if entry.Name() != ".ownward.lock" {
-				return zero, errors.New("恢复目标必须为空")
-			}
+		if !blank {
+			return zero, errors.New("恢复目标必须为空")
 		}
 		if e = writeDurableJSON(journalPath, journal); e != nil {
 			return zero, e
@@ -299,7 +294,7 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	}
 	// The journal closes the ordinary entry point until all durable entries are
 	// installed. Retrying the identical archive replaces only its owned target.
-	if e = writeDurableJSON(filepath.Join(destination, "assets", "manifest.json"), storagePointer{retiredFormat, meta.ID}); e != nil {
+	if e = writeDurableJSON(filepath.Join(destination, "assets", "manifest.json"), storagePointer{ActiveMarkerFormat, meta.ID}); e != nil {
 		return zero, e
 	}
 	if e = os.MkdirAll(filepath.Join(destination, "stores", meta.ID), 0700); e != nil {
@@ -317,150 +312,12 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	return zero, nil
 }
 
-// RestoreLegacyAssetArchive 安全校验并解压早期纯资产备份 ownward.backup/v1 至空白目标目录的 assets/ 下，
-// 随后由 OpenDeployment 一次性导入为有界 SQLite 存储。
-func RestoreLegacyAssetArchive(ctx context.Context, path, destination string, options Options) error {
-	if !filepath.IsAbs(destination) || !filepath.IsAbs(path) || options.Budget == nil {
-		return errors.New("恢复路径必须为绝对路径且包含共享预算")
-	}
-	destination = filepath.Clean(destination)
-	if info, err := os.Lstat(destination); err == nil {
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("恢复目标不是普通目录")
-		}
-		entries, err := os.ReadDir(destination)
-		if err != nil {
-			return err
-		}
-		if len(entries) > 0 {
-			return errors.New("恢复目标必须为空")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	z, err := zip.OpenReader(path)
-	if err != nil {
-		return fmt.Errorf("打开备份归档: %w", err)
-	}
-	defer z.Close()
-	entries := make(map[string]*zip.File, 3)
-	for _, f := range z.File {
-		if f.Mode()&os.ModeSymlink != 0 || f.FileInfo().IsDir() {
-			return errors.New("备份条目无效")
-		}
-		if f.Name != "manifest.json" && f.Name != "information.jsonl" && f.Name != "backup.json" {
-			return fmt.Errorf("备份归档包含未知文件 %q", f.Name)
-		}
-		if _, dup := entries[f.Name]; dup {
-			return fmt.Errorf("备份归档重复包含文件 %q", f.Name)
-		}
-		entries[f.Name] = f
-	}
-	if len(entries) != 3 {
-		return errors.New("备份归档不完整")
-	}
-	metaFile := entries["backup.json"]
-	if metaFile.UncompressedSize64 > 1<<20 {
-		return errors.New("备份元数据超过允许大小")
-	}
-	metaReader, err := metaFile.Open()
-	if err != nil {
-		return err
-	}
-	metaBytes, readErr := io.ReadAll(io.LimitReader(metaReader, (1<<20)+1))
-	_ = metaReader.Close()
-	if readErr != nil || int64(len(metaBytes)) > 1<<20 {
-		return errors.New("读取备份元数据失败或超过允许大小")
-	}
-	var metadata struct {
-		Format string            `json:"format"`
-		Files  map[string]string `json:"files"`
-	}
-	if err := json.Unmarshal(metaBytes, &metadata); err != nil {
-		return fmt.Errorf("解析备份清单: %w", err)
-	}
-	if metadata.Format != "ownward.backup/v1" || len(metadata.Files) != 2 || len(metadata.Files["manifest.json"]) != 64 || len(metadata.Files["information.jsonl"]) != 64 {
-		return errors.New("不支持或不完整的备份格式")
-	}
-	parent := filepath.Dir(destination)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return err
-	}
-	stage, err := os.MkdirTemp(parent, ".legacy-restore-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(stage)
-	checkRoot, err := os.MkdirTemp(parent, ".legacy-restore-check-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(checkRoot)
-	for _, root := range []string{stage, checkRoot} {
-		if err := os.MkdirAll(filepath.Join(root, "assets"), 0o700); err != nil {
-			return err
-		}
-	}
-	for _, name := range []string{"manifest.json", "information.jsonl"} {
-		zf := entries[name]
-		in, err := zf.Open()
-		if err != nil {
-			return err
-		}
-		outStage, err := os.OpenFile(filepath.Join(stage, "assets", name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			_ = in.Close()
-			return err
-		}
-		outCheck, err := os.OpenFile(filepath.Join(checkRoot, "assets", name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			_ = in.Close()
-			_ = outStage.Close()
-			return err
-		}
-		hasher := sha256.New()
-		written, copyErr := copyContext(ctx, io.MultiWriter(outStage, outCheck, hasher), in)
-		err = errors.Join(copyErr, in.Close(), outStage.Sync(), outStage.Close(), outCheck.Sync(), outCheck.Close())
-		if err != nil {
-			return err
-		}
-		if uint64(written) != zf.UncompressedSize64 || !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), metadata.Files[name]) {
-			return fmt.Errorf("备份文件 %q 校验失败", name)
-		}
-		if name == "information.jsonl" && written > 0 {
-			f, err := os.Open(filepath.Join(stage, "assets", name))
-			if err != nil {
-				return err
-			}
-			var tail [1]byte
-			_, readErr := f.ReadAt(tail[:], written-1)
-			_ = f.Close()
-			if readErr != nil || tail[0] != '\n' {
-				return errors.New("备份资产日志尾部不完整")
-			}
-		}
-	}
-	checkStore, err := OpenDeployment(ctx, checkRoot, DeploymentOptions{Options: options})
-	if err != nil {
-		return fmt.Errorf("验证恢复资产: %w", err)
-	}
-	if err := checkStore.Close(); err != nil {
-		return err
-	}
-	if entriesAt, err := os.ReadDir(destination); err == nil {
-		if len(entriesAt) != 0 {
-			return errors.New("恢复目标在验证期间发生变化")
-		}
-		if err := os.Remove(destination); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return os.Rename(stage, destination)
-}
-
 func ReadDeploymentControl(ctx context.Context, root string, options Options) (contract.ControlState, error) {
+	// Control inspection MUST NEVER start background maintenance, purge rollback
+	// copies, or advance business_write_seq (R14-1).
+	options.PauseMaintenance = true
+	options.DeferForgetCompletion = true
+	options.DeferProbingMutations = true
 	s, e := OpenDeployment(ctx, root, DeploymentOptions{Options: options})
 	if e != nil {
 		return contract.ControlState{}, e
@@ -470,65 +327,29 @@ func ReadDeploymentControl(ctx context.Context, root string, options Options) (c
 }
 
 // ReadDeploymentIdentity 只读取已激活库的身份与交接元数据，不取得写入权或执行恢复。
+// 支持只读识别受支持的旧格式库（1..6）以便正式入口准确识别体系身份并引导升级。
 // 返回值不含主体凭据，不可用于授权判断；真正打开仍须经当前权威验证。
 func ReadDeploymentIdentity(ctx context.Context, root string) (contract.ControlState, error) {
-	var out contract.ControlState
-	var pointer storagePointer
-	if err := readSmallJSON(filepath.Join(root, "storage.json"), &pointer); err != nil {
-		return out, err
-	}
-	if pointer.Format != storageFormat || !validStoreID(pointer.ID) {
-		return out, errors.New("活动存储身份无效")
-	}
-	path := filepath.ToSlash(filepath.Join(root, "stores", pointer.ID, "ownward.sqlite"))
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
-	db, err := sql.Open("sqlite", u.String())
+	ins, err := InspectDeployment(ctx, root)
 	if err != nil {
-		return out, err
+		return contract.ControlState{}, err
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return out, err
+	if ins.Kind != DeploymentSQLite {
+		return contract.ControlState{}, os.ErrNotExist
 	}
-	defer conn.Close()
-	if _, err = conn.ExecContext(ctx, "PRAGMA query_only=ON; PRAGMA mmap_size=0; PRAGMA cache_size=-512; PRAGMA busy_timeout=1000;"); err != nil {
-		return out, err
+	if !ins.HasControl {
+		if ins.StructureIssue != "" {
+			return contract.ControlState{}, errors.New(ins.StructureIssue)
+		}
+		return contract.ControlState{}, errors.New("活动存储缺少权威控制身份")
 	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return out, err
-	}
-	defer tx.Rollback()
-	var format int
-	if err = tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='format'").Scan(&format); err != nil {
-		return out, err
-	}
-	if format != schemaVersion {
-		return out, errors.New("资料格式需要经正式入口升级")
-	}
-	var data []byte
-	if err = tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1 AND length(data)<=524288").Scan(&data); err != nil {
-		return out, err
-	}
-	if err = json.Unmarshal(data, &out); err != nil {
-		return out, err
-	}
-	var after storagePointer
-	if err = readSmallJSON(filepath.Join(root, "storage.json"), &after); err != nil {
-		return out, err
-	}
-	if after != pointer {
-		return out, errors.New("资料正在切换，请重试")
-	}
-	return out, nil
+	return ins.ControlState, nil
 }
 
 func ActivateDeploymentHandoff(ctx context.Context, root string, permit contract.Handoff, options Options) error {
+	options.PauseMaintenance = true
+	options.DeferForgetCompletion = true
+	options.DeferProbingMutations = true
 	s, e := OpenDeployment(ctx, root, DeploymentOptions{Options: options})
 	if e != nil {
 		return e

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"io"
+	"unicode/utf8"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 )
@@ -16,8 +17,9 @@ var ErrSelectorMismatch = errors.New("说明定位与当前正文失配，请同
 
 // ResolveSelector 对任意长正文和引用使用有界磁盘窗口；哈希只筛候选，命中仍逐字节核验。
 func ResolveSelector(ctx context.Context, dir string, content contract.ContentSource, prefix, exact, suffix contract.ContentSource) (start, end int64, err error) {
-	makeFile := func(source contract.ContentSource) (*resourcebudget.File, int64, error) {
-		f, e := resourcebudget.TempFile(ctx, dir, "selector-", 256*resourcebudget.MiB)
+	budget := resourcebudget.FromContext(ctx, nil)
+	makeFile := func(source contract.ContentSource, maxBuf int) (*resourcebudget.File, int64, error) {
+		f, e := resourcebudget.BufferedTempFileSized(ctx, dir, "selector-", maxBuf, 256*resourcebudget.MiB, budget)
 		if e != nil {
 			return nil, 0, e
 		}
@@ -34,33 +36,51 @@ func ResolveSelector(ctx context.Context, dir string, content contract.ContentSo
 		}
 		return f, n, nil
 	}
-	body, bodySize, err := makeFile(content)
+	body, bodySize, err := makeFile(content, BufferBytes)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { body.Close() }()
-	p, _, err := makeFile(prefix)
+	p, plen, err := makeFile(prefix, 8192)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { p.Close() }()
-	e, _, err := makeFile(exact)
+	e, elen, err := makeFile(exact, 8192)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { e.Close() }()
-	s, _, err := makeFile(suffix)
+	s, slen, err := makeFile(suffix, 8192)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { s.Close() }()
-	pi, _ := p.Stat()
-	ei, _ := e.Stat()
-	si, _ := s.Stat()
-	plen, elen, slen := pi.Size(), ei.Size(), si.Size()
 	size := plen + elen + slen
 	if elen == 0 || size > bodySize {
 		return 0, 0, ErrSelectorMismatch
+	}
+	if bodyMem, okB := body.InMemoryBytes(); okB {
+		pMem, okP := p.InMemoryBytes()
+		eMem, okE := e.InMemoryBytes()
+		sMem, okS := s.InMemoryBytes()
+		if okP && okE && okS {
+			pat := make([]byte, 0, int(size))
+			pat = append(pat, pMem...)
+			pat = append(pat, eMem...)
+			pat = append(pat, sMem...)
+			idx := bytes.Index(bodyMem, pat)
+			if idx < 0 {
+				return 0, 0, ErrSelectorMismatch
+			}
+			if idx+1 < len(bodyMem) && bytes.Index(bodyMem[idx+1:], pat) >= 0 {
+				return 0, 0, ErrSelectorAmbiguous
+			}
+			found := idx + len(pMem)
+			rStart := int64(utf8.RuneCount(bodyMem[:found]))
+			rLen := int64(utf8.RuneCount(eMem))
+			return rStart, rStart + rLen, nil
+		}
 	}
 	pattern := func() io.Reader {
 		return io.MultiReader(io.NewSectionReader(p, 0, plen), io.NewSectionReader(e, 0, elen), io.NewSectionReader(s, 0, slen))

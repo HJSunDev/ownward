@@ -47,6 +47,7 @@ type Request struct {
 	OrganizedProvider contract.SemanticCapability
 	OrganizedVector   contract.VectorCapability
 	VectorBundleDir   string
+	AllowProbingOpen  bool
 }
 
 type Runtime struct {
@@ -56,6 +57,7 @@ type Runtime struct {
 	userControl  *informationcontrol.Control
 	backup       func(string) error
 	verification composition.Verification
+	dataContract boundedstore.DataContract
 	semantics    ProductSemantics
 	closeOnce    sync.Once
 	closeErr     error
@@ -93,6 +95,13 @@ func (r *Runtime) Composition() composition.Verification {
 		return composition.Verification{}
 	}
 	return r.verification
+}
+
+func (r *Runtime) DataContract() boundedstore.DataContract {
+	if r == nil {
+		return boundedstore.DataContract{}
+	}
+	return r.dataContract
 }
 
 func (r *Runtime) ProductSemantics() ProductSemantics {
@@ -135,12 +144,10 @@ func (r *Runtime) Close() error {
 }
 
 type resources struct {
-	restore    func(context.Context, string, string, boundedstore.Options) error
 	openVector func(string, composition.Manifest) (contract.VectorCapability, error)
 }
 
 var productionResources = resources{
-	restore:    boundedstore.RestoreLegacyAssetArchive,
 	openVector: openProductionVector,
 }
 
@@ -209,6 +216,9 @@ func verifyComposition(manifest composition.Manifest, productSemantics ProductSe
 	if err := validateManifestSemantics(manifest, productSemantics); err != nil {
 		return composition.Verification{}, err
 	}
+	if _, err := BuildDataContract(manifest, productSemantics); err != nil {
+		return composition.Verification{}, err
+	}
 	return verification, nil
 }
 
@@ -223,9 +233,6 @@ func validateRequest(request Request, resource resources) (Request, error) {
 		if err != nil {
 			return Request{}, err
 		}
-	}
-	if resource.restore == nil {
-		return Request{}, errors.New("装配资源实现不完整")
 	}
 	switch request.ProductSemantics {
 	case Basic:

@@ -7,7 +7,7 @@ import (
 func (s *Store) SemanticCounts(ctx context.Context) (map[string]int, error) {
 	out := map[string]int{}
 	e := s.view(ctx, func(q queryer) error {
-		rows, e := q.QueryContext(ctx, `SELECT o.status,count(*) FROM derived_state d JOIN organization_current c ON c.generation=d.generation JOIN organizations o ON o.id=c.organization JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision GROUP BY o.status`)
+		rows, e := q.QueryContext(ctx, `SELECT o.status,count(*) FROM derived_state d JOIN generations g ON g.id=d.generation JOIN organizations o ON o.gen_id=g.seq AND o.state='active' JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision GROUP BY o.status`)
 		if e != nil {
 			return e
 		}

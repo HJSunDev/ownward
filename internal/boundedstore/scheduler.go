@@ -22,15 +22,105 @@ const (
 type workClassKey struct{}
 type foregroundKey struct{}
 type snapshotWriteKey struct{}
+type seqClassKey struct{}
+type rebuildWriteKey struct{}
+
+type seqClass int
+
+const (
+	seqBusiness seqClass = iota
+	seqBookkeeping
+	seqAudit
+)
+
+func withBookkeepingSeq(ctx context.Context) context.Context {
+	return context.WithValue(ctx, seqClassKey{}, seqBookkeeping)
+}
+
+func withAuditSeq(ctx context.Context) context.Context {
+	return context.WithValue(ctx, seqClassKey{}, seqAudit)
+}
+
+func seqClassOf(ctx context.Context) seqClass {
+	if c, ok := ctx.Value(seqClassKey{}).(seqClass); ok {
+		return c
+	}
+	return seqBusiness
+}
+
+// WithRebuildWrite tags transactions belonging to the active rebuild barrier
+// owner so final catch-up writes do not block on their own pause fence while
+// still yielding to controlWork.
+func WithRebuildWrite(ctx context.Context, ownerID string) context.Context {
+	return context.WithValue(ctx, rebuildWriteKey{}, ownerID)
+}
+
+func rebuildWriteOwnerOf(ctx context.Context) string {
+	if owner, ok := ctx.Value(rebuildWriteKey{}).(string); ok {
+		return owner
+	}
+	return ""
+}
 
 // BeginForeground orders whole workspaces before their memory reservations.
 // A pending maintenance batch gets a turn when the active product call ends.
 func (s *Store) BeginForeground(ctx context.Context) (context.Context, func(), error) {
+	if ctx.Value(foregroundKey{}) == s {
+		return ctx, func() {}, nil
+	}
 	if e := s.workAdmission.acquire(ctx, ordinaryWork); e != nil {
 		return nil, nil, e
 	}
 	var once sync.Once
 	return context.WithValue(ctx, foregroundKey{}, s), func() { once.Do(s.workAdmission.Unlock) }, nil
+}
+
+// BeginRebuildBarrier acquires the outermost workAdmission gate FIRST (letting
+// any in-flight foreground operation finish cleanly), then pauses ordinary
+// direct store writes while admitting controlWork unconditionally and allowing
+// the barrier owner's tagged catch-up writes without self-deadlock.
+func (s *Store) BeginRebuildBarrier(ctx context.Context, ownerID string) (context.Context, func(), error) {
+	if ownerID == "" {
+		return nil, nil, errors.New("重建栅栏缺少持有者身份")
+	}
+	if e := s.workAdmission.acquire(ctx, maintenanceWork); e != nil {
+		return nil, nil, e
+	}
+	barrierCtx, cancel := context.WithCancel(ctx)
+	barrierCtx = workContext(barrierCtx, maintenanceWork)
+	barrierCtx = context.WithValue(barrierCtx, foregroundKey{}, s)
+	barrierCtx = WithRebuildWrite(barrierCtx, ownerID)
+
+	s.readerMu.Lock()
+	s.rebuildPauseOwner = ownerID
+	s.rebuildBarrierCancel = cancel
+	s.signalReadersLocked()
+	s.readerMu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.readerMu.Lock()
+			if s.rebuildPauseOwner == ownerID {
+				s.rebuildPauseOwner = ""
+				s.rebuildBarrierCancel = nil
+				s.signalReadersLocked()
+			}
+			s.readerMu.Unlock()
+			cancel()
+			s.workAdmission.Unlock()
+		})
+	}
+	return barrierCtx, release, nil
+}
+
+func (s *Store) cancelRebuildBarrier() {
+	s.readerMu.Lock()
+	cancel := s.rebuildBarrierCancel
+	s.readerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func workContext(ctx context.Context, class workClass) context.Context {
@@ -173,9 +263,10 @@ func (s *Store) admitWrite(ctx context.Context) error {
 			return e
 		}
 		s.readerMu.Lock()
-		frozen, freezeChanged := s.copyFrozen, s.readerChanged
+		frozen, pauseOwner, freezeChanged := s.copyFrozen, s.rebuildPauseOwner, s.readerChanged
 		s.readerMu.Unlock()
-		if frozen && class != controlWork {
+		pausedForRebuild := pauseOwner != "" && class != controlWork && rebuildWriteOwnerOf(ctx) != pauseOwner
+		if (frozen && class != controlWork) || pausedForRebuild {
 			s.writeMu.Unlock()
 			select {
 			case <-ctx.Done():
@@ -227,6 +318,7 @@ func (s *Store) admitWrite(ctx context.Context) error {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-changed:
+			case <-time.After(50 * time.Millisecond):
 			}
 		}
 	}

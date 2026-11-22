@@ -1,16 +1,13 @@
 package boundedstore
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"io"
 
 	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
-	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
@@ -33,6 +30,7 @@ func (s *Store) RetrievalStamp(ctx context.Context) (RetrievalStamp, error) {
 	})
 	return out, err
 }
+
 func (s *Store) AuthorizeRetrieval(ctx context.Context, before RetrievalStamp) error {
 	// Deliberately acquire a fresh reader, not the query's former read snapshot.
 	c, done, e := s.reader(ctx)
@@ -59,58 +57,37 @@ func (s *Store) AuthorizeRetrieval(ctx context.Context, before RetrievalStamp) e
 	return ctx.Err()
 }
 
-// RecordHeader reads normalized, bounded semantic fields. Organization bodies
-// stay in their chunked representation and are accessed independently.
+// RecordHeader reads normalized, bounded semantic fields directly from compact
+// organization_headers without opening or scanning organization_chunks.
 func (s *Store) RecordHeader(ctx context.Context, v OrganizationVersion) (derived.Record, error) {
 	var out derived.Record
-	var data []byte
+	orgID, err := parseIntID(v.ID)
+	if err != nil {
+		return out, sql.ErrNoRows
+	}
+	var blob []byte
+	var asset, snapshot, status, genSpace string
+	var revision uint64
 	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT data FROM organization_headers WHERE organization=?", v.ID).Scan(&data)
+		return q.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.snapshot,o.status,g.space
+ FROM organization_headers h
+ JOIN organizations o ON o.id=h.organization
+ JOIN generations g ON g.seq=o.gen_id
+ WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &snapshot, &status, &genSpace)
 	})
 	if e != nil {
 		return out, e
 	}
-	doc, e := streamjson.Parse(ctx, s.directory, bytes.NewReader(data), resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
+	ch, e := decodeCompactHeaderBlob(blob)
 	if e != nil {
 		return out, e
 	}
-	defer doc.Close()
-	root := doc.Root()
-	for _, f := range []struct {
-		key   string
-		value any
-	}{
-		{"asset_id", &out.AssetID}, {"asset_revision", &out.AssetRevision}, {"generated_at", &out.GeneratedAt}, {"provider", &out.Provider}, {"status", &out.Status}, {"error", &out.Error}, {"inputs_known", &out.InputsKnown}, {"input_assets", &out.InputAssets}, {"embedding_space", &out.EmbeddingSpace}, {"semantic_work_reference", &out.SemanticWorkReference}, {"semantic_receipt", &out.SemanticReceipt},
-	} {
-		if e = nodeDecode(root, f.key, f.value); e != nil {
-			return out, e
-		}
+	if v.Snapshot != "" {
+		snapshot = v.Snapshot
 	}
-	analysis, ok, e := root.Field("analysis")
-	if e != nil || !ok {
-		return out, e
-	}
-	for _, f := range []struct {
-		key   string
-		value any
-	}{
-		{"summary", &out.Analysis.Summary}, {"cues", &out.Analysis.Cues}, {"topics", &out.Analysis.Topics}, {"inferred_contexts", &out.Analysis.Contexts}, {"relations", &out.Analysis.Relations},
-	} {
-		if e = nodeDecode(analysis, f.key, f.value); e != nil {
-			return out, e
-		}
-	}
-	if org, ok, e := analysis.Field("organization"); e != nil {
-		return out, e
-	} else if ok && org.Kind != 'n' {
-		out.Analysis.Organization = &semantics.Organization{}
-		if e = nodeDecode(org, "schema", &out.Analysis.Organization.Schema); e != nil {
-			return out, e
-		}
-		out.Analysis.Organization.Snapshot = v.Snapshot
-	}
-	return out, nil
+	return reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace), nil
 }
+
 func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) {
 	if limit < 1 || limit > 20 {
 		return nil, errors.New("语义工作数量必须介于一和二十之间")
@@ -135,25 +112,43 @@ func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) 
 }
 
 func (s *Store) CopyOrganizationInventory(ctx context.Context, v OrganizationVersion, w io.Writer) error {
-	r, e := s.OpenOrganization(ctx, v)
+	orgID, err := parseIntID(v.ID)
+	if err != nil {
+		return sql.ErrNoRows
+	}
+	c, done, e := s.snapshotReader(ctx)
 	if e != nil {
 		return e
 	}
-	doc, e := streamjson.Parse(ctx, s.directory, r, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
-	r.Close()
+	var hdrBlob []byte
+	if e = c.QueryRowContext(ctx, "SELECT data FROM organization_headers WHERE organization=?", orgID).Scan(&hdrBlob); e != nil {
+		done()
+		return e
+	}
+	ch, e := decodeCompactHeaderBlob(hdrBlob)
+	if e != nil {
+		done()
+		return e
+	}
+	if !ch.HasOrg {
+		done()
+		_, e = io.WriteString(w, "null")
+		return e
+	}
+	rows, e := c.QueryContext(ctx, "SELECT bytes FROM organization_chunks WHERE organization=? ORDER BY ordinal", orgID)
+	if e != nil {
+		done()
+		return e
+	}
+	cr := &chunkReader{ctx: ctx, rows: rows, release: done}
+	doc, e := streamjson.Parse(ctx, s.directory, &defaultNullReader{src: cr}, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
+	_ = cr.Close()
 	if e != nil {
 		return e
 	}
 	defer doc.Close()
-	a, ok, e := doc.Root().Field("analysis")
-	if e != nil || !ok {
-		return e
-	}
-	org, ok, e := a.Field("organization")
-	if e != nil {
-		return e
-	}
-	if !ok || org.Kind == 'n' {
+	org := doc.Root()
+	if org.Kind == 'n' {
 		_, e = io.WriteString(w, "null")
 		return e
 	}
@@ -162,39 +157,25 @@ func (s *Store) CopyOrganizationInventory(ctx context.Context, v OrganizationVer
 	}
 	for i, key := range []string{"schema", "snapshot", "units"} {
 		if i > 0 {
-			io.WriteString(w, ",")
+			if _, e = io.WriteString(w, ","); e != nil {
+				return e
+			}
 		}
-		io.WriteString(w, `"`+key+`":`)
-		n, ok, e := org.Field(key)
-		if e != nil {
+		if _, e = io.WriteString(w, `"`+key+`":`); e != nil {
 			return e
 		}
+		n, ok, fErr := org.Field(key)
+		if fErr != nil {
+			return fErr
+		}
 		if !ok {
-			io.WriteString(w, "null")
+			if _, e = io.WriteString(w, "null"); e != nil {
+				return e
+			}
 		} else if e = n.Copy(w); e != nil {
 			return e
 		}
 	}
 	_, e = io.WriteString(w, `,"links":null}`)
 	return e
-}
-
-func (s *Store) stageOrganizationHeader(ctx context.Context, v OrganizationVersion, root, analysis streamjson.Node) error {
-	var out bytes.Buffer
-	e := root.Object(&out, map[string]func(io.Writer) error{"analysis": func(w io.Writer) error {
-		return analysis.Object(w, map[string]func(io.Writer) error{"organization": func(w io.Writer) error {
-			if v.Snapshot == "" {
-				_, e := io.WriteString(w, "null")
-				return e
-			}
-			return json.NewEncoder(w).Encode(&semantics.Organization{Schema: semantics.OrganizationSchema, Snapshot: v.Snapshot})
-		}})
-	}})
-	if e != nil {
-		return e
-	}
-	return s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "INSERT INTO organization_headers VALUES(?,?)", v.ID, out.Bytes())
-		return e
-	})
 }

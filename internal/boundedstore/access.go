@@ -76,6 +76,15 @@ type accessLease struct {
 	permission                    int
 }
 type accessKey struct{}
+type rebuildAccessKey struct{}
+
+// WithRebuildAccess marks an already-authorized rebuild context so concurrent
+// forget operations advancing deletion_epoch do not falsely abort rebuild
+// storage work with ErrAccess while principal revocations and system stop/retire
+// remain strictly enforced.
+func WithRebuildAccess(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rebuildAccessKey{}, true)
+}
 
 var ErrAccess = errors.New("该连接未获准执行此操作，或信息体系状态已经变化")
 
@@ -120,7 +129,14 @@ func checkAccess(ctx context.Context, q querier) error {
 	var permissions int
 	var frozen, retired, stopping bool
 	err := q.QueryRowContext(ctx, "SELECT p.revision,p.permissions,h.deletion_epoch,h.frozen,h.retired,h.stopping FROM access_header h JOIN access_principals p ON p.id=? AND p.credential=? WHERE h.singleton=1 AND h.system=?", lease.principal, lease.credential, lease.system).Scan(&revision, &permissions, &epoch, &frozen, &retired, &stopping)
-	if err != nil || revision != lease.revision || epoch != lease.epoch || retired || stopping || (frozen && lease.permission&2 != 0) || permissions&lease.permission != lease.permission {
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrAccess
+	}
+	ignoreDeletionEpoch, _ := ctx.Value(rebuildAccessKey{}).(bool)
+	if revision != lease.revision || (!ignoreDeletionEpoch && epoch != lease.epoch) || retired || stopping || (frozen && lease.permission&2 != 0) || permissions&lease.permission != lease.permission {
 		return ErrAccess
 	}
 	return nil

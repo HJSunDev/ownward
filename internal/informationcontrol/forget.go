@@ -112,6 +112,9 @@ func (p *Product) cleanLoop() {
 			return
 		case <-p.wake:
 		}
+		if p.cleanupPaused.Load() {
+			continue
+		}
 		pending, readErr := p.control.pending()
 		failed := readErr != nil
 		for _, op := range pending {
@@ -119,6 +122,9 @@ func (p *Product) cleanLoop() {
 			case <-p.stop:
 				return
 			default:
+			}
+			if p.cleanupPaused.Load() {
+				break
 			}
 			if op.Status == "stopping" {
 				if err := p.execute(op); err != nil {
@@ -143,8 +149,13 @@ func (p *Product) cleanLoop() {
 			p.workMu.Unlock()
 			if err != nil {
 				failed = true
-				_ = p.control.mark(op.Request.ID, "cleaning", err)
+				if !errors.Is(err, contract.ErrForgetCleanupDeferred) {
+					_ = p.control.mark(op.Request.ID, "cleaning", err)
+				}
 			}
+		}
+		if p.cleanupPaused.Load() {
+			continue
 		}
 		if err := p.cleanRelated(); err != nil {
 			failed = true

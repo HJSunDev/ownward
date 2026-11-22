@@ -20,15 +20,16 @@ import (
 
 // StreamingAssets 是新存储格式的资产执行端口；存储格式交付前不切换旧用户资料。
 type StreamingAssets struct {
-	Store      *boundedstore.Store
-	Budget     *resourcebudget.Budget
-	Scratch    string
-	DiskBytes  int64
-	Embedder   contract.VectorCapability
-	deliveryMu sync.RWMutex
-	rebuildMu  sync.Mutex
-	materialMu sync.Mutex
-	materials  map[*deliveryMaterials]struct{}
+	Store            *boundedstore.Store
+	Budget           *resourcebudget.Budget
+	Scratch          string
+	DiskBytes        int64
+	Embedder         contract.VectorCapability
+	KernelGeneration string
+	deliveryMu       sync.RWMutex
+	rebuildMu        sync.Mutex
+	materialMu       sync.Mutex
+	materials        map[*deliveryMaterials]struct{}
 }
 
 var _ contract.StreamingProduct = (*StreamingAssets)(nil)

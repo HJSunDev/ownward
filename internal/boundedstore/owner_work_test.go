@@ -580,47 +580,51 @@ func TestOwnerDraftBackupRestoreAndCredentialRecovery(t *testing.T) {
 	}
 }
 
-func TestOwnerDraftSchemaUpgradeAndFutureRejection(t *testing.T) {
+func TestOwnerDraftSchemaPreV1AndFutureRejection(t *testing.T) {
 	s, _, ctx := ownerFixture(t)
 	stopMaintenance(s)
 	path := s.path
-	op := operation("before-upgrade")
+	op := operation("before-check")
 	v := stageTest(t, s, op, "existing", "existing content", 1)
 	if e := s.Publish(ctx, receipt(op, v), []AssetWrite{v}); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := s.writer.ExecContext(ctx, `DROP TABLE owner_draft_grants; DROP TABLE owner_drafts; DROP TABLE asset_originals; DROP TABLE owner_event_relation_changes;
- DROP TABLE owner_events; DROP TABLE owner_operation_times;
- DELETE FROM store_meta WHERE key LIKE 'owner_%'; UPDATE store_meta SET value=5 WHERE key='format'`); e != nil {
-		t.Fatal(e)
+	if countTest(t, s, "SELECT value FROM store_meta WHERE key='format'") != CurrentSQLiteFormat {
+		t.Fatal("unexpected initial format")
 	}
-	if e := s.Close(); e != nil {
-		t.Fatal(e)
-	}
-	s = openOwnerTest(t, path)
-	if got := readTest(t, s, "existing"); got != "existing content" {
-		t.Fatal(got)
-	}
-	if _, e := s.OpenControlAuthority(ctx, ownerInitial()); e != nil {
-		t.Fatal(e)
-	}
-	newDraft(t, s, ctx, "after upgrade")
-	if countTest(t, s, "SELECT value FROM store_meta WHERE key='format'") != 6 {
-		t.Fatal("schema not upgraded")
-	}
-	if e := s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "UPDATE store_meta SET value=999 WHERE key='format'")
-		return e
-	}); e != nil {
-		t.Fatal(e)
-	}
-	if e := s.Close(); e != nil {
-		t.Fatal(e)
-	}
-	future, e := Open(ctx, path, deploymentOptions().Options)
-	if e == nil {
-		future.Close()
-		t.Fatal("future format accepted")
+	for _, badFormat := range []int{0, 999} {
+		if e := s.write(ctx, func(tx *sql.Tx) error {
+			_, e := tx.ExecContext(ctx, "UPDATE store_meta SET value=? WHERE key='format'", badFormat)
+			return e
+		}); e != nil {
+			t.Fatal(e)
+		}
+		if e := s.Close(); e != nil {
+			t.Fatal(e)
+		}
+		opts := deploymentOptions().Options
+		opts.AllowFormatUpgrade = true
+		if refused, e := Open(ctx, path, opts); e == nil {
+			refused.Close()
+			t.Fatalf("unsupported format %d accepted", badFormat)
+		}
+		if badFormat == 0 {
+			db, e := sql.Open("sqlite", path)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = db.Exec("UPDATE store_meta SET value=? WHERE key='format'; PRAGMA wal_checkpoint(TRUNCATE);", CurrentSQLiteFormat); e != nil {
+				_ = db.Close()
+				t.Fatal(e)
+			}
+			_ = db.Close()
+			var openErr error
+			s, openErr = Open(ctx, path, deploymentOptions().Options)
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			stopMaintenance(s)
+		}
 	}
 }
 
@@ -842,41 +846,53 @@ func TestOwnerHistoryExpiresOnReadWithoutMaintenance(t *testing.T) {
 	}
 }
 
-func TestOwnerRestoreSnapshotFromPreviousSchema(t *testing.T) {
+func TestOwnerRestoreSnapshotCurrentSchemaAndRejectsUnsupportedFormat(t *testing.T) {
 	s, _, ctx := ownerFixture(t)
 	snapshot, e := s.Snapshot(ctx)
 	if e != nil {
 		t.Fatal(e)
 	}
-	old := filepath.Join(t.TempDir(), "v5.sqlite")
+	validCopy := filepath.Join(t.TempDir(), "v1.sqlite")
 	b, e := os.ReadFile(snapshot.Path)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = os.WriteFile(old, b, 0600); e != nil {
+	if e = os.WriteFile(validCopy, b, 0600); e != nil {
 		t.Fatal(e)
 	}
-	db, e := sql.Open("sqlite", old)
+	digest, e := sourceDigest(ctx, validCopy)
 	if e != nil {
 		t.Fatal(e)
 	}
-	_, e = db.Exec(`DROP TABLE owner_draft_grants; DROP TABLE owner_drafts; DROP TABLE asset_originals; DROP TABLE owner_event_relation_changes; DROP TABLE owner_events; DROP TABLE owner_operation_times;
- DELETE FROM store_meta WHERE key LIKE 'owner_%'; UPDATE store_meta SET value=5 WHERE key='format'`)
-	closeErr := db.Close()
-	if e != nil || closeErr != nil {
-		t.Fatal(e, closeErr)
-	}
-	digest, e := sourceDigest(ctx, old)
-	if e != nil {
-		t.Fatal(e)
-	}
-	r, e := s.RestoreSnapshot(ctx, StorageSnapshot{Path: old, SHA256: digest}, filepath.Join(t.TempDir(), "restored.sqlite"), deploymentOptions().Options)
+	r, e := s.RestoreSnapshot(ctx, StorageSnapshot{Path: validCopy, SHA256: digest}, filepath.Join(t.TempDir(), "restored.sqlite"), deploymentOptions().Options)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer r.Close()
 	if countTest(t, r, "SELECT value FROM store_meta WHERE key='format'") != schemaVersion {
-		t.Fatal("restored old schema not upgraded")
+		t.Fatal("restored schema version mismatch")
+	}
+
+	bad := filepath.Join(t.TempDir(), "bad-format.sqlite")
+	if e = os.WriteFile(bad, b, 0600); e != nil {
+		t.Fatal(e)
+	}
+	db, e := sql.Open("sqlite", bad)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = db.Exec(`UPDATE store_meta SET value=0 WHERE key='format'; PRAGMA wal_checkpoint(TRUNCATE);`)
+	closeErr := db.Close()
+	if e != nil || closeErr != nil {
+		t.Fatal(e, closeErr)
+	}
+	badDigest, e := sourceDigest(ctx, bad)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if refused, rErr := s.RestoreSnapshot(ctx, StorageSnapshot{Path: bad, SHA256: badDigest}, filepath.Join(t.TempDir(), "refused.sqlite"), deploymentOptions().Options); rErr == nil {
+		refused.Close()
+		t.Fatal("unsupported snapshot format accepted")
 	}
 }
 
@@ -996,29 +1012,20 @@ func TestOwnerLegacyControlImportDoesNotFabricateEvents(t *testing.T) {
 	}
 }
 
-func TestOwnerRelationNoticeUpgradeAtomicityAndRetention(t *testing.T) {
+func TestOwnerRelationNoticeAtomicityAndRetention(t *testing.T) {
 	s, _, ctx := ownerFixture(t)
 	stopMaintenance(s)
+	path := s.path
 	putRetrievalAsset(t, s, domain.Information{ID: "target", Revision: 1, Content: "target fact"})
 	putRetrievalAsset(t, s, domain.Information{ID: "source", Revision: 1, Content: "quotation", Relations: []domain.ExplicitRelation{{Type: "qualifies", TargetID: "target", Selector: &domain.TextSelector{Exact: "quotation"}}}})
 	beforeEvents := countTest(t, s, "SELECT count(*) FROM owner_events")
-	// Simulate the already-reviewed format 6, before relation notices existed.
-	if _, e := s.writer.ExecContext(ctx, "DROP TABLE owner_event_relation_changes"); e != nil {
-		t.Fatal(e)
-	}
-	path := s.path
-	if e := s.Close(); e != nil {
-		t.Fatal(e)
-	}
-	s = openOwnerTest(t, path)
-	stopMaintenance(s)
 	events, e := s.OwnerEvents(ctx, 0, 100)
 	if e != nil || int64(len(events.Items)) != beforeEvents {
-		t.Fatal("old events unavailable after compatible upgrade", events, e)
+		t.Fatal("events unavailable", events, e)
 	}
 	for _, event := range events.Items {
 		if event.InvalidatedRelations != nil {
-			t.Fatal("invented notice for historical event", event)
+			t.Fatal("invented notice for unrelated event", event)
 		}
 	}
 	d, e := s.CreateDraft(ctx, contract.DraftInput{Target: contract.AssetVersion{ID: "source", Revision: 1}, Content: StringSource("replacement")})

@@ -40,7 +40,7 @@ func Parse(ctx context.Context, dir string, input io.Reader, budget *resourcebud
 	if budget == nil || maxBytes <= 0 {
 		return nil, errors.New("缺少协议工作区或磁盘预算")
 	}
-	release, err := budget.Acquire(ctx, 4*BufferBytes, false)
+	release, err := budget.Acquire(ctx, 2*BufferBytes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -53,11 +53,11 @@ func Parse(ctx context.Context, dir string, input io.Reader, budget *resourcebud
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return fail(err)
 	}
-	d.data, err = resourcebudget.BufferedTempFile(ctx, dir, "rpc-body-", maxBytes, budget)
+	d.data, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-body-", BufferBytes, maxBytes, budget)
 	if err != nil {
 		return fail(err)
 	}
-	d.index, err = resourcebudget.BufferedTempFile(ctx, dir, "rpc-index-", maxBytes, budget)
+	d.index, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-index-", BufferBytes, maxBytes, budget)
 	if err != nil {
 		return fail(err)
 	}

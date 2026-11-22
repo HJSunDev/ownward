@@ -78,7 +78,7 @@ type InferredContext struct {
 }
 
 type Analysis struct {
-	Organization *Organization     `json:"organization,omitempty" jsonschema:"有原文依据的组织。schema 为 ownward.organization/v1；按独立事项定位 units，保留条件及对象角色，links 只连接当前工作中的有据端点。没有可靠关系允许空 links。"`
+	Organization *Organization     `json:"organization,omitempty" jsonschema:"有原文依据的组织。schema 为 ownward.organization/v2；按独立事项定位 units，保留条件及对象角色，links 只连接当前工作中的有据端点。没有可靠关系允许空 links。"`
 	Summary      string            `json:"summary" jsonschema:"不改变原意的简洁语义摘要"`
 	Cues         []Cue             `json:"cues" jsonschema:"有助于未来检索的线索；没有则为空数组"`
 	Topics       []string          `json:"topics" jsonschema:"可多重归属的主题；没有可靠主题则为空数组"`

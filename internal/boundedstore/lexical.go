@@ -1,12 +1,16 @@
 package boundedstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
@@ -14,6 +18,27 @@ import (
 	"github.com/HJSunDev/ownward/internal/retrieval"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
+
+var postingsInsert64SQL = buildPostingsInsertSQL("postings", 64, true)
+var postingsStageInsert64SQL = buildPostingsInsertSQL("seed_postings_stage", 64, false)
+
+func buildPostingsInsertSQL(table string, rows int, upsert bool) string {
+	var b strings.Builder
+	b.Grow(96 + rows*8)
+	b.WriteString("INSERT INTO ")
+	b.WriteString(table)
+	b.WriteString(" VALUES")
+	for i := 0; i < rows; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?,?)")
+	}
+	if upsert {
+		b.WriteString(" ON CONFLICT(term,payload) DO UPDATE SET frequency=frequency+excluded.frequency")
+	}
+	return b.String()
+}
 
 type Ranked struct {
 	ID      string
@@ -68,76 +93,239 @@ func (r *stagedPartReader) Close() error { r.closed = true; r.buffer = nil; retu
 // prepareLexical builds an invisible posting version. Publish switches its
 // pointer and corpus statistics in the same transaction as the source asset.
 func (s *Store) prepareLexical(ctx context.Context, p Staged, id string) error {
-	var complete bool
-	if err := s.view(ctx, func(q queryer) error {
-		var asset string
-		var length int64
-		err := q.QueryRowContext(ctx, "SELECT asset,length FROM lexical_documents WHERE payload=?", p.ID).Scan(&asset, &length)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if asset != id {
-			return errors.New("词法版本与资产不一致")
-		}
-		complete = length >= 0
-		return nil
-	}); err != nil || complete {
+	intact, err := s.isPayloadLexicalIntact(ctx, p.ID, id, true)
+	if err != nil || intact {
 		return err
 	}
+	return s.buildPayloadLexical(ctx, p.ID, id, false)
+}
+
+func (s *Store) countPayloadContexts(ctx context.Context, payloadID string) (int, error) {
+	r, err := s.openPayloadPart(ctx, payloadID, 1)
+	if err != nil {
+		return 0, err
+	}
+	doc, err := streamjson.Parse(ctx, s.directory, r, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
+	r.Close()
+	if err != nil {
+		return 0, err
+	}
+	defer doc.Close()
+	node, ok, err := doc.Root().Field("contexts")
+	if err != nil || !ok || node.Kind == 'n' {
+		return 0, err
+	}
+	cursor := node.Children()
+	count := 0
+	for {
+		_, e := cursor.Next()
+		if e == io.EOF {
+			return count, nil
+		}
+		if e != nil {
+			return 0, e
+		}
+		count++
+	}
+}
+
+func (s *Store) isPayloadLexicalIntact(ctx context.Context, payloadID, assetID string, strictAssetMismatch bool) (bool, error) {
+	var intact bool
+	var detailsBytes int64
+	var actualCtxCount int
+	var needsCtxParse bool
+	err := s.view(ctx, func(q queryer) error {
+		var asset string
+		var length int64
+		e := q.QueryRowContext(ctx, "SELECT asset,length FROM lexical_documents WHERE payload=?", payloadID).Scan(&asset, &length)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if asset != assetID {
+			if strictAssetMismatch {
+				return errors.New("词法版本与资产不一致")
+			}
+			return nil
+		}
+		if length < 0 {
+			return nil
+		}
+		var pid int64
+		if e = q.QueryRowContext(ctx, "SELECT id FROM lexical_payload_ids WHERE payload=?", payloadID).Scan(&pid); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return nil
+			}
+			return e
+		}
+		var sumFreq, rowCount int64
+		var hasInvalid bool
+		if e = q.QueryRowContext(ctx, "SELECT coalesce(sum(frequency),0), count(*), EXISTS(SELECT 1 FROM postings WHERE payload=? AND (length(term)<>32 OR frequency<=0)) FROM postings WHERE payload=?", pid, pid).Scan(&sumFreq, &rowCount, &hasInvalid); e != nil {
+			return e
+		}
+		if hasInvalid || sumFreq != length || (length > 0 && rowCount == 0) || (length == 0 && rowCount > 0) {
+			return nil
+		}
+		if e = q.QueryRowContext(ctx, "SELECT details_bytes FROM payloads WHERE id=?", payloadID).Scan(&detailsBytes); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return nil
+			}
+			return e
+		}
+		if e = q.QueryRowContext(ctx, "SELECT count(*) FROM lexical_contexts WHERE payload=?", payloadID).Scan(&actualCtxCount); e != nil {
+			return e
+		}
+		if detailsBytes <= 2 {
+			intact = actualCtxCount == 0
+			return nil
+		}
+		needsCtxParse = true
+		return nil
+	})
+	if err != nil || !needsCtxParse {
+		return intact, err
+	}
+	expectedCtx, err := s.countPayloadContexts(ctx, payloadID)
+	if err != nil {
+		return false, err
+	}
+	return actualCtxCount == expectedCtx, nil
+}
+
+// EnsureAssetLexical verifies and, if missing or mismatched, atomically rebuilds
+// the deterministic lexical index for a single live authoritative asset. Corpus-wide
+// rebuilds use LexicalRebuildSession so online sequential scans avoid repeating
+// per-document postings lookups inside the write-pause barrier.
+func (s *Store) EnsureAssetLexical(ctx context.Context, assetID string, revision uint64) error {
+	if err := s.CheckAccess(ctx); err != nil {
+		return err
+	}
+	var payloadID string
+	if err := s.view(ctx, func(q queryer) error {
+		var forgotten bool
+		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", assetID).Scan(&forgotten); e != nil {
+			return e
+		}
+		if forgotten {
+			return ErrNotFound
+		}
+		e := q.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND revision=? AND deleted=0", assetID, revision).Scan(&payloadID)
+		if errors.Is(e, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return e
+	}); err != nil {
+		return err
+	}
+	return s.ensureAssetLexicalExact(ctx, nil, assetID, revision, payloadID)
+}
+
+func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, checkForgetAndAccess bool) error {
 	release, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 512*1024, false)
 	if err != nil {
 		return err
 	}
 	defer release()
 	var payloadID int64
+	var newlyInsertedPayload bool
 	if err = s.write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM lexical_contexts WHERE payload=?", p.ID); err != nil {
+		if checkForgetAndAccess {
+			if e := checkAccess(ctx, tx); e != nil {
+				return e
+			}
+			var forgotten bool
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", id).Scan(&forgotten); e != nil {
+				return e
+			}
+			if forgotten {
+				return ErrNotFound
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM lexical_contexts WHERE payload=?", payloadStr); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO lexical_documents VALUES(?,?,-1) ON CONFLICT(payload) DO UPDATE SET length=-1", p.ID, id); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO lexical_documents VALUES(?,?,-1) ON CONFLICT(payload) DO UPDATE SET asset=excluded.asset,length=-1", payloadStr, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO lexical_payload_ids(payload) VALUES(?) ON CONFLICT(payload) DO NOTHING", p.ID); err != nil {
+		res, err := tx.ExecContext(ctx, "INSERT INTO lexical_payload_ids(payload) VALUES(?) ON CONFLICT(payload) DO NOTHING", payloadStr)
+		if err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, "SELECT id FROM lexical_payload_ids WHERE payload=?", p.ID).Scan(&payloadID)
+		if n, rErr := res.RowsAffected(); rErr == nil && n > 0 {
+			newlyInsertedPayload = true
+		}
+		return tx.QueryRowContext(ctx, "SELECT id FROM lexical_payload_ids WHERE payload=?", payloadStr).Scan(&payloadID)
 	}); err != nil {
 		return err
 	}
-	for {
-		var removed int64
-		if err = s.write(ctx, func(tx *sql.Tx) error {
-			r, e := tx.ExecContext(ctx, "DELETE FROM postings WHERE (term,payload) IN (SELECT term,payload FROM postings WHERE payload=? LIMIT 64)", payloadID)
-			if e != nil {
+	if !newlyInsertedPayload {
+		for {
+			var removed int64
+			if err = s.write(ctx, func(tx *sql.Tx) error {
+				r, e := tx.ExecContext(ctx, "DELETE FROM postings WHERE (term,payload) IN (SELECT term,payload FROM postings WHERE payload=? LIMIT 64)", payloadID)
+				if e != nil {
+					return e
+				}
+				removed, e = r.RowsAffected()
 				return e
+			}); err != nil {
+				return err
 			}
-			removed, e = r.RowsAffected()
-			return e
-		}); err != nil {
-			return err
-		}
-		if removed == 0 {
-			break
+			if removed == 0 {
+				break
+			}
 		}
 	}
 	var length int64
-	batch := map[[32]byte]int64{}
+	batch := make(map[[32]byte]int64, 256)
+	type termFreq struct {
+		term [32]byte
+		freq int64
+	}
+	var sortedBuf []termFreq
+	argsBuf := make([]any, 0, 64*3)
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
+		sortedBuf = sortedBuf[:0]
+		for term, n := range batch {
+			sortedBuf = append(sortedBuf, termFreq{term: term, freq: n})
+		}
+		slices.SortFunc(sortedBuf, func(a, b termFreq) int {
+			return bytes.Compare(a.term[:], b.term[:])
+		})
 		err := s.write(ctx, func(tx *sql.Tx) error {
-			stmt, err := tx.PrepareContext(ctx, "INSERT INTO postings VALUES(?,?,?) ON CONFLICT(term,payload) DO UPDATE SET frequency=frequency+excluded.frequency")
-			if err != nil {
-				return err
+			if checkForgetAndAccess {
+				if e := checkAccess(ctx, tx); e != nil {
+					return e
+				}
 			}
-			defer stmt.Close()
-			for term, n := range batch {
-				if _, err = stmt.ExecContext(ctx, term[:], payloadID, n); err != nil {
-					return err
+			i := 0
+			for i+64 <= len(sortedBuf) {
+				argsBuf = argsBuf[:0]
+				for _, item := range sortedBuf[i : i+64] {
+					tCopy := make([]byte, 32)
+					copy(tCopy, item.term[:])
+					argsBuf = append(argsBuf, tCopy, payloadID, item.freq)
+				}
+				if _, e := tx.ExecContext(ctx, postingsInsert64SQL, argsBuf...); e != nil {
+					return e
+				}
+				i += 64
+			}
+			rem := len(sortedBuf) - i
+			if rem > 0 {
+				argsBuf = argsBuf[:0]
+				for _, item := range sortedBuf[i:] {
+					tCopy := make([]byte, 32)
+					copy(tCopy, item.term[:])
+					argsBuf = append(argsBuf, tCopy, payloadID, item.freq)
+				}
+				if _, e := tx.ExecContext(ctx, buildPostingsInsertSQL("postings", rem, true), argsBuf...); e != nil {
+					return e
 				}
 			}
 			return nil
@@ -151,8 +339,9 @@ func (s *Store) prepareLexical(ctx context.Context, p Staged, id string) error {
 		}
 		length++
 		batch[d]++
-		// Limit random B-tree page writes as well as the token payload.
-		if len(batch) >= 64 {
+		// Accumulate up to 2048 unique terms (~96 KiB within the 512 KiB budget)
+		// and sort before multi-row insert to minimize SQL parses and random B-tree churn.
+		if len(batch) >= 2048 {
 			return flush()
 		}
 		return nil
@@ -160,7 +349,7 @@ func (s *Store) prepareLexical(ctx context.Context, p Staged, id string) error {
 	if err = retrieval.VisitTermDigests(strings.NewReader(id), visit); err != nil {
 		return err
 	}
-	r, err := s.openPayloadPart(ctx, p.ID, 0)
+	r, err := s.openPayloadPart(ctx, payloadStr, 0)
 	if err != nil {
 		return err
 	}
@@ -169,7 +358,7 @@ func (s *Store) prepareLexical(ctx context.Context, p Staged, id string) error {
 	if err != nil {
 		return err
 	}
-	r, err = s.openPayloadPart(ctx, p.ID, 1)
+	r, err = s.openPayloadPart(ctx, payloadStr, 1)
 	if err != nil {
 		return err
 	}
@@ -239,7 +428,7 @@ func (s *Store) prepareLexical(ctx context.Context, p Staged, id string) error {
 					if e != nil {
 						return e
 					}
-					_, e = tx.ExecContext(ctx, "INSERT INTO lexical_contexts VALUES(?,?,?,?,?,?)", p.ID, ordinal, kd[:], vd[:], lk[:], lv[:])
+					_, e = tx.ExecContext(ctx, "INSERT INTO lexical_contexts VALUES(?,?,?,?,?,?)", payloadStr, ordinal, kd[:], vd[:], lk[:], lv[:])
 					return e
 				}); e != nil {
 					return e
@@ -252,9 +441,345 @@ func (s *Store) prepareLexical(ctx context.Context, p Staged, id string) error {
 		return err
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "UPDATE lexical_documents SET length=? WHERE payload=?", length, p.ID)
+		if checkForgetAndAccess {
+			if e := checkAccess(ctx, tx); e != nil {
+				return e
+			}
+			var forgotten bool
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", id).Scan(&forgotten); e != nil {
+				return e
+			}
+			if forgotten {
+				_, _ = tx.ExecContext(ctx, "DELETE FROM postings WHERE payload=?", payloadID)
+				_, _ = tx.ExecContext(ctx, "DELETE FROM lexical_contexts WHERE payload=?", payloadStr)
+				_, _ = tx.ExecContext(ctx, "DELETE FROM lexical_documents WHERE payload=?", payloadStr)
+				_, _ = tx.ExecContext(ctx, "DELETE FROM lexical_payload_ids WHERE payload=?", payloadStr)
+				return ErrNotFound
+			}
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE lexical_documents SET length=? WHERE payload=?", length, payloadStr)
 		return err
 	})
+}
+
+func (s *Store) pruneOrphanLexicalData(ctx context.Context) error {
+	return s.pruneOrphanLexicalDataMode(ctx, true)
+}
+
+func (s *Store) pruneOrphanLexicalDataMode(ctx context.Context, includeRawSkipScan bool) error {
+	const allowedPayloadsSQL = `SELECT payload FROM live_assets WHERE deleted=0
+		UNION SELECT payload FROM reclaim_jobs
+		UNION SELECT id FROM payloads WHERE state IN ('staging','ready')`
+
+	// Identify orphan payload IDs via lexical_payload_ids (+ optional O(#payloads)
+	// postings_document index skip-scan online for foreign_keys=OFF corruption).
+	for {
+		var orphanPIDs []int64
+		if err := s.view(ctx, func(q queryer) error {
+			query := `SELECT id FROM lexical_payload_ids WHERE payload NOT IN (` + allowedPayloadsSQL + `) LIMIT 64`
+			if includeRawSkipScan {
+				query = `
+				SELECT id FROM lexical_payload_ids WHERE payload NOT IN (` + allowedPayloadsSQL + `)
+				UNION
+				SELECT pids.p FROM (
+					WITH RECURSIVE pids(p) AS (
+						SELECT min(payload) FROM postings INDEXED BY postings_document
+						UNION ALL
+						SELECT (SELECT min(payload) FROM postings INDEXED BY postings_document WHERE payload > pids.p)
+						FROM pids WHERE pids.p IS NOT NULL
+					)
+					SELECT p FROM pids WHERE p IS NOT NULL
+				) pids
+				LEFT JOIN lexical_payload_ids i ON i.id = pids.p
+				WHERE i.id IS NULL
+				LIMIT 64`
+			}
+			rows, e := q.QueryContext(ctx, query)
+			if e != nil {
+				return e
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var pid int64
+				if sErr := rows.Scan(&pid); sErr != nil {
+					return sErr
+				}
+				orphanPIDs = append(orphanPIDs, pid)
+			}
+			return rows.Err()
+		}); err != nil {
+			return err
+		}
+		if len(orphanPIDs) == 0 {
+			break
+		}
+		for _, pid := range orphanPIDs {
+			for {
+				var removed int64
+				if err := s.write(ctx, func(tx *sql.Tx) error {
+					if e := checkAccess(ctx, tx); e != nil {
+						return e
+					}
+					r, e := tx.ExecContext(ctx, `DELETE FROM postings WHERE (term,payload) IN (
+						SELECT term, payload FROM postings INDEXED BY postings_document WHERE payload=? LIMIT 256)`, pid)
+					if e != nil {
+						return e
+					}
+					removed, e = r.RowsAffected()
+					return e
+				}); err != nil {
+					return err
+				}
+				if removed == 0 {
+					break
+				}
+			}
+			if err := s.write(ctx, func(tx *sql.Tx) error {
+				if e := checkAccess(ctx, tx); e != nil {
+					return e
+				}
+				_, e := tx.ExecContext(ctx, "DELETE FROM lexical_payload_ids WHERE id=? AND payload NOT IN ("+allowedPayloadsSQL+")", pid)
+				return e
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
+	if includeRawSkipScan {
+		for {
+			var orphanCtxPayloads []string
+			if err := s.view(ctx, func(q queryer) error {
+				rows, e := q.QueryContext(ctx, `
+					WITH RECURSIVE cpayloads(p) AS (
+						SELECT min(payload) FROM lexical_contexts
+						UNION ALL
+						SELECT (SELECT min(payload) FROM lexical_contexts WHERE payload > cpayloads.p)
+						FROM cpayloads WHERE cpayloads.p IS NOT NULL
+					)
+					SELECT p FROM cpayloads WHERE p IS NOT NULL AND p NOT IN (`+allowedPayloadsSQL+`) LIMIT 64`)
+				if e != nil {
+					return e
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var p string
+					if sErr := rows.Scan(&p); sErr != nil {
+						return sErr
+					}
+					orphanCtxPayloads = append(orphanCtxPayloads, p)
+				}
+				return rows.Err()
+			}); err != nil {
+				return err
+			}
+			if len(orphanCtxPayloads) == 0 {
+				break
+			}
+			for _, p := range orphanCtxPayloads {
+				for {
+					var removed int64
+					if err := s.write(ctx, func(tx *sql.Tx) error {
+						if e := checkAccess(ctx, tx); e != nil {
+							return e
+						}
+						r, e := tx.ExecContext(ctx, `DELETE FROM lexical_contexts WHERE (payload,ordinal) IN (
+							SELECT payload, ordinal FROM lexical_contexts WHERE payload=? AND payload NOT IN (`+allowedPayloadsSQL+`) LIMIT 256)`, p)
+						if e != nil {
+							return e
+						}
+						removed, e = r.RowsAffected()
+						return e
+					}); err != nil {
+						return err
+					}
+					if removed == 0 {
+						break
+					}
+				}
+			}
+		}
+	} else {
+		for {
+			var removed int64
+			if err := s.write(ctx, func(tx *sql.Tx) error {
+				if e := checkAccess(ctx, tx); e != nil {
+					return e
+				}
+				r, e := tx.ExecContext(ctx, `DELETE FROM lexical_contexts WHERE (payload,ordinal) IN (
+					SELECT c.payload, c.ordinal FROM lexical_contexts c
+					JOIN lexical_documents d ON d.payload = c.payload
+					WHERE d.payload NOT IN (`+allowedPayloadsSQL+`) LIMIT 256)`)
+				if e != nil {
+					return e
+				}
+				removed, e = r.RowsAffected()
+				return e
+			}); err != nil {
+				return err
+			}
+			if removed == 0 {
+				break
+			}
+		}
+	}
+
+	for {
+		var removed int64
+		if err := s.write(ctx, func(tx *sql.Tx) error {
+			if e := checkAccess(ctx, tx); e != nil {
+				return e
+			}
+			r, e := tx.ExecContext(ctx, "DELETE FROM lexical_documents WHERE payload IN (SELECT payload FROM lexical_documents WHERE payload NOT IN ("+allowedPayloadsSQL+") LIMIT 64)")
+			if e != nil {
+				return e
+			}
+			removed, e = r.RowsAffected()
+			return e
+		}); err != nil {
+			return err
+		}
+		if removed == 0 {
+			break
+		}
+	}
+	return nil
+}
+
+func reconcileLexicalStatsTx(ctx context.Context, tx *sql.Tx) error {
+	var missing int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM live_assets a LEFT JOIN lexical_documents d ON d.payload=a.payload WHERE a.deleted=0 AND (d.payload IS NULL OR d.asset<>a.id OR d.length<0)`).Scan(&missing); err != nil {
+		return err
+	}
+	if missing > 0 {
+		return fmt.Errorf("%w: 仍有 %d 条活动资产词法文档尚未就绪", ErrRebuildBusyRetryable, missing)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO lexical_stats(singleton, documents, terms)
+		SELECT 1, count(*), coalesce(sum(d.length), 0)
+		FROM live_assets a
+		JOIN lexical_documents d ON d.payload = a.payload
+		WHERE a.deleted = 0
+		ON CONFLICT(singleton) DO UPDATE SET
+			documents = excluded.documents,
+			terms = excluded.terms`)
+	return err
+}
+
+// RebuildLexicalOnly rebuilds missing or damaged deterministic lexical indexes
+// when running in vector-less Basic mode (where generation rebuild is inactive).
+func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
+	if err := s.CheckAccess(ctx); err != nil {
+		return err
+	}
+	var lexSession *LexicalRebuildSession
+	defer func() {
+		if lexSession != nil {
+			_ = lexSession.Close()
+		}
+	}()
+
+	ensureSession := func() error {
+		if lexSession != nil && !lexSession.WasEvicted() {
+			return nil
+		}
+		if lexSession != nil {
+			_ = lexSession.Close()
+			lexSession = nil
+		}
+		var err error
+		lexSession, err = s.NewLexicalRebuildSession(ctx)
+		if err != nil {
+			return err
+		}
+		return lexSession.VerifyAndRepairOnline(ctx)
+	}
+
+	barrierRetries := 0
+	for {
+		if err := ensureSession(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, ErrRebuildBusyRetryable) {
+				barrierRetries++
+				if barrierRetries <= 2 {
+					continue
+				}
+			}
+			return err
+		}
+
+		converged := false
+		evictedDuringCatchUp := false
+		for round := 1; round <= 8; round++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rem, cErr := lexSession.CatchUpOnline(ctx, 16)
+			if cErr != nil {
+				if lexSession.WasEvicted() && errors.Is(cErr, ErrRebuildBusyRetryable) {
+					evictedDuringCatchUp = true
+					break
+				}
+				return cErr
+			}
+			if rem <= 16 {
+				converged = true
+				break
+			}
+		}
+		if evictedDuringCatchUp {
+			barrierRetries++
+			if barrierRetries > 2 {
+				return fmt.Errorf("%w: lexical workspace yielded retries exceeded", ErrRebuildBusyRetryable)
+			}
+			continue
+		}
+		if !converged {
+			return fmt.Errorf("%w: lexical catchup rounds reached", ErrRebuildBusyRetryable)
+		}
+
+		timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		barrierCtx, releaseBarrier, bErr := s.BeginRebuildBarrier(timeoutCtx, "lexical-only")
+		if bErr != nil {
+			cancel()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: barrier acquire: %v", ErrRebuildBusyRetryable, bErr)
+		}
+
+		switchErr := func() error {
+			if e := lexSession.VerifyBarrierDelta(barrierCtx); e != nil {
+				return e
+			}
+			return contract.Commit(barrierCtx, func() error {
+				return s.write(barrierCtx, func(tx *sql.Tx) error {
+					if e := checkAccess(barrierCtx, tx); e != nil {
+						return e
+					}
+					return reconcileLexicalStatsTx(barrierCtx, tx)
+				})
+			})
+		}()
+		releaseBarrier()
+		cancel()
+
+		if switchErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(switchErr, ErrRebuildBusyRetryable) || errors.Is(switchErr, context.Canceled) || errors.Is(switchErr, context.DeadlineExceeded) {
+			barrierRetries++
+			if barrierRetries > 2 {
+				return fmt.Errorf("%w: lexical barrier retries exceeded: %v", ErrRebuildBusyRetryable, switchErr)
+			}
+			continue
+		}
+		return switchErr
+	}
 }
 
 func (s *Store) LexicalSearch(ctx context.Context, query string, contexts []domain.Context, limit int) ([]Ranked, error) {

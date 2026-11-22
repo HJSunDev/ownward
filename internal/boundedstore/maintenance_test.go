@@ -272,10 +272,10 @@ func TestInvalidationDuringStagingKeepsPublicationCAS(t *testing.T) {
 		t.Fatal(e)
 	}
 	drainTest(t, s)
-	if n := countTest(t, s, "SELECT count(*) FROM organizations WHERE generation='g'"); n != 0 {
+	if n := countTest(t, s, "SELECT count(*) FROM organizations WHERE gen_id NOT IN (SELECT seq FROM generations WHERE id='g2')"); n != 0 {
 		t.Fatal("retired generation bodies survived", n)
 	}
-	if n := countTest(t, s, "SELECT count(*) FROM organization_heads WHERE generation='g'"); n != 0 {
+	if n := countTest(t, s, "SELECT count(*) FROM organization_heads WHERE gen_id NOT IN (SELECT seq FROM generations WHERE id='g2')"); n != 0 {
 		t.Fatal("retired generation identities accumulated", n)
 	}
 	if current, e := s.CurrentOrganization(ctx, "g2", "a"); e != nil || current.ID != next.ID {

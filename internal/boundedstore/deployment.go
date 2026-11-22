@@ -16,33 +16,99 @@ import (
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
-const retiredFormat = "ownward.asset-log/retired-v1"
+const ActiveMarkerFormat = "ownward.deployment-marker/active-v1"
 const storageFormat = "ownward.sqlite-storage/v1"
 
 type storagePointer struct {
 	Format string `json:"format"`
 	ID     string `json:"id"`
 }
-type migrationState struct {
-	Schema   string            `json:"schema"`
-	ID       string            `json:"id"`
-	Phase    string            `json:"phase"`
-	Manifest json.RawMessage   `json:"original_manifest,omitempty"`
-	Sources  map[string]string `json:"sources"`
+
+type deploymentInitState struct {
+	ID string `json:"id"`
+}
+
+func rejectSymlinkTree(path string) error {
+	return filepath.WalkDir(path, func(_ string, d os.DirEntry, e error) error {
+		if errors.Is(e, os.ErrNotExist) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return errors.New("资料目录不得包含符号链接")
+		}
+		return nil
+	})
+}
+
+func isKnownRuntimeStartupEntry(entry os.DirEntry) bool {
+	if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() || !entry.Type().IsRegular() {
+		return false
+	}
+	switch entry.Name() {
+	case "mcp-service.lock", "service.lock", "mcp-service.log", "mcp-service.probing.json", "service-probing.flag":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBlankDeploymentRoot(root string) (bool, error) {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "assets" && name != "runtime" && name != "scratch" {
+			return false, nil
+		}
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return false, nil
+		}
+		sub, sErr := os.ReadDir(filepath.Join(root, name))
+		if sErr != nil {
+			return false, sErr
+		}
+		for _, item := range sub {
+			if name == "assets" && item.Name() == ".ownward.lock" && item.Type().IsRegular() {
+				continue
+			}
+			if name == "runtime" && isKnownRuntimeStartupEntry(item) {
+				continue
+			}
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // DeploymentOptions keeps initialization inside the closed migration write gate.
 // Initialize may only reuse local state; it must not invoke a semantic model.
 type DeploymentOptions struct {
 	Options
-	VectorSpace string
-	Initialize  func(context.Context, *Store, string) error
-	checkpoint  func(string) error
+	VectorSpace            string
+	Initialize             func(context.Context, *Store, string) error
+	Assess                 func(DeploymentInspection) error
+	Lease                  io.Closer // Caller already holds assets/.ownward.lock (e.g. verifying borrow).
+	AllowVerifyingTargetID string    // Opens stores/<id> directly during UpgradePhaseVerifying while assets/manifest.json stays upgrading-v1.
+	checkpoint             func(string) error
 }
 
 type borrowedLock struct{}
 
 func (borrowedLock) Close() error { return nil }
+
+// ReplaceFileDurable atomically and durably replaces to with from without
+// unlinking to beforehand (using MoveFileExW on Windows and rename+dirsync elsewhere).
+func ReplaceFileDurable(from, to string) error {
+	return replaceDurable(from, to)
+}
 
 func writeDurableJSON(path string, value any) error {
 	data, err := json.Marshal(value)
@@ -120,13 +186,37 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 		return nil, errors.New("缺少绝对资料目录或共享预算")
 	}
 	root = filepath.Clean(root)
+	borrowedOuter := options.Lease != nil
+	if !borrowedOuter && options.AllowVerifyingTargetID == "" {
+		if _, sErr := os.Lstat(filepath.Join(root, "storage.json")); errors.Is(sErr, os.ErrNotExist) {
+			if _, iErr := os.Lstat(filepath.Join(root, ".init.json")); errors.Is(iErr, os.ErrNotExist) {
+				if _, rErr := os.Lstat(filepath.Join(root, "restore.json")); errors.Is(rErr, os.ErrNotExist) {
+					if _, uErr := os.Lstat(filepath.Join(root, "upgrade.json")); errors.Is(uErr, os.ErrNotExist) {
+						blank, bErr := isBlankDeploymentRoot(root)
+						if bErr != nil {
+							return nil, bErr
+						}
+						if !blank {
+							return nil, errors.New("资料目录非空但缺少首版活动存储指针，拒绝作为新库打开或隐式迁移")
+						}
+					}
+				}
+			}
+		}
+	}
 	assets := filepath.Join(root, "assets")
 	if err := os.MkdirAll(assets, 0700); err != nil {
 		return nil, err
 	}
-	lock, err := LockDirectory(filepath.Join(assets, ".ownward.lock"))
-	if err != nil {
-		return nil, err
+	var lock io.Closer
+	if borrowedOuter {
+		lock = borrowedLock{}
+	} else {
+		var err error
+		lock, err = LockDirectory(filepath.Join(assets, ".ownward.lock"))
+		if err != nil {
+			return nil, err
+		}
 	}
 	owned := false
 	defer func() {
@@ -139,13 +229,59 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
 	}
-	var state migrationState
-	migrationPath := filepath.Join(root, "migration.json")
-	err = readSmallJSON(migrationPath, &state)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+
+	// Handle explicit verifying borrowed-lock open BEFORE flipping storage.json/retired-v1.
+	if options.AllowVerifyingTargetID != "" {
+		if !validStoreID(options.AllowVerifyingTargetID) {
+			return nil, errors.New("验证目标存储身份无效")
+		}
+		j, jErr := ReadUpgradeJournal(root)
+		if jErr != nil || j.Phase != UpgradePhaseVerifying || j.TargetID != options.AllowVerifyingTargetID {
+			return nil, errors.New("升级验证目标与持久日志不一致")
+		}
+		var marker storagePointer
+		if mErr := readSmallJSON(filepath.Join(assets, "manifest.json"), &marker); mErr != nil || marker.Format != UpgradingMarkerFormat || marker.ID != options.AllowVerifyingTargetID {
+			return nil, errors.New("升级隔离标记与验证目标不一致")
+		}
+		path := filepath.Join(root, "stores", options.AllowVerifyingTargetID, "ownward.sqlite")
+		if _, statErr := os.Stat(path); statErr != nil {
+			return nil, fmt.Errorf("待验证存储缺失: %w", statErr)
+		}
+		opts := options.Options
+		opts.lease, opts.paused = borrowedLock{}, true
+		s, err := Open(ctx, path, opts)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.checkActivated(ctx, options.AllowVerifyingTargetID); err != nil {
+			s.Close()
+			return nil, err
+		}
+		s.root = root
+		s.storeID = options.AllowVerifyingTargetID
+		s.lock = lock
+		owned = true
+		return s, nil
 	}
-	hasMigration := err == nil
+
+	// Check upgrade.json before mutating or opening SQLite RW.
+	var upgradeJournal UpgradeJournal
+	hasUpgrade := false
+	if j, jErr := ReadUpgradeJournal(root); jErr == nil {
+		upgradeJournal = j
+		hasUpgrade = true
+	} else if !errors.Is(jErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取升级日志失败: %w", jErr)
+	}
+
+	initPath := filepath.Join(root, ".init.json")
+	var initState deploymentInitState
+	initErr := readSmallJSON(initPath, &initState)
+	if initErr != nil && !errors.Is(initErr, os.ErrNotExist) {
+		return nil, initErr
+	}
+	hasInit := initErr == nil
+
 	var pointer storagePointer
 	pointerErr := readSmallJSON(filepath.Join(root, "storage.json"), &pointer)
 	if pointerErr != nil && !errors.Is(pointerErr, os.ErrNotExist) {
@@ -154,111 +290,105 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 	if pointerErr == nil && (pointer.Format != storageFormat || !validStoreID(pointer.ID)) {
 		return nil, errors.New("活动存储身份无效")
 	}
-	if hasMigration && (state.Schema != "ownward.storage-migration/v1" || !validStoreID(state.ID)) {
-		return nil, errors.New("迁移身份无效")
-	}
-	if hasMigration {
-		if err = validateSourceNames(state.Sources); err != nil {
-			return nil, err
+	if hasInit {
+		if !validStoreID(initState.ID) {
+			return nil, errors.New("初始化状态身份无效")
 		}
-	}
-	if hasMigration && pointerErr == nil && pointer.ID != state.ID {
-		return nil, errors.New("迁移与活动存储身份冲突")
-	}
-	if !hasMigration && pointerErr != nil {
-		manifestPath := filepath.Join(assets, "manifest.json")
-		var m struct {
-			Format string `json:"format"`
-		}
-		manifestErr := readSmallJSON(manifestPath, &m)
-		if manifestErr == nil && m.Format != "ownward.information/v1" && m.Format != "ownward.asset-log/v2" && m.Format != "ownward.asset-log/v3" {
-			return nil, errors.New("旧入口已隔离但缺少活动或迁移身份，拒绝初始化")
-		}
-		if manifestErr != nil && !errors.Is(manifestErr, os.ErrNotExist) {
-			return nil, manifestErr
-		}
-		if entries, e := os.ReadDir(filepath.Join(root, "stores")); e == nil && len(entries) != 0 {
-			return nil, errors.New("存在未确认存储，拒绝初始化空库")
-		} else if e != nil && !errors.Is(e, os.ErrNotExist) {
-			return nil, e
-		}
-		id, e := newID()
-		if e != nil {
-			return nil, e
-		}
-		state = migrationState{Schema: "ownward.storage-migration/v1", ID: id, Phase: "intent", Sources: map[string]string{}}
-		if manifestErr == nil {
-			state.Manifest, err = os.ReadFile(manifestPath)
-			if err != nil {
+		if pointerErr == nil {
+			if pointer.ID != initState.ID {
+				return nil, errors.New("初始化状态与活动存储身份冲突")
+			}
+			_ = os.Remove(initPath)
+			hasInit = false
+		} else {
+			// Interrupted before storage.json was published: verify target was never externally published and clean it up.
+			staleStore := filepath.Join(root, "stores", initState.ID)
+			if err := rejectSymlinkTree(staleStore); err != nil {
 				return nil, err
 			}
-		}
-		if e = writeDurableJSON(migrationPath, state); e != nil {
-			return nil, e
-		}
-		hasMigration = true
-		if e = deploymentCheckpoint(options, "intent"); e != nil {
-			return nil, e
-		}
-	}
-	if hasMigration && state.Phase == "rollback" {
-		if err = finishRollback(root, state); err != nil {
-			return nil, err
-		}
-		return nil, ErrMigrationCancelled
-	}
-	if hasMigration && state.Phase == "intent" {
-		// The old binary could have written before the isolation marker. Source
-		// identity is captured only after that marker is durable under this lock.
-		if err = writeDurableJSON(filepath.Join(assets, "manifest.json"), storagePointer{Format: retiredFormat, ID: state.ID}); err != nil {
-			return nil, err
-		}
-		if err = deploymentCheckpoint(options, "isolated-marker"); err != nil {
-			return nil, err
-		}
-		sources, e := legacySources(ctx, root)
-		if e != nil {
-			return nil, e
-		}
-		state.Sources, state.Phase = sources, "building"
-		if e = writeDurableJSON(migrationPath, state); e != nil {
-			return nil, e
+			if err := os.RemoveAll(staleStore); err != nil {
+				return nil, err
+			}
+			_ = os.Remove(filepath.Join(root, "stores"))
+			_ = os.Remove(filepath.Join(assets, "manifest.json"))
+			if err := os.Remove(initPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			hasInit = false
 		}
 	}
+
+	if hasUpgrade {
+		switch upgradeJournal.Phase {
+		case UpgradePhaseIsolating, UpgradePhaseCatchingUp, UpgradePhaseVerifying, UpgradePhasePublishing, UpgradePhaseRollingBack:
+			return nil, ErrUpgradeIncomplete
+		case UpgradePhaseCopying, UpgradePhaseUpgrading, UpgradePhasePrepared:
+			// Regime A isolates via upgrading-v1; Regime B keeps source active until catching_up.
+			if upgradeJournal.Mode != UpgradeModeCollaborativeOnline || pointerErr != nil || pointer.ID != upgradeJournal.SourceID {
+				return nil, ErrUpgradeIncomplete
+			}
+		case UpgradePhaseActivating, UpgradePhaseAdmitting, UpgradePhaseActivated, UpgradePhaseCommitting:
+			// Target is already published as active pointer; allow service startup / recovery.
+		case UpgradePhaseRestoringService:
+			expectedActive := upgradeJournal.RollbackTargetID
+			if expectedActive == "" {
+				expectedActive = upgradeJournal.SourceID
+			}
+			if pointerErr != nil || pointer.ID != expectedActive || !upgradeJournal.AllNonActiveCopiesDeleted(expectedActive) {
+				return nil, ErrUpgradeIncomplete
+			}
+		default:
+			return nil, ErrUpgradeIncomplete
+		}
+	}
+
+	// Lock-held secondary read-only admission BEFORE opening SQLite RW (zero TOCTOU, zero premature mutation).
+	if options.Assess != nil && pointerErr == nil {
+		ins, iErr := InspectDeployment(ctx, root, InspectOptions{LockHeld: true})
+		if iErr != nil {
+			return nil, iErr
+		}
+		if aErr := options.Assess(ins); aErr != nil {
+			return nil, aErr
+		}
+	}
+
+	initializingFresh := false
 	id := pointer.ID
-	if hasMigration {
-		id = state.ID
-	}
-	var marker storagePointer
-	if err = readSmallJSON(filepath.Join(assets, "manifest.json"), &marker); err != nil || marker.Format != retiredFormat || marker.ID != id {
-		return nil, errors.New("旧程序隔离标记与存储身份不一致")
-	}
-	path := filepath.Join(root, "stores", id, "ownward.sqlite")
-	if !hasMigration || state.Phase != "building" {
-		if _, err = os.Stat(path); err != nil {
-			return nil, fmt.Errorf("活动存储缺失: %w", err)
+	if pointerErr != nil {
+		blank, bErr := isBlankDeploymentRoot(root)
+		if bErr != nil {
+			return nil, bErr
 		}
-	}
-	if hasMigration && state.Phase == "building" {
-		var sourceBytes uint64
-		for name, want := range state.Sources {
-			if want != "absent" {
-				info, e := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
-				if e != nil {
-					return nil, e
-				}
-				if !info.Mode().IsRegular() {
-					return nil, errors.New("迁移来源必须为普通文件")
-				}
-				sourceBytes += uint64(info.Size())
-			}
-			got, e := sourceDigest(ctx, filepath.Join(root, filepath.FromSlash(name)))
-			if e != nil || got != want {
-				return nil, fmt.Errorf("迁移来源发生变化: %s", name)
-			}
+		if !blank {
+			return nil, errors.New("资料目录非空但缺少首版活动存储指针，拒绝作为新库打开或隐式迁移")
 		}
-		if err = resourcebudget.CheckFree(filepath.Join(root, "storage.json"), sourceBytes*6+256*uint64(resourcebudget.MiB)); err != nil {
+		if err := resourcebudget.CheckFree(filepath.Join(root, "storage.json"), 64*uint64(resourcebudget.MiB)); err != nil {
 			return nil, err
+		}
+		var idErr error
+		id, idErr = newID()
+		if idErr != nil {
+			return nil, idErr
+		}
+		if err := writeDurableJSON(initPath, deploymentInitState{ID: id}); err != nil {
+			return nil, err
+		}
+		if err := deploymentCheckpoint(options, "intent"); err != nil {
+			return nil, err
+		}
+		initializingFresh = true
+	} else {
+		var marker storagePointer
+		if err := readSmallJSON(filepath.Join(assets, "manifest.json"), &marker); err != nil || marker.Format != ActiveMarkerFormat || marker.ID != id {
+			return nil, errors.New("存储隔离标记与活动存储身份不一致")
+		}
+	}
+
+	path := filepath.Join(root, "stores", id, "ownward.sqlite")
+	if !initializingFresh {
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("活动存储缺失: %w", err)
 		}
 	}
 	opts := options.Options
@@ -272,11 +402,8 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			s.Close()
 		}
 	}()
-	if hasMigration && state.Phase == "building" {
+	if initializingFresh {
 		if err = s.beginMigration(ctx, id); err != nil {
-			return nil, err
-		}
-		if err = s.importLegacy(ctx, root, state.Sources, options.VectorSpace); err != nil {
 			return nil, err
 		}
 		if options.Initialize != nil {
@@ -284,76 +411,52 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 				return nil, err
 			}
 		}
-		if err = s.verifyMigrationSources(ctx, root, state.Sources); err != nil {
-			return nil, err
-		}
-		if err = s.validateMigration(ctx, id); err != nil {
-			return nil, err
-		}
-		if err = s.Close(); err != nil {
-			return nil, err
-		}
-		s, err = Open(ctx, path, opts)
-		if err != nil {
-			return nil, err
-		}
-		if err = s.validateMigration(ctx, id); err != nil {
-			return nil, err
-		}
-		state.Phase = "validated"
-		if err = writeDurableJSON(migrationPath, state); err != nil {
-			return nil, err
-		}
-		if err = deploymentCheckpoint(options, "validated"); err != nil {
-			return nil, err
-		}
-	}
-	if hasMigration && state.Phase == "validated" {
-		if err = s.validateMigration(ctx, id); err != nil {
-			return nil, err
-		}
-		if err = writeDurableJSON(filepath.Join(root, "storage.json"), storagePointer{storageFormat, id}); err != nil {
-			return nil, err
-		}
-		if err = deploymentCheckpoint(options, "pointer"); err != nil {
-			return nil, err
-		}
 		if err = s.activateMigration(ctx, id); err != nil {
 			return nil, err
 		}
 		if err = deploymentCheckpoint(options, "activated"); err != nil {
 			return nil, err
 		}
-		state.Phase = "cleaning"
-		if err = writeDurableJSON(migrationPath, state); err != nil {
+		if _, err = s.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			return nil, err
+		}
+		if err = writeDurableJSON(filepath.Join(assets, "manifest.json"), storagePointer{Format: ActiveMarkerFormat, ID: id}); err != nil {
+			return nil, err
+		}
+		if err = deploymentCheckpoint(options, "isolated-marker"); err != nil {
+			return nil, err
+		}
+		if err = deploymentCheckpoint(options, "pointer"); err != nil {
+			return nil, err
+		}
+		if err = writeDurableJSON(filepath.Join(root, "storage.json"), storagePointer{Format: storageFormat, ID: id}); err != nil {
+			return nil, err
+		}
+		if err = os.Remove(initPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err = deploymentCheckpoint(options, "cleaned"); err != nil {
 			return nil, err
 		}
 	}
 	if err = s.checkActivated(ctx, id); err != nil {
 		return nil, err
 	}
-	if hasMigration {
-		if state.Phase != "cleaning" {
-			return nil, errors.New("迁移阶段无效")
-		}
-		if err = cleanLegacy(root, state.Sources); err != nil {
-			return nil, err
-		}
-		if _, err = s.writer.ExecContext(ctx, "DROP TABLE IF EXISTS migration_assets; DROP TABLE IF EXISTS migration_progress; DROP TABLE IF EXISTS migration_derived"); err != nil {
-			return nil, err
-		}
-		if err = os.Remove(filepath.Join(s.directory, "legacy-json.binlog")); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if err = deploymentCheckpoint(options, "cleaned"); err != nil {
-			return nil, err
-		}
-		if err = os.Remove(migrationPath); err != nil {
-			return nil, err
-		}
-	}
+	s.root = root
+	s.storeID = id
 	s.lock = lock
-	s.startMaintenance()
+	// If a previous post-admit commit crashed while removing old copies, finish cleanup cleanly under L3
+	// ONLY when opening as an ordinary admitted writer (never during read-only control reads or probing),
+	// and skip auto-probing when every remaining retained copy is an unchanged refused wrong-identity source.
+	if !options.DeferForgetCompletion && !options.DeferProbingMutations &&
+		hasUpgrade && upgradeJournal.Phase == UpgradePhaseCommitting && upgradeJournal.TargetID == id && upgradeJournal.Activation.Admitted &&
+		!upgradeJournal.AllPendingCopiesBlockedUnchanged(root, id) {
+		_, _ = s.ResumeAutoCommitUpgradeJournal(ctx)
+	}
+	s.allowMaintenanceStart = !options.paused && !options.PauseMaintenance
+	if s.allowMaintenanceStart && !options.DeferForgetCompletion && !options.DeferProbingMutations {
+		s.startMaintenance()
+	}
 	owned = true
 	return s, nil
 }

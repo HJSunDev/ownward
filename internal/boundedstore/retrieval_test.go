@@ -234,7 +234,7 @@ func TestPersistentVectorsEquivalentAcrossPackingAndCorruption(t *testing.T) {
 	}
 	check()
 	if e := s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "UPDATE vector_filter_pages SET digest=zeroblob(32) WHERE level=1")
+		_, e := tx.ExecContext(ctx, "UPDATE vector_filter_pages SET digest=zeroblob(32) WHERE (key & 32768)<>0")
 		return e
 	}); e != nil {
 		t.Fatal(e)
