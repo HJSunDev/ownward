@@ -16,18 +16,18 @@
 
 | 环节 | 执行方 | 实际工作与产出 |
 | --- | --- | --- |
-| 保存原文 | 内核代码 | 流式保存完整正文、身份、修订、来源与明确关系；按64 KiB分块落盘，原子发布资产及词法入口。 |
-| 准备组织材料 | 内核与宿主代码 | 默认写入仍在返回前准备向量与关联候选；显式采用延后协议时先返回原文，宿主领取待办后按同一机制准备，不减少组织材料或预算。 |
-| 语义组织 | 外部AI | 读取资料，生成检索信息、证据单元、对象和有据关系；允许没有可靠关系。 |
-| 校验与发布 | 内核代码、本地向量模型 | 校验身份、版本、引用及结构；生成向量，将组织、依赖与检索投影持久化，事务切换可见版本。新向量立即可查，后台归块不改变分数和顺序。 |
-| 失败恢复 | 宿主、外部AI、内核 | 复用已接受部分，只修正实际失败来源及其依赖；显式重建逐项复用有效语义、恢复缺失或不兼容的本地向量并重建检索投影，完整验证后切换世代，失败保留原世代；不重新派发已接受的AI工作。 |
-| 长期维护 | 内核代码 | 按持久队列分批失效、回收旧版本、整理向量块及归还超额空闲页；与前台轮转，控制操作优先。遗忘立即阻断使用，完成回执覆盖正文、派生、日志及尚未交付的内核／RPC副本；临时文件由操作系统在进程退出时回收，启动持有独占锁后清理可确认的旧暂存残留。 |
+| 保存原文与词法入口 | 内核代码 | 流式保存完整正文、可选来源原件（`keep_original`）、身份、修订、来源与明确关系；按 64 KiB 分块落盘，单写短事务 `Store.Publish` 原子发布资产、词法统计、`source_epochs`、`invalidation_jobs`、`semantic_jobs` 与幂等回执，`0 ms` 词法立即可查，前台零模型等待即刻返回。 |
+| 本地短文本向量补齐 | 内核代码、本地向量模型 | 对 `<= 320` UTF-8 字节规范短文本，由活动 `mcp-http` 守护后台协程按每次 `<= 2` 条微批低优先级补齐向量；无守护直写时由下次守护启动扫描、`ownward maintain` 同步排空，或无守护 CLI `ownward search` 首包按 `<= 400 ms / 8 条` 软窗口有界追平。前台查询向量优先抢占后台微批。 |
+| 语义组织 | 外部 AI（按需或可选执行器） | 领取待办并读取有界资料与候选，生成摘要、主题、线索、证据单元、对象和有据关系；允许没有可靠关系。未挂载外部执行器时核心读写、词法、显式更正与短文本本地向量仍 100% 独立可用。 |
+| 校验与发布 | 内核代码、本地向量模型 | 预检与发布写事务双端校验身份、修订、持久 `source_epoch`、原文定位及结构；为长文检索表示生成向量，原子切换可见组织版本。新向量立即可查，后台归块不改变分数和顺序。 |
+| 失败恢复与流式重建 | 宿主、外部 AI、内核 | 复用已接受部分，只修正实际失败来源；显式 `ownward rebuild` 以 `3.5 MiB` 后台工作区流式重算全部词法与本地向量索引并复用仍有效的已接受语义结果，完整验证后切换世代，失败保留原世代。 |
+| 长期维护与可信遗忘 | 内核代码 | 按持久队列分批失效、回收旧版本、整理向量块及归还超额空闲页；控制操作优先。交互式终端 `ownward forget --approve` 先确认后台守护接手再原子提交屏障（同步推进受影响更正目标的 `source_epochs`），守护独立擦除正文、原件、派生、暂存及受控副本至 `completed` 后方允许空闲退出。 |
 
-语义判断仍由外部AI完成。存储迁移不新增AI阶段，不改变组织材料、模型、取证预算或答案形成方式。
+语义判断仍由外部 AI 完成。存储演进不新增 AI 阶段，不改变组织材料、模型、取证预算或答案形成方式。
 
-### 延后组织接口
+### 唯一确定性前台写主链与异步语义队列接口
 
-正式存储入口支持可选协议 `deferred-v1`，默认调用不变；宿主核对服务声明的 `ownward.deferred-organization` 能力后，才可在创建、更新或批量创建的每项中指定 `organization_mode`。原文、基础索引、明确关系、组织待办与写入回执同事务成立，保存后可立即读取和基础检索；此时不执行向量及候选准备，不表示智能组织已经运行。正式Codex连接器在系统显式启用（`OWNWARD_DEFERRED_WRITE=1`）时对创建、更新与批量创建采用延后写入；启用与是否存在组织执行者无关——执行者就绪只影响是否有人提前组织，不影响保存速度。可选组织执行器（[宿主策略](../information-change/README.md#可选组织执行器)）显式配置后接续同一待办。
+现行版本已废除双轨写入环境变量开关，将**瞬时确定性落盘 + 异步组织待办**定为唯一默认前台写主链（兼容忽略历史 `organization_mode` 入参）。可选宿主侧执行器（见[信息变化架构·可选组织执行器](../information-change/README.md#可选组织执行器)）与外部智能体共用以下队列与工作接口：
 
 | 操作 | 执行约定 |
 | --- | --- |
@@ -96,8 +96,8 @@
 | 1. 召回资料 | 内核、本地向量模型 | 词法检索与向量检索分别召回，融合排名；对象名称检索补充未命中的候选。 |
 | 2. 扩展关系 | 内核 | 以融合排名前4份资料为起点，沿已保存的图关系扩展一跳；普通搜索内部自动执行，不依赖AI另发图查询。 |
 | 3. 筛选排序 | 内核 | 结合直接命中、关系权重和依据相关性排序，应用场景筛选，仅保留请求数量的结果。 |
-| 4. 交付取证入口 | 内核 | 返回摘要、命中信号、相关证据定位及选中的关系依据；不返回原始向量或整套索引。 |
-| 5. 按需读取 | 宿主与外部智能 | 当前信息使用层以原始需求搜索，尝试读取前三条结果的首个证据片段；外部智能再按实际缺口继续搜索、读原文或图导航，受原有权限与预算约束。 |
+| 4. 单轮直取或交付线索 | 内核 | 在 `<= 48,000` UTF-16 码元整包预算（`<= 256 KiB` 内部缓冲）与写出前递归 `AuthorizeDeliveryWithOrganizations` 校验下：前 8 名短小（`<= 512` 字符且 `<= 1,536` 字节）且零外部 `qualifies` 更正的命中直接内联完整权威正文、`revision` 与同构 `basis`（`usable_directly: true`）；其余命中返回摘要、信号、`clarifications`、证据定位及 `srch1:` 续页游标。 |
+| 5. 按需深探读取 | 宿主与外部智能 | 对 `usable_directly: true` 命中单轮直接采信；对复杂或带更正线索继续通过 `ownward_read`、`ownward_evidence_read` 或零写库无状态 `ownward_navigate`（`nav3:`）补齐原文依据，受原有阅读预算约束。 |
 
 按资产ID精确命中时直接返回；无有效派生世代时可仅走词法检索。图扩展只使用已有有效关系，不在查询时调用AI临时生成关系。前4份、一跳是当前固定规则，不代表针对所有任务自适应选择了最优路径。
 
@@ -185,16 +185,16 @@
 
 ## 版本切换、备份与恢复
 
-首版部署直接以单一干净 SQLite 初始格式（`sqlite_format = 1`、`derived_layout = 1`、`ownward.derived/v5`、`ownward.organization/v2`）建库，由 `storage.json` 指向唯一活动库并以 `assets/manifest.json`（`ownward.deployment-marker/active-v1`）标记互斥边界；非空但缺少首版活动指针的未知目录或非本版数据库在只读预检阶段即原样拒绝，不执行隐式改写或旧日志导入。
+现行生产部署统一采用 `SQLiteFormat = 2`（`46` 张主库持久非 `TEMP` 表 + `11` 张按需 `TEMP` 表、`derived_layout = 1`、`ownward.derived/v5`、`ownward.organization/v2`），由 `storage.json` 指向唯一活动库并以 `assets/manifest.json`（`ownward.deployment-marker/active-v1`）与 `assets/.ownward.lock` 保证互斥；只读预检 `InspectDeployment` 全程零磁盘写删（遇未完结 `.init.json`、`protected/` 或历史未完结切换日志原样阻断，仅含 `runtime/service.lock` 等合法运行空壳的目录正常放行建库）。
 
-面向后续演进的跨组合切换通过显式 `ownward upgrade`（离线切换或在线协作追平）与 `ownward rebuild` 在新世代/新副本验证通过后原子切换指针；向量仅在空间身份相同或具有逐字节等价证据的兼容映射下复用，未知空间拒绝转换，失败保留原活动库与原世代。
+存量 `sqlite_format = 1` 数据库升级通过单目录独占命令 `ownward migrate` 执行七切点安全转换：在创建任何候选副本前先原子落盘 `manifest.json = migrating-v2` 阻断旧版 `v1` 写入，写时复制转换 `stores/<target_id>` 并执行旧组织来源回执三步核验（缺少 `operation_receipts` 正常发布证明或曾受 `qualifies` 影响的旧组织保留权威资产原文、保守退役重排 `semantic_jobs`），以 `storage.json -> target_id` 为唯一不可逆提交点，双指针就位且目标激活后物理删净 `<source_id>`（在此之前严禁将任何 `cleaning` 遗忘提前标为 `complete`）。含未发布历史草稿（`owner_drafts > 0`）的旧库或旧备份默认只读拒绝，须先经 `ownward export-drafts` 导出并在持锁复核 `(system_id, owner_work_epoch, drafts_digest)` 一致后方可 `--drop-drafts` 转换。同版本派生全量重算通过在线流式 `ownward rebuild` 原子切换世代。
 
-默认资产备份（`ownward.sqlite-backup/v1`）保留权威原文、确定性词法入口与必要控制信息，排除语义/向量/图派生结果和可直接使用的旧连接凭据，并将存活资产登记为 `restored` 组织待办；交接源退役后按保留策略清理被替代副本。恢复快照时使旧凭据失效，不能复活已遗忘信息。
+默认资产备份（`ownward.sqlite-backup/v1`）保留权威原文、留存原件、显式关系、确定性词法入口与必要控制账本，剥离世代语义/向量/图派生结果与活动运行令牌，并将存活资产登记为 `restored` 组织待办；每次 `ownward restore` 无条件重生成随机 `(instance_id, confirm_secret)` 隔离跨实例旧确认码（冻结/退役历史归档须传 `--new-system-id` 分叉新体系身份），绝不复活已遗忘信息。
 
 ## 代码映射
 
-- [正式装配与迁移入口](../../../internal/assembly/bounded.go)、[存储切换](../../../internal/boundedstore/deployment.go)。
-- [流式存取与工具执行](../../../internal/core/streaming.go)、[持久化资产](../../../internal/boundedstore/assets.go)。
-- [组织发布](../../../internal/boundedstore/organization.go)、[语义产物](../../../internal/semantics/provider.go)、[图组织合同](../../../internal/semantics/organization.go)。
+- [正式装配与兼容契约](../../../internal/assembly/bounded.go)、[部署锁与七切点迁移](../../../internal/boundedstore/deployment.go)。
+- [流式存取与工具执行](../../../internal/core/streaming.go)、[持久化资产](../../../internal/boundedstore/assets.go)、[来源原件接缝](../../../internal/boundedstore/originals.go)。
+- [组织发布与递归有效性](../../../internal/boundedstore/organization.go)、[短向量微批与追平](../../../internal/core/streaming_short_vectors.go)、[图组织合同](../../../internal/semantics/organization.go)。
 - [词法索引](../../../internal/boundedstore/lexical.go)、[检索表结构](../../../internal/boundedstore/retrieval_schema.go)、[图导航](../../../internal/boundedstore/graph.go)。
-- [控制权威](../../../internal/boundedstore/control_authority.go)、[维护与回收](../../../internal/boundedstore/maintenance.go)、[备份与恢复](../../../internal/boundedstore/deployment_archive.go)。
+- [控制权威](../../../internal/boundedstore/control_authority.go)、[遗忘屏障与擦除](../../../internal/boundedstore/forget.go)、[维护与回收](../../../internal/boundedstore/maintenance.go)、[备份与恢复](../../../internal/boundedstore/deployment_archive.go)。

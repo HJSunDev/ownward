@@ -2,64 +2,29 @@
 
 Personal information infrastructure owned by the user—not any intelligent entity—shared by intelligent entities of any present or future form, and continuously growing through use.
 
-Ownward keeps the user's durable information assets independent from agents, models, indexes, protocols, and any one generation of its own kernel. External agents use one core to search, read, create, and update those assets; Ownward organizes their semantic relationships and keeps every derived representation rebuildable.
+Ownward keeps the user's durable information assets independent from agents, models, indexes, protocols, and any one generation of its own kernel. External agents connect through a stable contract to create, update, search, navigate, verify, and read those assets; Ownward maintains deterministic lexical indexes, bundled local CPU vector representations, and grounded semantic relationships while keeping every derived representation rebuildable from the authoritative assets alone.
 
-> Ownward is in first-version development. The repository does not yet publish a stable release.
+> Ownward is in first-version development focused on the Layer-1 Core Memory Engine. The repository does not yet publish a stable binary release.
 
 ## Architecture
 
 ```text
-User <-> external agent <-> replaceable adapter <-> stable core contract
-                                                       |
-                                      +----------------+----------------+
-                                      |                                 |
-                              durable user assets              rebuildable derived state
+User <-> external agent / host <-> local MCP or CLI adapter <-> Core Memory Engine
+                                                                       |
+                                                      +----------------+----------------+
+                                                      |                                 |
+                                              durable user assets              rebuildable derived state
+                                        (chunks, originals, links,        (lexical postings, 512-d vectors,
+                                         epochs, forget barriers)          grounded semantic graph)
 ```
 
-External agents handle task conversations and semantic work. The embedded owner window lets the owner read original information, follow its relationships, write plain-text drafts, and control access directly. Both the window and the MCP adapter use the same authority; Ownward does not include an internal agent. Product intent, architecture invariants, and the exact first-version boundary are maintained in [docs](docs/README.md).
+External agents handle task reasoning and open-world semantic understanding; Ownward never embeds a task-answering LLM inside its kernel. Foreground writes commit durable chunks, explicit relations (including `qualifies` corrections), and deterministic lexical postings in one SQLite transaction (`0 ms` immediate lexical visibility) without blocking on model inference. Short-text local vectors (`<= 320` UTF-8 bytes) and multi-source semantic organization continue asynchronously or on demand within a strict `20 MiB` in-process memory budget and `<= 270 MiB` full process-tree RSS ceiling (including `llama-server`).
 
-## Get and open Ownward
-
-Ask an agent with permission to run local programs: **“Install and open Ownward.”**
-The agent obtains a release for the device's operating system and processor,
-verifies its published checksum, and runs the bundle's installation command.
-The repository is still in development; an agent must not claim that an
-unpublished release is available. Developers can build a complete bundle below.
-
-For a new user, after confirming there is no existing information to resume:
-
-```sh
-<release>/bin/ownward install --new --open
-```
-
-For existing information, use `install --data-dir <existing-directory> --open`.
-Use `ownward.exe` on Windows. Add `--desktop` only when a desktop entry is wanted.
-The installer never grants the agent access to the information. It reports
-newline-delimited `ownward.install/v1` JSON: `working`, `ready`, `needs_input`, or
-`failed`, with the actual phase and a retry indication. A `needs_input` result is
-not success; retain the current installation and resolve the stated decision.
-Successful results include the installed executable's persistent path.
-
-After installation, click **Ownward** in Start/search (Windows), your Applications
-folder (macOS), or the application menu (Linux). The entry opens your information
-in the default browser without an agent. A later agent can run the installed
-executable with `owner-window`. Closing the page does not lose saved drafts.
-The program also offers a first-use dialog when opened without arguments.
-Linux desktop interaction requires a graphical session, `zenity`, and `xdg-open`;
-headless devices retain command access and do not claim to display a browser.
-No store account, paid registration, administrator installation or automatic
-startup service is required.
-
-Settings → restore results opens recovered information directly. Choosing it as
-the daily default is a separate confirmation; existing connections and the
-original information are retained. An unavailable selected directory is never
-replaced by an empty library.
+Product intent, architecture invariants, and the first-version delivery boundary are maintained in [docs](docs/README.md).
 
 ## Build
 
-Requirements: Go 1.25. The first release target also requires the exact
-EmbeddingGemma and llama.cpp artifacts pinned in
-[the vector model selection](docs/research/vector-model-selection.md).
+Requirements: Go 1.25. Building a complete release package also requires the pinned EmbeddingGemma (`embeddinggemma-300m-qat-Q8_0.gguf`) and `llama.cpp` runtime artifacts documented in [the vector model selection](docs/research/vector-model-selection.md).
 
 ```sh
 go test ./...
@@ -67,24 +32,18 @@ go run ./cmd/ownward-bundle \
   --model <embeddinggemma-300m-qat-Q8_0.gguf> \
   --runtime-archive <pinned-ownward-runtime.zip> \
   --legal-root third_party \
-  --output bin/embedding
+  --output dist/isolated-vector-bundle
 go run ./cmd/ownward-release \
-  --build --version <version> \
-  --embedding bin/embedding \
+  --build --version <commit-sha-or-semver> \
+  --embedding dist/isolated-vector-bundle \
   --output dist/ownward-<os>-<arch>
 ```
 
-Run release construction on the target platform. It seals the actual vector
-bundle into the executable through a build overlay, leaving the source
-composition unchanged, and writes a complete runnable bundle to
-`dist/ownward-<os>-<arch>/` containing the matched executable
-(`bin/ownward.exe` on Windows, `bin/ownward` on Linux/macOS) and
-`bin/embedding/`. Windows releases use the GUI subsystem, preserving
-automation streams while avoiding a console flash when clicked. Packaging
-checks the platform, runtime executable and all distributed file hashes.
+Run release construction on the target platform. It seals the verified vector bundle into the executable via a build overlay, leaving the repository's tracked composition manifest clean, and outputs a self-contained directory `dist/ownward-<os>-<arch>/` containing `bin/ownward` (`bin/ownward.exe` on Windows), `bin/embedding/`, `LICENSE`, and `README.md`.
 
-For Linux/macOS, build the pinned CPU runtime with Python, CMake, Ninja and a
-C++17 compiler, then pass its receipt to the bundle builder:
+Windows builds use the standard console subsystem so interactive terminal workflows (`ownward forget --approve`) work natively in PowerShell and Windows Terminal, while background child processes spawned by Ownward (`mcp-http` and `llama-server.exe`) run detached with hidden windows (`CREATE_NO_WINDOW` / `HideWindow`) so GUI agent hosts never flash console popups.
+
+For Linux/macOS, build the pinned CPU runtime with Python, CMake, Ninja, and a C++17 compiler, then pass its build receipt to `ownward-bundle`:
 
 ```sh
 python third_party/llama.cpp/build_portable_runtime.py \
@@ -93,164 +52,98 @@ go run ./cmd/ownward-bundle \
   --model <embeddinggemma-300m-qat-Q8_0.gguf> \
   --runtime-archive .tmp/native-runtime/llama-b10488-ownward-<os>-<arch>.zip \
   --runtime-build .tmp/native-runtime/build-identity.json \
-  --legal-root third_party --output bin/embedding
+  --legal-root third_party --output dist/isolated-vector-bundle
 ```
-
-The model, source and allocation patch remain pinned. Each platform's artifact
-identity is distinct; existing vector data must follow the normal migration and
-rebuild rules. A successful cross-build alone does not qualify a release: run
-the complete installation, desktop opening and real vector tests on the target.
 
 ## Bundled vector capability
 
-The release bundle includes the model, runtime, Gemma terms and use restrictions,
-model notice and modification statement, and the llama.cpp license. Packaging and
-release validation bind those legal materials to the distributed model. Product
-runtime validates only the model, inference runtime, and vector-space artifacts;
-it does not create or require a per-install terms-confirmation record. If the
-local vector runtime is unavailable, durable assets, stable reads, and non-vector
-retrieval remain available while vector state stays visibly pending.
+The release bundle ships the quantized EmbeddingGemma model, `llama.cpp` inference server, Gemma terms and use restrictions, model notice and modification statement, and the `llama.cpp` license. Packaging and release validation verify every SHA-256 digest and legal-material binding; runtime startup checks technical artifact integrity without writing per-install confirmation files.
 
-Open-world semantic organization is supplied through Ownward's separate semantic
-work contract by the connected external agent. Ownward does not require an
-additional model endpoint or API key and never replaces missing understanding
-with content-specific heuristics.
+If the local vector runtime is temporarily unavailable or a warm query exceeds the `450 ms` query-embedding sub-timeout, durable writes, exact reads, and deterministic lexical + graph retrieval remain available with `vector_degraded: true`. Open-world semantic organization for longer or cross-source assets is supplied through Ownward's semantic work contract (`ownward_semantic_jobs`, `ownward_semantic_work`, `ownward_semantic_submit`) by the connected external agent or an optional host executor—no separate API key is required for core memory use.
 
-An explicit `--data-dir` or existing connection selects its original store.
-For new local calls, `--data-dir` takes precedence over `OWNWARD_DATA_DIR`, then
-the saved daily selection, then the operating system's user configuration
-directory. Clicking the system entry uses the saved selection regardless of
-inherited environment variables. Never commit personal information assets.
+For local calls, `--data-dir` takes precedence over `OWNWARD_DATA_DIR`, then any existing read-only daily store binding, then the OS user configuration directory. Never commit personal information directories or backups.
 
 ## Use
 
-Run the commands below from a built release directory (`dist/ownward-<os>-<arch>/`).
-On Windows, use `bin/ownward.exe` instead of `bin/ownward`.
+Run commands from an extracted release directory (`dist/ownward-<os>-<arch>/`). On Windows, use `bin/ownward.exe`.
 
-```sh
-bin/ownward rules
-bin/ownward setup
-bin/ownward create --content "A durable piece of user information"
-bin/ownward search --query "What should I remember?"
-bin/ownward backup --output ownward-backup.zip
-```
+### Connect an MCP agent host
 
-Open the owner window for an existing information store, with no agent connection required:
-
-```sh
-bin/ownward owner-window --data-dir <data-directory>
-```
-
-This opens a locally verified browser window using the existing shared service.
-The five surfaces cover drafts, information, relationships, activity, and owner
-controls. Closing the window leaves the information service running. The page
-is embedded in the binary and requires no frontend build or external web assets.
-See [the owner-window design and validation](docs/tasks/owner-window.md).
-
-Run the MCP adapter with:
+Configure your MCP client (including standard `capabilities: {}` stdio hosts) to launch:
 
 ```sh
 bin/ownward mcp
 ```
 
-`mcp` is a connect-or-start stdio adapter: the first client starts one authenticated loopback
-core for that data directory, and later clients connect to the same authoritative
-core. Client exit does not create or destroy private product state. The MCP server
-supplies agents with Ownward's collaboration rules; adapter-private prompts are not
-required.
+Or target an explicit store directory:
 
-On a host that supports MCP form elicitation, the connector handles owner setup,
-access approval and management confirmation inside the host, then resumes the
-original operation. Credentials stay in the OS-protected connector store and never
-enter tool results. Direct CLI use initializes the local owner with `setup`;
-`recover-owner` restores that protected management connection. These local commands
-belong to the trusted OS-user boundary. See [user control](docs/modules/information-control/README.md)
-for authorization, revocation and forgetting guarantees.
+```sh
+bin/ownward mcp --data-dir <data-directory>
+```
+
+`ownward mcp` is a zero-setup, connect-or-start stdio connector:
+- On first connection to a data directory, it automatically starts a single loopback `mcp-http` daemon (`127.0.0.1:0`) for that store and proxies requests over loopback HTTP. Multiple concurrent agent sessions share the same single-writer SQLite engine and warm `llama-server` process.
+- Same-OS-user isolation uses two separate 256-bit random tokens under `<data-dir>/runtime/` protected by explicit OS permissions (`0700/0600` on POSIX, current-user protected DACL on Windows): `mcp-service.json` (`bearer_token` loaded by `ownward mcp` for normal read/write/search/organization and non-destructive forget proposals) and `mcp-control.json` (`control_token` reserved exclusively for local CLI `forget --approve/--decline`, `backup`, `maintain`, and `rebuild`). No manual `setup` step, OS credential popup, or MCP Elicitation form is required.
+- Short, unambiguous search hits (`<= 512` characters, `<= 1,536` UTF-8 bytes, top-8 on the page, and free of external `qualifies` corrections) return `usable_directly: true` with full authoritative content, `revision`, and a verifiable `basis` in a single tool round within a `<= 48,000`-character envelope. Longer or qualified records return `usable_directly: false` with `clarifications`, `srch1:` pagination cursors, and stateless `nav3:` graph navigation cursors for multi-step exploration.
+
+### Command-line operations
+
+When a shared `mcp-http` daemon is active for the target directory, CLI commands automatically delegate to it; otherwise they open the store directly under the exclusive `assets/.ownward.lock` file lock:
+
+```sh
+bin/ownward rules
+bin/ownward create --content "User coffee preference: iced Americano, no sugar, no caffeine after 15:00"
+bin/ownward search --query "coffee preference"
+bin/ownward read --id <asset-id>
+bin/ownward update --id <asset-id> --revision 1 --content "Updated preference..." --keep-original
+bin/ownward check --basis <basis-token>
+bin/ownward maintain
+bin/ownward rebuild
+bin/ownward backup --output ownward-backup.zip
+bin/ownward restore --data-dir <new-empty-dir> --backup ownward-backup.zip
+```
+
+### Auditable two-phase forgetting
+
+Permanent whole-asset deletion never executes from an unverified agent tool call alone:
+1. An agent calls `ownward_forget_request` with verified `(id, expected_revision)` targets, recording a non-destructive proposal (`awaiting_owner_confirmation`) and returning an authoritative content preview. Proposed assets remain 100% live and readable.
+2. The user reviews the authoritative preview and enters the printed verification code in a real interactive terminal (TTY):
+   ```sh
+   bin/ownward forget --data-dir <data-directory> --approve <operation-id>
+   ```
+   (Use `--decline <operation-id>` to reject.) `ownward forget --approve` verifies or launches the background `mcp-http` daemon before committing the durable stop-use barrier, then returns immediately while the daemon finishes erasing chunks, originals, derived indexes, and controlled copies in the background (`ownward_forget_status` / `bin/ownward forget --status <operation-id>`).
+
+### Migrating legacy `v1` stores
+
+Existing `sqlite_format = 1` stores upgrade in place under an exclusive pre-candidate isolation barrier (`migrating-v2` -> copy-on-write conversion & verification -> atomic `storage.json` switch -> source cleanup):
+
+```sh
+bin/ownward migrate --data-dir <v1-data-directory>
+```
+
+If a legacy `v1` store or backup contains unpublished drafts (`owner_drafts > 0`), `migrate` and `restore` block by default to prevent silent data loss; export them first with `bin/ownward export-drafts --data-dir <v1-dir> --output <export-dir>`, then pass `--drop-drafts --draft-export <export-dir>/export-manifest.json`. To fork a frozen or retired legacy archive under a fresh identity, pass `--new-system-id` to `restore`.
 
 ### Codex integration
 
-The Windows release is also a native Codex plugin. Install from its extracted
-directory using Codex's normal plugin flow:
+The Windows release includes a native Codex plugin. Configure local plugin descriptors with `bin/ownward.exe codex-configure` if needed, then add from the release directory:
 
 ```sh
 codex plugin marketplace add <release-directory>
 codex plugin add ownward@ownward
 ```
 
-Open Codex and review the Ownward hooks in its normal trust dialog. This
-integration has been verified with Codex CLI 0.149.0; a host must support native
-plugins, MCP tool hooks and MCP confirmation forms. An unsupported host or an
-untrusted hook does not provide automatic material checking. `/hooks` shows the
-enabled state. Configure this connection once, using the plugin instead of a
-duplicate manual MCP entry.
+After enabling hooks in Codex's trust dialog, the plugin tracks a bounded working set of recent `basis` references and runs zero-model `ownward_check` verification when resuming sessions or starting new turns. See [information changes](docs/modules/information-change/README.md).
 
-The plugin supplies the existing tools and rules, remembers a bounded set of
-recent source references, and checks them when work resumes or a new user turn
-starts. Changed sources are reread in the original task; checks require no model
-call and do not rescan the corpus. Full and fragment reads include explicit
-clarification locations, so a current fragment cannot silently hide a correction
-elsewhere in its source. See [information changes](docs/modules/information-change/README.md).
-
-An opt-in Windows organization executor can continue organizing saved sources
-outside the foreground conversation. It requires a separately verified resource
-reservation and an explicit `OWNWARD_ORGANIZATION_PROFILE`; without it, the
-existing write behavior is unchanged. See [executor setup and limits](docs/modules/information-change/README.md#可选组织执行器).
-This path remains disabled by default pending the fast/deep feature's overall acceptance.
-
-`OWNWARD_INFORMATION_USE_PATHS=v1` opts the connector into fast/deep retrieval
-instructions. The existing agent chooses within its task; no extra
-classifier call is added. Quick retrieval carries valid sources and accumulated
-usage into deeper work when needed. The connector exposes `ownward_organize` for
-sources required by the foreground task: it claims the pending work and returns
-the materials for the caller to organize and submit; no background executor is
-required. Remove the variable and reconnect to restore the original instructions;
-saved data and completed organization are retained. See the [integration contract](docs/modules/information-use/README.md#可选快速取用与接续).
-
-Local use needs no connection file. To select a remote information system, run
-`bin/ownward.exe codex-configure --connection connection.json` from the release
-directory, then reopen Codex. The file supplies public trust information only;
-the existing connector handles authorization. Run `codex-configure` without
-options to return to local use. Source references remain independent of location.
-
-### Connect from another location
-
-Install the Windows release on a user-controlled, reachable host. Run the installation
-command with that host's administrator authorization; network ingress remains a
-deployment responsibility. Installation reports local readiness, not Internet reachability.
-
-```sh
-ownward.exe service-install --data-dir <service-dir> --endpoint https://ownward.example:8443 --listen :8443 --output source.json
-ownward.exe service-invite --data-dir <service-dir> --output connection.json
-```
-
-On the agent's host, configure the MCP stdio command as
-`ownward.exe connect --connection connection.json`. Only the connector binary is
-needed there. For the first management connection, run
-`ownward.exe service-approve --data-dir <service-dir>` on the service host, compare
-the marker displayed on the requesting host, then approve with
-`--id <request-id> --marker <marker> --approve`. Subsequent connections and decisions
-use the trusted agent host's `ownward_connect` tool and MCP confirmation form.
-Connection files contain public trust information, never credentials; deliver them
-through a channel the user controls.
-
-To move, install the same release at an empty destination with
-`service-install --data-dir <new-dir> --endpoint <new-https-address> --receive-from source.json --output destination.json`.
-The trusted agent host's `ownward_migrate` tool accepts that destination descriptor
-and handles confirmation, transfer and continuation. It preserves assets, grants,
-valid organization results and unfinished operations without model calls. The old
-service permanently stops serving data before the destination activates. If a device
-missed the location handoff, retain its original `--connection` file and add
-`--location destination.json`; its existing identity and permissions remain intact.
-
-The OS service restarts after failure; rerunning the identical installation command
-resumes a partial installation. `service-recover --data-dir <service-dir>` restores
-the protected local management entry. See [access and migration](docs/modules/access/README.md)
-for interruption, cancellation and cleanup guarantees.
+Optional host-side extensions:
+- `OWNWARD_INFORMATION_USE_PATHS=v1`: adds fast/deep retrieval continuation guidance (`ownward_organize`) to the Codex connector; see [information-use integration](docs/modules/information-use/README.md#可选快速取用与接续).
+- `OWNWARD_ORGANIZATION_PROFILE=<abs-path-to-profile.json>`: opts the Windows Codex connector into a resource-bounded background Codex App Server semantic executor; without it, core writes, reads, lexical search, and local short-text vectors work standalone with zero external model calls. See [optional organization executor](docs/modules/information-change/README.md#可选组织执行器).
 
 ## Verify
 
 ```sh
+go run ./cmd/ownward-composition verify
 gofmt -l $(git ls-files '*.go')
+go mod verify
 go vet ./...
 go test ./...
 go build ./...
@@ -258,14 +151,24 @@ python benchmarks/acceptance/suite/run.py check
 python benchmarks/acceptance/suite/run.py self-check
 ```
 
-To verify production-scale storage against a release bundle built with `--version COMMIT_SHA` under [Build](#build), pass its sealed executable inside `dist/ownward-<os>-<arch>/` (`bin/ownward.exe` on Windows, `bin/ownward` on Linux/macOS):
+To verify `20,000`-asset production storage and full process-tree delivery resource gates against a release bundle built with `--version <40-hex-commit-sha>` in an isolated directory:
 
 ```sh
-go run ./cmd/ownward-production-storage --binary dist/ownward-<os>-<arch>/bin/ownward --candidate COMMIT_SHA --workspace .tmp/production-storage --output production-storage-report.json
+go run ./cmd/ownward-production-storage \
+  --binary <release-dir>/bin/ownward \
+  --candidate <40-hex-commit-sha> \
+  --workspace <empty-temp-dir>/prod-storage \
+  --output <empty-temp-dir>/production-storage-report.json
+
+python benchmarks/acceptance/suite/adapters/product_resource/verify.py \
+  --package <release-dir> \
+  --candidate <40-hex-commit-sha> \
+  --production-storage-report <empty-temp-dir>/production-storage-report.json \
+  --workspace <empty-temp-dir>/resource-ws \
+  --evidence-dir <empty-temp-dir>/resource-evidence \
+  --output <empty-temp-dir>/delivery-resource-report.json
 ```
 
-Optional Codex settings for repository development are documented in [the development configuration](.codex/README.md).
-
-The [Ownward Acceptance Suite v1](benchmarks/acceptance/suite/README.md) binds one core-frontier optimization loop and exactly three evidence layers to the same release candidate: a deterministic core baseline, the fixed Ownward product dataset, and the pinned official cleaned LongMemEval-S benchmark. Historical harnesses are not independent completion gates.
+Optional Codex workspace development settings are documented in [the development configuration](.codex/README.md). The [Ownward Acceptance Suite v1](benchmarks/acceptance/suite/README.md) defines the core-frontier loop and three formal evidence layers.
 
 See [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), and the [Apache 2.0 license](LICENSE).
