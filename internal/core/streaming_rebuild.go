@@ -347,11 +347,9 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 			doc.Close()
 		}
 	}()
-	orgSnapshot := ""
 	if old != "" {
 		v, e := s.Store.CurrentOrganization(ctx, old, m.ID)
 		if e == nil {
-			orgSnapshot = v.Snapshot
 			r, e = s.Store.RecordHeader(ctx, v)
 			if e != nil {
 				return e
@@ -377,16 +375,9 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 		}
 	}
 
-	// Only assets eligible under the canonical representation rule may consume
-	// precomputed_vectors or invoke embedding (long pending assets wait for semantic work).
+	// Only assets eligible under the canonical representation rule may invoke
+	// embedding (long pending assets wait for semantic work).
 	eligible := r.HasSemanticResult() || m.ContentBytes <= MaxRawEmbeddingBytes
-	if eligible && len(r.Embedding) == 0 {
-		if payloadDigest, dErr := s.Store.PayloadDigest(ctx, m.ID, m.Revision); dErr == nil && payloadDigest != "" {
-			if vec, ok, lErr := s.Store.LookupPrecomputedVector(ctx, m.ID, m.Revision, payloadDigest, orgSnapshot, targetSpace); lErr == nil && ok {
-				r.Embedding = vec
-			}
-		}
-	}
 
 	if eligible && len(r.Embedding) == 0 {
 		rawShort := ""

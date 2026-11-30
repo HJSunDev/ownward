@@ -205,7 +205,7 @@ func (s *Store) EnsureAssetLexical(ctx context.Context, assetID string, revision
 	var payloadID string
 	if err := s.view(ctx, func(q queryer) error {
 		var forgotten bool
-		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", assetID).Scan(&forgotten); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", assetID).Scan(&forgotten); e != nil {
 			return e
 		}
 		if forgotten {
@@ -236,7 +236,7 @@ func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, 
 				return e
 			}
 			var forgotten bool
-			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", id).Scan(&forgotten); e != nil {
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", id).Scan(&forgotten); e != nil {
 				return e
 			}
 			if forgotten {
@@ -446,7 +446,7 @@ func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, 
 				return e
 			}
 			var forgotten bool
-			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", id).Scan(&forgotten); e != nil {
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", id).Scan(&forgotten); e != nil {
 				return e
 			}
 			if forgotten {

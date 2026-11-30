@@ -11,7 +11,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -37,9 +36,7 @@ func newStreamReplayFixture(t *testing.T, vectors ...contract.VectorCapability) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	digest := strings.Repeat("a", 64)
-	principal := contract.Principal{ID: "review", Revision: 1, CredentialDigest: digest, Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}}
-	if err = store.PublishAccess(ctx, boundedstore.AccessHeader{System: "review-system", Revision: 1}, 0, []contract.Principal{principal}); err != nil {
+	if err = store.PublishAccess(ctx, boundedstore.AccessHeader{System: "review-system", Revision: 1}, 0); err != nil {
 		t.Fatal(err)
 	}
 	service := &core.StreamingAssets{Store: store, Budget: budget, Scratch: root, DiskBytes: 32 * resourcebudget.MiB}
@@ -47,9 +44,7 @@ func newStreamReplayFixture(t *testing.T, vectors ...contract.VectorCapability) 
 		service.Embedder = vectors[0]
 	}
 	server := NewStreamingStorage(service, "round2", root, budget, 32*resourcebudget.MiB)
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		server.HTTPHandler().ServeHTTP(w, r.WithContext(contract.WithAuthenticationDigest(r.Context(), digest)))
-	}))
+	host := httptest.NewServer(server.HTTPHandler())
 	t.Cleanup(host.Close)
 	client := mcp.NewClient(&mcp.Implementation{Name: "review", Version: "2"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: host.URL, DisableStandaloneSSE: true}, nil)
@@ -150,11 +145,11 @@ func TestBatchReplayKeepsUnaffectedItemAfterOtherItemUpdated(t *testing.T) {
 	if len(recovered.Results) != 3 || recovered.Results[0].Error == "" || recovered.Results[1].Error == "" {
 		t.Fatal("all superseded items were not returned individually")
 	}
-	if err = f.store.PublishAccess(f.ctx, boundedstore.AccessHeader{System: "review-system", Revision: 2}, 1, []contract.Principal{{ID: "review", Revision: 2, CredentialDigest: strings.Repeat("a", 64)}}); err != nil {
+	if err = f.store.PublishAccess(f.ctx, boundedstore.AccessHeader{System: "review-system", Revision: 2, Stopping: true}, 1); err != nil {
 		t.Fatal(err)
 	}
 	if !f.call("ownward_create_batch", "batch", args).IsError {
-		t.Fatal("revoked authority hidden by per-item recovery")
+		t.Fatal("stopped authority hidden by per-item recovery")
 	}
 
 }

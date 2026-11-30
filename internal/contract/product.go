@@ -42,6 +42,7 @@ type UpdateInput struct {
 	OrganizationMode string
 	ID               string
 	ExpectedRevision uint64
+	KeepOriginal     bool
 	Kind             *domain.InformationKind
 	Content          *string
 	Contexts         *[]domain.Context

@@ -12,9 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The foreground caller owns the route lock and reconnect policy. Do not call
-// the background wrapper here: a queued route writer would deadlock a nested read lock.
-func (o *organizationHost) statusRequest(ctx context.Context, request *mcp.CallToolRequest, self contract.Principal, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
+func (o *organizationHost) statusRequest(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
 	var input struct {
 		ID string `json:"id"`
 	}
@@ -32,18 +30,15 @@ func (o *organizationHost) statusRequest(ctx context.Context, request *mcp.CallT
 	}
 	r, err := organizationToolCall(ctx, scope, session, "ownward_status", input)
 	if err != nil {
-		if o.host.remote != nil {
-			return nil, errRemoteUnavailable
-		}
-		return nil, err
+		return nil, errUpstreamUnavailable
 	}
-	return o.annotateStatus(ctx, r, self)
+	return o.annotateStatus(ctx, r)
 }
 
-func (o *organizationHost) statusScope(self contract.Principal) string {
+func (o *organizationHost) statusScope() string {
 	o.host.mu.Lock()
 	defer o.host.mu.Unlock()
-	return fmt.Sprintf("%s:%s:%d", o.host.system, self.ID, self.Revision)
+	return fmt.Sprintf("%s:%s:1", o.host.system, contract.LocalPrincipalV2)
 }
 
 func (o *organizationHost) executionIdentity(ctx context.Context, id string) (string, error) {
@@ -62,7 +57,6 @@ func (o *organizationHost) executionIdentity(ctx context.Context, id string) (st
 }
 
 func (o *organizationHost) blockExecution(ctx context.Context, scope, identity, reason string, lease contract.OrganizationLease) {
-	// An obsolete attempt must not label a newer source or generation blocked.
 	if _, err := o.jobs(ctx, contract.OrganizationJobRequest{Action: "renew", AssetID: lease.AssetID, Lease: lease.Lease, LeaseSeconds: 60}); err != nil {
 		return
 	}
@@ -78,8 +72,7 @@ func (o *organizationHost) blockExecution(ctx context.Context, scope, identity, 
 	}
 }
 
-// Kernel completion remains authoritative; local execution limits are separate.
-func (o *organizationHost) annotateStatus(ctx context.Context, r *mcp.CallToolResult, self contract.Principal) (*mcp.CallToolResult, error) {
+func (o *organizationHost) annotateStatus(ctx context.Context, r *mcp.CallToolResult) (*mcp.CallToolResult, error) {
 	if r == nil || r.IsError {
 		return r, nil
 	}
@@ -93,7 +86,7 @@ func (o *organizationHost) annotateStatus(ctx context.Context, r *mcp.CallToolRe
 	if s.Status != "pending" || s.ExecutionIdentity == "" {
 		return r, nil
 	}
-	reason, err := o.journal.BlockReason(ctx, o.statusScope(self), s.ExecutionIdentity)
+	reason, err := o.journal.BlockReason(ctx, o.statusScope(), s.ExecutionIdentity)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, nil
 	}

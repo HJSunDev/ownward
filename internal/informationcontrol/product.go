@@ -11,7 +11,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
-// Product 是全部协议共用的授权边界；内核内部的提交沿用同一请求许可。
+// Product is the shared single-system authorization and forget-cleanup boundary.
 type Product struct {
 	kernel         contract.ProductCapability
 	control        *Control
@@ -25,6 +25,9 @@ type Product struct {
 	cleanupPaused  atomic.Bool
 }
 
+var _ contract.ProductCapability = (*Product)(nil)
+var _ contract.ForgetControl = (*Product)(nil)
+
 func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
 	p := &Product{kernel: kernel, control: control, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	go p.cleanLoop()
@@ -32,10 +35,6 @@ func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
 	return p
 }
 
-// NewProductPaused constructs a Product whose background forget/related cleanup
-// loop stays completely silent until ResumeCleanup is called (used by unadmitted
-// probing/verifying/paused runtimes so control receipts and business_write_seq
-// are never mutated before admission).
 func NewProductPaused(kernel contract.ProductCapability, control *Control) *Product {
 	p := &Product{kernel: kernel, control: control, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	p.cleanupPaused.Store(true)
@@ -43,8 +42,6 @@ func NewProductPaused(kernel contract.ProductCapability, control *Control) *Prod
 	return p
 }
 
-// ResumeCleanup activates background forget/related cleanup once the runtime is
-// admitted as the live deployment authority.
 func (p *Product) ResumeCleanup() {
 	if p == nil {
 		return
@@ -52,6 +49,7 @@ func (p *Product) ResumeCleanup() {
 	p.cleanupPaused.Store(false)
 	p.signal()
 }
+
 func authorized[T any](ctx context.Context, c *Control, permission contract.Permission, run func(context.Context) (T, error)) (T, error) {
 	var zero T
 	bound, finish, err := c.Begin(ctx, permission)
@@ -64,6 +62,7 @@ func authorized[T any](ctx context.Context, c *Control, permission contract.Perm
 	}
 	return value, runErr
 }
+
 func (p *Product) Rules(ctx context.Context) string { return p.kernel.Rules(ctx) }
 
 func (p *Product) SetRelatedCleanup(clean func() error) {
@@ -73,29 +72,6 @@ func (p *Product) SetRelatedCleanup(clean func() error) {
 	p.signal()
 }
 
-func (p *Product) RevokeDraftGrant(ctx context.Context, work contract.OwnerWork, id string) error {
-	if e := p.control.RevokeDraftGrant(ctx, work, id); e != nil {
-		return e
-	}
-	p.signal()
-	return nil
-}
-
-func (p *Product) DecideHandoff(ctx context.Context, id string, revision uint64, accept bool) (contract.Handoff, error) {
-	h, e := p.control.DecideHandoff(ctx, id, revision, accept)
-	if e == nil && h.Phase == "cancelled" {
-		p.signal()
-	}
-	return h, e
-}
-
-func (p *Product) CancelHandoff(ctx context.Context, id string) error {
-	if e := p.control.CancelHandoff(ctx, id); e != nil {
-		return e
-	}
-	p.signal()
-	return nil
-}
 func (p *Product) cleanRelated() error {
 	p.cleanupMu.RLock()
 	fn := p.relatedCleanup
@@ -130,9 +106,27 @@ func (p *Product) Read(ctx context.Context, id string) (domain.Information, erro
 	})
 }
 
+func (p *Product) ReadInformation(ctx context.Context, id string, options ...contract.ReadOptions) (contract.InformationRead, error) {
+	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) (contract.InformationRead, error) {
+		return p.kernel.ReadInformation(bound, id, options...)
+	})
+}
+
 func (p *Product) ReadEvidence(ctx context.Context, id string) (domain.Evidence, error) {
 	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) (domain.Evidence, error) {
 		return p.kernel.ReadEvidence(bound, id)
+	})
+}
+
+func (p *Product) ReadEvidenceWithBasis(ctx context.Context, id string) (contract.EvidenceRead, error) {
+	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) (contract.EvidenceRead, error) {
+		return p.kernel.ReadEvidenceWithBasis(bound, id)
+	})
+}
+
+func (p *Product) CheckInformation(ctx context.Context, bases []string) ([]contract.InformationCheck, error) {
+	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) ([]contract.InformationCheck, error) {
+		return p.kernel.CheckInformation(bound, bases)
 	})
 }
 
@@ -181,16 +175,21 @@ func (p *Product) SubmitSemanticBatch(ctx context.Context, input []semantics.Sub
 func (p *Product) Organization(string) (contract.OrganizationState, error) {
 	return contract.OrganizationState{}, errors.New("状态查询需要认证上下文")
 }
+
 func (p *Product) OrganizationFor(ctx context.Context, id string) (contract.OrganizationState, error) {
-	return authorized(ctx, p.control, contract.ReadPermission, func(context.Context) (contract.OrganizationState, error) { return p.kernel.Organization(id) })
-}
-func (p *Product) SemanticStatus() map[string]int { return nil }
-func (p *Product) Principals(ctx context.Context) ([]contract.Principal, error) {
-	return p.control.Principals(ctx)
+	return authorized(ctx, p.control, contract.ReadPermission, func(context.Context) (contract.OrganizationState, error) {
+		return p.kernel.Organization(id)
+	})
 }
 
-func (p *Product) VisitPrincipals(ctx context.Context, visit func(contract.Principal) error) error {
-	return p.control.VisitPrincipals(ctx, visit)
+func (p *Product) SemanticStatus() map[string]int {
+	out, err := authorized(context.Background(), p.control, contract.ReadPermission, func(context.Context) (map[string]int, error) {
+		return p.kernel.SemanticStatus(), nil
+	})
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 func (p *Product) ManagementAuthorization(ctx context.Context) (func() error, error) {

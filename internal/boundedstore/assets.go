@@ -2,11 +2,16 @@ package boundedstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -91,7 +96,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				}
 				seen[m.ID] = true
 				var forgotten bool
-				if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", m.ID).Scan(&forgotten); err != nil {
+				if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", m.ID).Scan(&forgotten); err != nil {
 					return err
 				}
 				if forgotten {
@@ -173,14 +178,8 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget) VALUES(?,?,'',0)`, m.ID, m.Revision); err != nil {
 					return err
 				}
-				kind := "updated"
-				if v.ExpectedRevision == 0 {
-					kind = "created"
-				}
-				if v.KeepOriginal {
-					kind = "revised"
-				}
-				if err = recordOwnerEvent(ctx, tx, kind, m.ID, m.Revision, receipt.Operation.ID, "completed"); err != nil {
+				if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor)
+ SELECT DISTINCT target,0,'',0,0 FROM explicit_links WHERE payload IN (?,?) AND qualifies=1 AND target<>?`, oldPayload, v.Payload.ID, m.ID); err != nil {
 					return err
 				}
 			}
@@ -361,11 +360,17 @@ type assetCursor struct {
 }
 
 type chunkReader struct {
-	ctx     context.Context
-	rows    *sql.Rows
-	current []byte
-	release func()
-	closed  bool
+	ctx             context.Context
+	rows            *sql.Rows
+	current         []byte
+	release         func()
+	closed          bool
+	verifyIntegrity bool
+	nextOrd         int
+	seenBytes       int64
+	expectedBytes   int64
+	expectedDigest  string
+	hasher          hash.Hash
 }
 
 func (r *chunkReader) Read(p []byte) (int, error) {
@@ -386,11 +391,36 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 			if err != nil {
 				return 0, err
 			}
+			if r.verifyIntegrity {
+				if r.seenBytes != r.expectedBytes {
+					return 0, fmt.Errorf("%w: 原文分块长度不一致（已读 %dB，预期 %dB）", io.ErrUnexpectedEOF, r.seenBytes, r.expectedBytes)
+				}
+				if r.hasher != nil && len(r.expectedDigest) == 64 && !strings.EqualFold(hex.EncodeToString(r.hasher.Sum(nil)), r.expectedDigest) {
+					return 0, fmt.Errorf("%w: 原文分块摘要与已提交权威记录不一致", io.ErrUnexpectedEOF)
+				}
+			}
 			return 0, io.EOF
 		}
-		if err := r.rows.Scan(&r.current); err != nil {
-			r.Close()
-			return 0, err
+		if r.verifyIntegrity {
+			var ord int
+			if err := r.rows.Scan(&ord, &r.current); err != nil {
+				r.Close()
+				return 0, err
+			}
+			if ord != r.nextOrd {
+				r.Close()
+				return 0, fmt.Errorf("%w: 原文分块序号缺失（预期 %d，实际 %d）", io.ErrUnexpectedEOF, r.nextOrd, ord)
+			}
+			r.nextOrd++
+			r.seenBytes += int64(len(r.current))
+			if r.hasher != nil {
+				_, _ = r.hasher.Write(r.current)
+			}
+		} else {
+			if err := r.rows.Scan(&r.current); err != nil {
+				r.Close()
+				return 0, err
+			}
 		}
 	}
 	n := copy(p, r.current)
@@ -419,8 +449,13 @@ func (s *Store) openPart(ctx context.Context, id string, revision uint64, part i
 		return nil, err
 	}
 	finish := func() { release(); budgetDone() }
-	var payload string
-	err = tx.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND deleted=0 AND (?=0 OR revision=?)", id, revision, revision).Scan(&payload)
+	var payload, digest string
+	var expectedBytes int64
+	err = tx.QueryRowContext(ctx, `SELECT a.payload,
+ CASE WHEN ?=0 THEN p.content_bytes ELSE p.details_bytes END,
+ CASE WHEN ?=0 THEN p.digest ELSE '' END
+ FROM live_assets a JOIN payloads p ON p.id=a.payload
+ WHERE a.id=? AND a.deleted=0 AND (?=0 OR a.revision=?)`, part, part, id, revision, revision).Scan(&payload, &expectedBytes, &digest)
 	if err != nil {
 		finish()
 		if errors.Is(err, sql.ErrNoRows) {
@@ -428,12 +463,25 @@ func (s *Store) openPart(ctx context.Context, id string, revision uint64, part i
 		}
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT bytes FROM content_chunks WHERE payload=? AND part=? ORDER BY ordinal", payload, part)
+	rows, err := tx.QueryContext(ctx, "SELECT ordinal, bytes FROM content_chunks WHERE payload=? AND part=? ORDER BY ordinal", payload, part)
 	if err != nil {
 		finish()
 		return nil, err
 	}
-	return &chunkReader{ctx: ctx, rows: rows, release: finish}, nil
+	digest = strings.TrimSpace(digest)
+	var h hash.Hash
+	if part == 0 && len(digest) == 64 {
+		h = sha256.New()
+	}
+	return &chunkReader{
+		ctx:             ctx,
+		rows:            rows,
+		release:         finish,
+		verifyIntegrity: true,
+		expectedBytes:   expectedBytes,
+		expectedDigest:  digest,
+		hasher:          h,
+	}, nil
 }
 func (s *Store) OpenContent(ctx context.Context, id string, revision uint64) (io.ReadCloser, error) {
 	return s.openPart(ctx, id, revision, 0)

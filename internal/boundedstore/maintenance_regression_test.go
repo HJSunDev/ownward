@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -273,45 +272,58 @@ func TestMaintenanceForgetRemovesPackedVectorMaterial(t *testing.T) {
 }
 
 func TestMaintenanceAuthenticatedSnapshotRestore(t *testing.T) {
-	s := retrievalStore(t)
 	ctx := context.Background()
-	principal := contract.Principal{ID: "review-owner", Revision: 1, CredentialDigest: strings.Repeat("b", 64), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission, contract.ManagePermission}}
-	if e := s.PublishAccess(ctx, AccessHeader{System: "review-system", Revision: 1}, 0, []contract.Principal{principal}); e != nil {
+	srcRoot := t.TempDir()
+	o := deploymentOptions()
+	o.Initialize = func(ctx context.Context, s *Store, _ string) error {
+		_, err := s.OpenControlAuthority(ctx, contract.ControlState{
+			Schema:                 contract.ControlStateSchema,
+			Revision:               1,
+			ActiveComposition:      "comp",
+			ActiveKernelGeneration: "kern",
+		})
+		return err
+	}
+	s, e := OpenDeployment(ctx, srcRoot, o)
+	if e != nil {
 		t.Fatal(e)
 	}
+	defer s.Close()
 	putRetrievalAsset(t, s, domain.Information{ID: "a", Revision: 1, Content: "restore retained source"})
-	authenticated, e := s.BeginAccess(contract.WithAuthenticationDigest(ctx, principal.CredentialDigest), principal.CredentialDigest, contract.ManagePermission)
+	origInst, e := s.InstanceID(ctx)
+	if e != nil || origInst == "" {
+		t.Fatalf("read original instance_id: %v %q", e, origInst)
+	}
+	origCS := (&ControlAuthority{s}).ReadControl()
+	authenticated, e := s.BeginAccess(ctx, "", contract.ManagePermission)
 	if e != nil {
 		t.Fatal(e)
 	}
-	snapshot, e := s.Snapshot(authenticated)
+	archivePath := filepath.Join(t.TempDir(), "backup.zip")
+	if e := s.ExportArchive(authenticated, archivePath); e != nil {
+		t.Fatalf("ExportArchive failed: %v", e)
+	}
+	dstRoot := filepath.Join(t.TempDir(), "restored-deploy")
+	b, _ := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+	restoredCS, e := RestoreArchive(ctx, archivePath, dstRoot, Options{Budget: b})
+	if e != nil {
+		t.Fatalf("RestoreArchive failed: %v", e)
+	}
+	if restoredCS.ConfirmSecret == "" || restoredCS.ConfirmSecret == origCS.ConfirmSecret {
+		t.Fatal("confirm_secret was not rotated on restore")
+	}
+	restored, e := OpenDeployment(ctx, dstRoot, DeploymentOptions{Options: Options{Budget: b}})
 	if e != nil {
 		t.Fatal(e)
 	}
-	restoreCtx, cancel := context.WithTimeout(authenticated, 10*time.Second)
-	defer cancel()
-	b, _ := resourcebudget.New(16*resourcebudget.MiB, resourcebudget.MiB)
-	restored, e := s.RestoreSnapshot(restoreCtx, snapshot, filepath.Join(t.TempDir(), "authenticated.sqlite"), Options{Budget: b})
-	if restored != nil {
-		restored.Close()
+	defer restored.Close()
+	if got := readTest(t, restored, "a"); got != "restore retained source" {
+		t.Fatal("restored source mismatch", got)
 	}
-	t.Logf("authenticated_restore_error=%v is_access_error=%v", e, errors.Is(e, ErrAccess))
-	if e != nil {
-		t.Errorf("valid source manager could not complete restore: %v", e)
+	newInst, e := restored.InstanceID(ctx)
+	if e != nil || newInst == "" || newInst == origInst {
+		t.Fatalf("instance_id was not rotated on restore: old=%q new=%q err=%v", origInst, newInst, e)
 	}
-	controlBudget, _ := resourcebudget.New(16*resourcebudget.MiB, resourcebudget.MiB)
-	control, e := s.RestoreSnapshot(ctx, snapshot, filepath.Join(t.TempDir(), "trusted-control.sqlite"), Options{Budget: controlBudget})
-	if e != nil {
-		t.Fatal("trusted-context control also failed", e)
-	}
-	defer control.Close()
-	if got := readTest(t, control, "a"); got != "restore retained source" {
-		t.Fatal("control source mismatch")
-	}
-	if _, e = control.BeginAccess(ctx, principal.CredentialDigest, contract.ReadPermission); !errors.Is(e, ErrAccess) {
-		t.Fatal("old credential must stay invalid", e)
-	}
-	t.Log("same snapshot succeeds via trusted context and old credentials remain invalid")
 }
 
 func TestMaintenanceRejectedOrganizationGetsReclaimed(t *testing.T) {
@@ -365,35 +377,43 @@ func TestMaintenanceRejectedOrganizationGetsReclaimed(t *testing.T) {
 }
 
 func TestMaintenanceRestoreStagedForgetKeepsLexicalStatistics(t *testing.T) {
-	s := retrievalStore(t)
 	ctx := context.Background()
-	if e := s.PublishAccess(ctx, AccessHeader{System: "staged-forget-system", Revision: 1}, 0, nil); e != nil {
+	srcRoot := t.TempDir()
+	o := deploymentOptions()
+	o.Initialize = func(ctx context.Context, s *Store, _ string) error {
+		_, err := s.OpenControlAuthority(ctx, contract.ControlState{
+			Schema:                 contract.ControlStateSchema,
+			Revision:               1,
+			ActiveComposition:      "comp",
+			ActiveKernelGeneration: "kern",
+		})
+		return err
+	}
+	s, e := OpenDeployment(ctx, srcRoot, o)
+	if e != nil {
 		t.Fatal(e)
 	}
+	defer s.Close()
 	for _, id := range []string{"a", "b"} {
 		putRetrievalAsset(t, s, domain.Information{ID: id, Revision: 1, Content: "source " + id})
 	}
 	if e := s.StageForget(ctx, "staged-then-committed", []ForgetTarget{{"a", 1}}); e != nil {
 		t.Fatal(e)
 	}
-	snapshot, e := s.Snapshot(ctx)
-	if e != nil {
-		t.Fatal(e)
-	}
-	raw, e := os.ReadFile(snapshot.Path)
-	if e != nil {
-		t.Fatal(e)
-	}
-	external := filepath.Join(t.TempDir(), "old-staged.sqlite")
-	if e = os.WriteFile(external, raw, 0600); e != nil {
+	archivePath := filepath.Join(t.TempDir(), "staged-forget.zip")
+	if e := s.ExportArchive(ctx, archivePath); e != nil {
 		t.Fatal(e)
 	}
 	if e = s.CommitForget(ctx, "staged-then-committed"); e != nil {
 		t.Fatal(e)
 	}
 	drainTest(t, s)
-	b, _ := resourcebudget.New(16*resourcebudget.MiB, resourcebudget.MiB)
-	restored, e := s.RestoreSnapshot(ctx, StorageSnapshot{Path: external, SHA256: snapshot.SHA256}, filepath.Join(t.TempDir(), "restored.sqlite"), Options{Budget: b})
+	b, _ := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+	dstRoot := filepath.Join(t.TempDir(), "restored-deploy")
+	if _, e := RestoreArchive(ctx, archivePath, dstRoot, Options{Budget: b}); e != nil {
+		t.Fatal(e)
+	}
+	restored, e := OpenDeployment(ctx, dstRoot, DeploymentOptions{Options: Options{Budget: b}})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -403,7 +423,7 @@ func TestMaintenanceRestoreStagedForgetKeepsLexicalStatistics(t *testing.T) {
 	terms := countTest(t, restored, "SELECT terms FROM lexical_stats")
 	actualTerms := countTest(t, restored, "SELECT coalesce(sum(d.length),0) FROM lexical_documents d JOIN live_assets a ON a.payload=d.payload")
 	t.Logf("restored_live_assets=%d lexical_documents_stat=%d actual_terms=%d terms_stat=%d", live, stats, actualTerms, terms)
-	if live != 1 || stats != live || terms != actualTerms {
-		t.Error("restoring a snapshot with staged forget targets corrupts retrieval corpus statistics")
+	if live != 2 || stats != live || terms != actualTerms {
+		t.Error("restoring an archive with uncommitted proposed forget targets corrupted retrieval corpus statistics")
 	}
 }

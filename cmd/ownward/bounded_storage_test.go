@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,10 +15,8 @@ import (
 	"github.com/HJSunDev/ownward/internal/adapter/mcpserver"
 	"github.com/HJSunDev/ownward/internal/assembly"
 	"github.com/HJSunDev/ownward/internal/boundedstore"
-	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -49,15 +45,11 @@ func TestBoundedStorageProcess(t *testing.T) {
 			_, err = r.Streaming().Embedder.EmbedQuery(ctx, "预热本地向量能力")
 			check(err)
 		}
-		credential, err := r.UserControl().InitializeOwner("resource fixture")
-		check(err)
 		server := productServer(r)
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		check(err)
 		mux := http.NewServeMux()
-		mux.Handle("/capabilities", http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-			server.HTTPHandler().ServeHTTP(w, request.WithContext(informationcontrol.Authenticate(request.Context(), credential)))
-		}))
+		mux.Handle("/capabilities", server.HTTPHandler())
 		h := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go h.Serve(listener)
 		defer h.Close()
@@ -72,8 +64,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 		store, err := boundedstore.Open(ctx, filepath.Join(dir, "ownward.sqlite"), boundedstore.Options{Budget: budget})
 		check(err)
 		defer store.Close()
-		hash := sha256.Sum256([]byte("bounded-local-acceptance"))
-		check(store.PublishAccess(ctx, boundedstore.AccessHeader{System: "bounded-system", Revision: 1}, 0, []contract.Principal{{ID: "bounded-principal", Revision: 1, CredentialDigest: hex.EncodeToString(hash[:]), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}}}))
+		check(store.PublishAccess(ctx, boundedstore.AccessHeader{System: "bounded-system", Revision: 1}, 0))
 		model, err := embedding.OpenManaged(os.Getenv("OWNWARD_BOUND_BUNDLE"))
 		check(err)
 		defer model.Close()
@@ -83,9 +74,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 		}
 		server := mcpserver.NewStreamingStorage(product, "unit-one", dir, budget, 256*resourcebudget.MiB)
 		mux := http.NewServeMux()
-		mux.Handle("/capabilities", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			server.HTTPHandler().ServeHTTP(w, r.WithContext(informationcontrol.Authenticate(r.Context(), r.Header.Get("X-Ownward-Principal"))))
-		}))
+		mux.Handle("/capabilities", server.HTTPHandler())
 		mux.HandleFunc("/vectors", func(w http.ResponseWriter, r *http.Request) {
 			for _, query := range []string{"Which source explains the project conditions?", strings.Repeat("reason ", 450)} {
 				if _, err := model.EmbedQuery(r.Context(), query); err != nil {
@@ -116,7 +105,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 	if role != "connector" {
 		t.Fatal("unknown process role")
 	}
-	transport := &connectorTransport{base: boundedTestAuth{}}
+	transport := &connectorTransport{base: http.DefaultTransport}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-connector", Version: "unit-one"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: os.Getenv("OWNWARD_BOUND_ENDPOINT") + "/capabilities", HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true}, nil)
 	check(err)
@@ -141,12 +130,4 @@ func TestBoundedStorageProcess(t *testing.T) {
 		})
 	}
 	check(runConnectorIO(ctx, proxy, scope, os.Stdin, os.Stdout))
-}
-
-type boundedTestAuth struct{}
-
-func (boundedTestAuth) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Header.Set("X-Ownward-Principal", "bounded-local-acceptance")
-	return http.DefaultTransport.RoundTrip(r)
 }

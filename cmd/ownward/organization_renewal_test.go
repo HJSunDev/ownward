@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -34,24 +32,18 @@ func TestOrganizationRenewalRunsDuringSlowWork(t *testing.T) {
 		return nil, struct{}{}, nil
 	})
 	endpoint := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	var location contract.Location
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/remote/identity" {
-			json.NewEncoder(w).Encode(remoteIdentity{Location: location})
-			return
-		}
-		endpoint.ServeHTTP(w, r)
-	}))
+	api := httptest.NewServer(endpoint)
 	defer api.Close()
-	location = contract.Location{SystemID: "fixture", ServiceID: "service", Endpoint: api.URL}
 	session, e := mcp.NewClient(&mcp.Implementation{Name: "review"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: api.URL, DisableStandaloneSSE: true, MaxRetries: 1}, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer func() { session.Close() }()
-	h := &hostConnector{system: "fixture", descriptor: &sharedMCPDescriptor{Endpoint: api.URL}, remote: &remoteConnection{Client: &http.Client{Transport: http.DefaultTransport}, Material: connectionMaterial{Location: location}}}
+	defer func() { _ = session.Close() }()
+	h := &hostConnector{system: "fixture", descriptor: &sharedMCPDescriptor{Endpoint: api.URL}}
 	run := func(c context.Context, name string) (*mcp.CallToolResult, error) {
-		return h.remoteOrganizationCall(c, &session, name, struct{}{})
+		h.routeMu.RLock()
+		defer h.routeMu.RUnlock()
+		return organizationToolCall(c, nil, session, name, struct{}{})
 	}
 	workDone := make(chan error, 1)
 	go func() {
@@ -91,6 +83,6 @@ func TestOrganizationRenewalRunsDuringSlowWork(t *testing.T) {
 	}
 	t.Logf("renewal reached service before work release=%d; returned within 650ms=%v; 300ms-deadline result=%v", callsBeforeRelease, returned, renewErr)
 	if callsBeforeRelease != 1 || renewErr != nil {
-		t.Error("slow remote work blocks concurrent renewal behind route refresh write lock")
+		t.Error("slow work blocked concurrent renewal")
 	}
 }

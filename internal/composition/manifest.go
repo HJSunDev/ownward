@@ -68,7 +68,7 @@ type contractKey struct {
 
 var roles = map[string]roleSpec{
 	"authority-substrate": {
-		contracts: []contractKey{{contract.AssetAuthorityContract, 2}, {contract.ControlStateContract, 1}, {contract.OwnerWorkContract, 1}},
+		contracts: []contractKey{{contract.AssetAuthorityContract, 2}, {contract.ControlStateContract, 1}},
 	},
 	"semantic": {
 		contracts: []contractKey{{contract.SemanticCapabilityContract, 1}},
@@ -84,7 +84,7 @@ var roles = map[string]roleSpec{
 		dependencies: []string{"authority-substrate", "product-rules", "semantic", "vector"},
 	},
 	"access": {
-		contracts:    []contractKey{{contract.AccessAdapterContract, 2}, {contract.OwnerViewContract, 1}},
+		contracts:    []contractKey{{contract.AccessAdapterContract, 2}},
 		dependencies: []string{"kernel", "product-rules"},
 	},
 	"assembly": {

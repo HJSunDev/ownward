@@ -14,13 +14,30 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
 func deploymentOptions() DeploymentOptions {
 	b, _ := resourcebudget.New(16*resourcebudget.MiB, resourcebudget.MiB)
 	return DeploymentOptions{Options: Options{Budget: b}}
+}
+
+func testCompatBudget(t *testing.T) *resourcebudget.Budget {
+	t.Helper()
+	b, err := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func testControlInitial(comp, kern string) contract.ControlState {
+	return contract.ControlState{
+		Schema:                 contract.ControlStateSchema,
+		Revision:               1,
+		ActiveComposition:      comp,
+		ActiveKernelGeneration: kern,
+	}
 }
 
 func assertActiveMarkerFormat(t *testing.T, root, wantFormat string) {
@@ -41,11 +58,7 @@ func TestDeploymentIdentityDoesNotTakeActiveWriterLock(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "资料 #1")
 	o := deploymentOptions()
 	o.Initialize = func(ctx context.Context, s *Store, _ string) error {
-		a, err := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "composition", ActiveKernelGeneration: "kernel"})
-		if err != nil {
-			return err
-		}
-		_, err = informationcontrol.New(a).InitializeOwner("owner")
+		_, err := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "composition", ActiveKernelGeneration: "kernel"})
 		return err
 	}
 	s, err := OpenDeployment(ctx, root, o)
@@ -57,9 +70,6 @@ func TestDeploymentIdentityDoesNotTakeActiveWriterLock(t *testing.T) {
 		state, err := ReadDeploymentIdentity(ctx, root)
 		if err != nil || state.InformationControl == nil || state.InformationControl.SystemID == "" || state.ActiveComposition != "composition" {
 			t.Fatal(state, err)
-		}
-		if len(state.InformationControl.Principals) != 0 {
-			t.Fatal("identity inspection returned credentials")
 		}
 	}
 	missing := filepath.Join(t.TempDir(), "missing")
@@ -201,7 +211,7 @@ CREATE TABLE payloads(id TEXT PRIMARY KEY);
 PRAGMA wal_checkpoint(TRUNCATE);`,
 		"dev-format1-text-organizations-pk": `
 PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;
-` + schema + lexicalSchema + ownerSchema + organizationJobsSchema + `
+` + schema + lexicalSchema + organizationJobsSchema + `
 CREATE TABLE derived_reclaim(kind TEXT NOT NULL,id TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;
 CREATE TABLE generations(id TEXT PRIMARY KEY, space TEXT NOT NULL, state TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE derived_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL, epoch INTEGER NOT NULL);
@@ -623,16 +633,24 @@ func TestNativeRecoveryAtProductionBudgetAndWalReadonlyRecoveryPropagation(t *te
 	}
 
 	isolatedDst := filepath.Join(d, "isolated-dst")
-	if _, err := CopyQuiescentStore(ctx, prodSrcDir, isolatedDst, prodBudget, true); err != nil {
-		t.Fatalf("CopyQuiescentStore native isolated recovery failed at 20 MiB budget: %v", err)
+	if err := os.MkdirAll(isolatedDst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"", "-journal"} {
+		if err := copyRegularFile(ctx, prodDB+ext, filepath.Join(isolatedDst, "ownward.sqlite"+ext)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := recoverCopiedSQLiteWAL(ctx, filepath.Join(isolatedDst, "ownward.sqlite")); err != nil {
+		t.Fatalf("isolated copy recovery failed at 20 MiB budget: %v", err)
 	}
 	if prodBudget.Used() != 0 {
-		t.Fatalf("expected 0 budget retained after CopyQuiescentStore, got %d", prodBudget.Used())
+		t.Fatalf("expected 0 budget retained after isolated recovery, got %d", prodBudget.Used())
 	}
 	srcMainAfter, _ := os.ReadFile(prodDB)
 	srcJrnlAfter, _ := os.ReadFile(prodDB + "-journal")
 	if !bytes.Equal(srcMainBefore, srcMainAfter) || !bytes.Equal(srcJrnlBefore, srcJrnlAfter) {
-		t.Fatalf("CopyQuiescentStore mutated source DB or -journal")
+		t.Fatalf("isolated copy recovery mutated source DB or -journal")
 	}
 	recovered, err := sql.Open("sqlite", filepath.ToSlash(filepath.Join(isolatedDst, "ownward.sqlite"))+"?mode=ro")
 	if err != nil {
@@ -680,7 +698,7 @@ func TestDeploymentAllowsRuntimeStartupShellAndRejectsUnknownRuntimeFile(t *test
 	if err := os.MkdirAll(rtDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"mcp-service.lock", "mcp-service.log", "service-probing.flag"} {
+	for _, name := range []string{"service.lock", "mcp-service.lock", "mcp-service.log"} {
 		if err := os.WriteFile(filepath.Join(rtDir, name), []byte("startup"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -699,6 +717,8 @@ func TestDeploymentAllowsRuntimeStartupShellAndRejectsUnknownRuntimeFile(t *test
 	}
 
 	for _, rel := range []string{
+		filepath.Join("runtime", "service-probing.flag"),
+		filepath.Join("protected", "service.json"),
 		filepath.Join("runtime", "alien.txt"),
 		filepath.Join("runtime", "stream-family-archive", "personal-note.txt"),
 		"notes.txt",

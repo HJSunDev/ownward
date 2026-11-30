@@ -1,27 +1,18 @@
 package informationcontrol_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 )
 
-func TestInformationBasisUsesCurrentPrincipalAndForgetBarrier(t *testing.T) {
-	env, c, owner, _ := setup(t)
+func TestInformationBasisReflectsForgetBarrier(t *testing.T) {
+	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
 	defer p.Close()
-	created, err := p.Create(owner, contract.CreateInput{Content: "可授权的信息"})
+	created, err := p.Create(ctx, contract.CreateInput{Content: "可核对的信息"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	reader, token, err := c.Enroll(owner, "reader")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := informationcontrol.Authenticate(context.Background(), token)
-	if err := c.SetPermissions(owner, reader.ID, []contract.Permission{contract.ReadPermission}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := p.ReadInformation(ctx, created.Information.ID)
@@ -32,25 +23,19 @@ func TestInformationBasisUsesCurrentPrincipalAndForgetBarrier(t *testing.T) {
 	if err != nil || checks[0].Status != "unchanged" {
 		t.Fatal(checks, err)
 	}
-	if err := c.SetPermissions(owner, reader.ID, nil); err != nil {
+	// Pure proposal does NOT invalidate basis yet.
+	if _, err := p.ProposeForget(ctx, contract.ForgetRequest{
+		ID:      "forget-source",
+		Targets: []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.CheckInformation(ctx, []string{r.Basis}); err == nil {
-		t.Fatal("依据绕过撤销")
+	checks, err = p.CheckInformation(ctx, []string{r.Basis})
+	if err != nil || checks[0].Status != "unchanged" {
+		t.Fatalf("pure proposal invalidated basis prematurely: %+v %v", checks, err)
 	}
-	if _, err := p.ReadInformation(ctx, created.Information.ID); err == nil {
-		t.Fatal("撤销后读取")
-	}
-	if err := c.SetPermissions(owner, reader.ID, []contract.Permission{contract.ReadPermission}); err != nil {
-		t.Fatal(err)
-	}
-	request := contract.ManagementRequest{ID: "forget-source", Operation: "forget", Targets: []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}}}
-	if _, err := p.Manage(owner, request); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Decide(owner, request.ID, true); err != nil {
-		t.Fatal(err)
-	}
+	// Approved forget immediately turns basis status to unavailable with empty SourceID!
+	_ = approveForgetForTest(t, env, p, ctx, "forget-source", []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}})
 	checks, err = p.CheckInformation(ctx, []string{r.Basis})
 	if err != nil || checks[0].Status != "unavailable" || checks[0].SourceID != "" {
 		t.Fatal(checks, err)

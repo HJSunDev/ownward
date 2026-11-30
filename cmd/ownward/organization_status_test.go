@@ -40,10 +40,10 @@ func TestOrganizationForegroundStatusAllowsPendingRouteWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer j.close()
-	if _, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:person:1','work','budget exhausted')`); err != nil {
+	if _, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:local-v2:1','work','budget exhausted')`); err != nil {
 		t.Fatal(err)
 	}
-	h := &hostConnector{system: "system", remote: &remoteConnection{}}
+	h := &hostConnector{system: "system"}
 	o := &organizationHost{host: h, journal: j, call: func(context.Context, string, any) (*mcp.CallToolResult, error) {
 		t.Error("foreground used background route wrapper")
 		return nil, errors.New("wrong wrapper")
@@ -67,7 +67,7 @@ func TestOrganizationForegroundStatusAllowsPendingRouteWriter(t *testing.T) {
 	}
 	done := make(chan reply, 1)
 	go func() {
-		r, e := o.statusRequest(ctx, request, contract.Principal{ID: "person", Revision: 1}, session)
+		r, e := o.statusRequest(ctx, request, session)
 		done <- reply{r, e}
 	}()
 	var got reply
@@ -90,7 +90,7 @@ func TestOrganizationForegroundStatusAllowsPendingRouteWriter(t *testing.T) {
 	if err = session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = o.statusRequest(ctx, request, contract.Principal{}, session); !errors.Is(err, errRemoteUnavailable) {
+	if _, err = o.statusRequest(ctx, request, session); !errors.Is(err, errUpstreamUnavailable) {
 		t.Fatalf("lost foreground reconnect signal: %v", err)
 	}
 }
@@ -102,7 +102,7 @@ func TestOrganizationBlockedStatusSurvivesRestartAndIsScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:person:3','version-one','budget exhausted')`)
+	_, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:local-v2:1','version-one','budget exhausted')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,21 +112,19 @@ func TestOrganizationBlockedStatusSurvivesRestartAndIsScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer j.close()
-	o := &organizationHost{journal: j, host: &hostConnector{system: "system"}}
 	for _, tc := range []struct {
-		name, identity, status string
-		principal              contract.Principal
-		blocked                bool
+		name, sys, identity, status string
+		blocked                     bool
 	}{
-		{"same work after restart", "version-one", "pending", contract.Principal{ID: "person", Revision: 3}, true},
-		{"other principal", "version-one", "pending", contract.Principal{ID: "other", Revision: 3}, false},
-		{"new grant", "version-one", "pending", contract.Principal{ID: "person", Revision: 4}, false},
-		{"new work", "version-two", "pending", contract.Principal{ID: "person", Revision: 3}, false},
-		{"kernel completed elsewhere", "version-one", "ready", contract.Principal{ID: "person", Revision: 3}, false},
+		{"same work after restart", "system", "version-one", "pending", true},
+		{"other system", "other-system", "version-one", "pending", false},
+		{"new work", "system", "version-two", "pending", false},
+		{"kernel completed elsewhere", "system", "version-one", "ready", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			o := &organizationHost{journal: j, host: &hostConnector{system: tc.sys}}
 			input := &mcp.CallToolResult{StructuredContent: map[string]any{"organization": contract.OrganizationState{ExecutionIdentity: tc.identity, Status: tc.status, RequiredAction: "ownward_semantic_jobs"}}}
-			r, err := o.annotateStatus(ctx, input, tc.principal)
+			r, err := o.annotateStatus(ctx, input)
 			if err != nil {
 				t.Fatal(err)
 			}

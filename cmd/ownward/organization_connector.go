@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
@@ -15,8 +17,9 @@ import (
 
 type organizationBuffer struct{ bytes.Buffer }
 
-// 后台沿用前台的可信路由和会话恢复；重试保留原领取/提交身份。
-func (h *hostConnector) remoteOrganizationCall(ctx context.Context, session **mcp.ClientSession, name string, args any) (*mcp.CallToolResult, error) {
+// localOrganizationCall preserves session recovery across local daemon restarts
+// without blocking concurrent lease renewals behind a route write lock.
+func (h *hostConnector) localOrganizationCall(ctx context.Context, session **mcp.ClientSession, name string, args any) (*mcp.CallToolResult, error) {
 	var used *mcp.ClientSession
 	run := func() (*mcp.CallToolResult, error) {
 		h.routeMu.RLock()
@@ -28,12 +31,11 @@ func (h *hostConnector) remoteOrganizationCall(ctx context.Context, session **mc
 	if err == nil || ctx.Err() != nil {
 		return result, err
 	}
-	// 正常续期不刷新路由，不排在慢 work/submit 后；恢复也不等待在途调用。
 	if !h.routeMu.TryLock() {
 		return nil, err
 	}
 	if *session == used {
-		err = h.reconnectRemote(ctx, session)
+		err = h.reconnectLocal(ctx, session)
 	} else {
 		err = nil
 	}
@@ -44,12 +46,32 @@ func (h *hostConnector) remoteOrganizationCall(ctx context.Context, session **mc
 	return run()
 }
 
-func (h *hostConnector) refreshOrganizationRoute(ctx context.Context, session **mcp.ClientSession) error {
-	if !h.routeMu.TryLock() {
-		return errRemoteUnavailable
+func (h *hostConnector) reconnectLocal(ctx context.Context, session **mcp.ClientSession) error {
+	if h.descriptor == nil || h.descriptor.Endpoint == "" {
+		return errUpstreamUnavailable
 	}
-	defer h.routeMu.Unlock()
-	return h.refreshRemote(ctx, session)
+	var base http.RoundTripper = bearerTransport{token: h.descriptor.BearerToken, base: http.DefaultTransport}
+	if h.streaming != nil {
+		t := &connectorTransport{base: base}
+		t.scope.Store(h.streaming)
+		base = t
+	}
+	httpClient := &http.Client{Transport: base, Timeout: 2 * time.Minute}
+	next, err := mcp.NewClient(&mcp.Implementation{Name: "ownward-organization-reconnect", Version: version}, nil).Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             h.descriptor.Endpoint,
+		HTTPClient:           httpClient,
+		MaxRetries:           1,
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	old := *session
+	*session = next
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
 }
 
 func (b *organizationBuffer) Write(p []byte) (int, error) {
@@ -105,7 +127,6 @@ func organizationToolCall(ctx context.Context, scope *rpcstream.Scope, session *
 	return out.Result, nil
 }
 
-// Rewrite only the optional execution mode; all source fields stream unchanged.
 func (h *hostConnector) deferOrganization(ctx context.Context, request *mcp.CallToolRequest, enabled bool) (func(), error) {
 	if !enabled || !isAssetMutation(request.Params.Name) {
 		return func() {}, nil

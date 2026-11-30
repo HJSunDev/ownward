@@ -65,17 +65,10 @@ func openTestStreamingCore(t *testing.T, vec contract.VectorCapability) (*Stream
 	if _, err := db.InitializeGeneration(ctx, vec.Space().ID); err != nil {
 		t.Fatal(err)
 	}
-	p := contract.Principal{
-		ID:               "owner-1",
-		Name:             "owner",
-		Revision:         1,
-		CredentialDigest: strings.Repeat("b", 64),
-		Permissions:      []contract.Permission{contract.ReadPermission, contract.MaintainPermission, contract.ManagePermission},
-	}
-	if err := db.PublishAccess(ctx, boundedstore.AccessHeader{System: "sys-rebuild", Revision: 1, DeletionEpoch: 1}, 0, []contract.Principal{p}); err != nil {
+	if err := db.PublishAccess(ctx, boundedstore.AccessHeader{System: "sys-rebuild", Revision: 1, DeletionEpoch: 1}, 0); err != nil {
 		t.Fatal(err)
 	}
-	authCtx, err := db.BeginAccess(contract.WithAuthenticationDigest(ctx, p.CredentialDigest), p.CredentialDigest, contract.ManagePermission)
+	authCtx, err := db.BeginAccess(ctx, "", contract.ManagePermission)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +120,7 @@ func TestStreamingRebuildConcurrentWritesAndControlPreemption(t *testing.T) {
 	var wg sync.WaitGroup
 	var concurrentCreated atomic.Int32
 	var forgetLatency time.Duration
-	writeCtx, err := db.BeginAccess(contract.WithAuthenticationDigest(context.Background(), strings.Repeat("b", 64)), strings.Repeat("b", 64), contract.MaintainPermission)
+	writeCtx, err := db.BeginAccess(context.Background(), "", contract.MaintainPermission)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +170,7 @@ func TestStreamingRebuildConcurrentWritesAndControlPreemption(t *testing.T) {
 		t.Fatalf("expected all 4 concurrent writes to succeed during online rebuild, got %d", concurrentCreated.Load())
 	}
 	// Forgotten asset must NOT be readable (using a fresh access lease post-forget).
-	freshCtx, err := db.BeginAccess(context.Background(), strings.Repeat("b", 64), contract.ReadPermission)
+	freshCtx, err := db.BeginAccess(context.Background(), "", contract.ReadPermission)
 	if err != nil {
 		t.Fatal(err)
 	}

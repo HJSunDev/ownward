@@ -102,7 +102,7 @@ func (s *StreamingAssets) readSemanticHeader(ctx context.Context, node streamjso
 		}
 		// Asset identities and generated snapshots are bounded independently of
 		// source text; reject impossible references before accumulating them.
-		if len(ref.ID) > 256 || len(ref.OrganizationSnapshot) > 68 {
+		if len(ref.ID) > 256 || len(ref.OrganizationSnapshot) > 68 || len(ref.Basis) > 2048 {
 			return false, errors.New("语义输入引用身份无效")
 		}
 		sub.InputAssets = append(sub.InputAssets, ref)

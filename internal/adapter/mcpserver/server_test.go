@@ -13,7 +13,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
-	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -77,7 +76,7 @@ func TestServerExposesUnifiedCoreOperations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 14 {
+	if len(tools.Tools) != 16 {
 		t.Fatalf("unexpected tool count: %d", len(tools.Tools))
 	}
 	toolsByName := make(map[string]*mcp.Tool, len(tools.Tools))
@@ -87,10 +86,16 @@ func TestServerExposesUnifiedCoreOperations(t *testing.T) {
 			t.Fatalf("tool %s must declare its closed-world boundary: %#v", tool.Name, tool.Annotations)
 		}
 	}
-	for _, name := range []string{"ownward_rules", "ownward_read", "ownward_evidence_search", "ownward_evidence_read", "ownward_status", "ownward_search", "ownward_navigate", "ownward_semantic_work"} {
+	for _, name := range []string{"ownward_rules", "ownward_read", "ownward_check", "ownward_evidence_search", "ownward_evidence_read", "ownward_status", "ownward_search", "ownward_navigate", "ownward_forget_status"} {
 		if tool := toolsByName[name]; tool == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
 			t.Fatalf("tool %s must be declared read-only and idempotent: %#v", name, tool)
 		}
+	}
+	if tool := toolsByName["ownward_semantic_work"]; tool == nil || tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
+		t.Fatalf("ownward_semantic_work must be declared non-read-only and idempotent: %#v", tool)
+	}
+	if tool := toolsByName["ownward_forget_request"]; tool == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
+		t.Fatalf("ownward_forget_request must be declared non-destructive and idempotent: %#v", tool)
 	}
 	semanticSchema, err := json.Marshal(toolsByName["ownward_semantic_submit"].InputSchema)
 	if err != nil {
@@ -311,67 +316,6 @@ func TestStreamableHTTPUsesTheSameCore(t *testing.T) {
 	}
 }
 
-type preAuthenticatedProduct struct {
-	product *informationcontrol.Product
-	token   string
-}
-
-func (p preAuthenticatedProduct) auth(ctx context.Context) context.Context {
-	return informationcontrol.Authenticate(ctx, p.token)
-}
-func (p preAuthenticatedProduct) Rules(ctx context.Context) string { return p.product.Rules(ctx) }
-func (p preAuthenticatedProduct) Create(ctx context.Context, in contract.CreateInput) (contract.MutationResult, error) {
-	return p.product.Create(p.auth(ctx), in)
-}
-func (p preAuthenticatedProduct) CreateBatch(ctx context.Context, in []contract.CreateInput) ([]contract.MutationBatchResult, error) {
-	return p.product.CreateBatch(p.auth(ctx), in)
-}
-func (p preAuthenticatedProduct) Read(ctx context.Context, id string) (domain.Information, error) {
-	return p.product.Read(p.auth(ctx), id)
-}
-func (p preAuthenticatedProduct) ReadInformation(ctx context.Context, id string, opt ...contract.ReadOptions) (contract.InformationRead, error) {
-	return p.product.ReadInformation(p.auth(ctx), id, opt...)
-}
-func (p preAuthenticatedProduct) SearchEvidence(ctx context.Context, in contract.EvidenceSearchInput) ([]domain.EvidenceReference, error) {
-	return p.product.SearchEvidence(p.auth(ctx), in)
-}
-func (p preAuthenticatedProduct) ReadEvidence(ctx context.Context, id string) (domain.Evidence, error) {
-	return p.product.ReadEvidence(p.auth(ctx), id)
-}
-func (p preAuthenticatedProduct) ReadEvidenceWithBasis(ctx context.Context, id string) (contract.EvidenceRead, error) {
-	return p.product.ReadEvidenceWithBasis(p.auth(ctx), id)
-}
-func (p preAuthenticatedProduct) CheckInformation(ctx context.Context, bases []string) ([]contract.InformationCheck, error) {
-	return p.product.CheckInformation(p.auth(ctx), bases)
-}
-func (p preAuthenticatedProduct) Update(ctx context.Context, in contract.UpdateInput) (contract.MutationResult, error) {
-	return p.product.Update(p.auth(ctx), in)
-}
-func (p preAuthenticatedProduct) Organization(id string) (contract.OrganizationState, error) {
-	return p.product.Organization(id)
-}
-func (p preAuthenticatedProduct) Search(ctx context.Context, in contract.SearchInput) ([]contract.SearchResult, error) {
-	return p.product.Search(p.auth(ctx), in)
-}
-func (p preAuthenticatedProduct) Navigate(ctx context.Context, start, rel []string, depth, limit int) (contract.NavigationResult, error) {
-	return p.product.Navigate(p.auth(ctx), start, rel, depth, limit)
-}
-func (p preAuthenticatedProduct) SemanticWork(ctx context.Context, limit int) ([]semantics.Work, error) {
-	return p.product.SemanticWork(p.auth(ctx), limit)
-}
-func (p preAuthenticatedProduct) SemanticWorkFor(ctx context.Context, ids []string) ([]semantics.Work, error) {
-	return p.product.SemanticWorkFor(p.auth(ctx), ids)
-}
-func (p preAuthenticatedProduct) SubmitSemantic(ctx context.Context, sub semantics.Submission) (contract.OrganizationState, error) {
-	return p.product.SubmitSemantic(p.auth(ctx), sub)
-}
-func (p preAuthenticatedProduct) SubmitSemanticBatch(ctx context.Context, subs []semantics.Submission) ([]contract.SemanticSubmissionResult, error) {
-	return p.product.SubmitSemanticBatch(p.auth(ctx), subs)
-}
-func (p preAuthenticatedProduct) SemanticStatus() map[string]int {
-	return p.product.SemanticStatus()
-}
-
 func openCollaborativeForTest(t *testing.T) contract.ProductCapability {
 	t.Helper()
 	ctx := context.Background()
@@ -405,11 +349,6 @@ func openCollaborativeForTest(t *testing.T) contract.ProductCapability {
 		t.Fatal(err)
 	}
 	c := informationcontrol.New(a)
-	token, err := c.InitializeOwner("owner")
-	if err != nil {
-		_ = store.Close()
-		t.Fatal(err)
-	}
 	kernel := &core.StreamingAssets{Store: store, Budget: budget, Scratch: scratch, DiskBytes: 256 * resourcebudget.MiB, Embedder: embedder}
 	product := informationcontrol.NewProduct(kernel, c)
 	t.Cleanup(func() {
@@ -417,5 +356,5 @@ func openCollaborativeForTest(t *testing.T) contract.ProductCapability {
 		_ = kernel.Close()
 		_ = store.Close()
 	})
-	return preAuthenticatedProduct{product: product, token: token}
+	return product
 }

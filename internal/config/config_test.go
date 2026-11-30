@@ -1,7 +1,7 @@
 package config
 
 import (
-	"github.com/HJSunDev/ownward/internal/desktop"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,13 +12,26 @@ func TestTargetPrecedenceAndDamagedBinding(t *testing.T) {
 	t.Setenv("APPDATA", root)
 	t.Setenv("XDG_CONFIG_HOME", root)
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("OWNWARD_DATA_DIR", "")
-	path, err := desktop.StatePath()
+	path, err := DesktopStatePath()
 	if err != nil {
 		t.Fatal(err)
 	}
 	bound := filepath.Join(root, "selected")
-	if err := desktop.Save(path, desktop.State{Release: "v1", Executable: filepath.Join(root, "ownward"), Binding: &desktop.Binding{System: "s1", Data: bound}}); err != nil {
+	raw, err := json.MarshalIndent(desktopState{
+		Schema:     desktopSchema,
+		Release:    "v1",
+		Executable: filepath.Join(root, "ownward"),
+		Binding:    &desktopBinding{System: "s1", Data: bound},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
 	c, err := Load("")
@@ -43,5 +56,30 @@ func TestTargetPrecedenceAndDamagedBinding(t *testing.T) {
 	}
 	if _, err = Load(explicit); err != nil {
 		t.Fatal("explicit location blocked by unrelated metadata", err)
+	}
+}
+
+func TestDefaultAccountLibraryDiscovery(t *testing.T) {
+	root := t.TempDir()
+	roaming := filepath.Join(root, "AppData", "Roaming")
+	if err := os.MkdirAll(roaming, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APPDATA", roaming)
+	t.Setenv("XDG_CONFIG_HOME", root)
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("OWNWARD_DATA_DIR", "")
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := AccountRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(account, "Library")
+	if c.DataDir != want {
+		t.Fatalf("got %q, want %q", c.DataDir, want)
 	}
 }

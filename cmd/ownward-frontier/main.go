@@ -119,21 +119,11 @@ func openFrontierRuntime(ctx context.Context, root string, vector contract.Vecto
 		return nil, err
 	}
 	control := informationcontrol.New(authority)
-	var token string
-	if control.SystemID() == "" {
-		token, err = control.InitializeOwner("frontier-owner")
-	} else {
-		token, err = control.RecoverOwner()
-	}
-	if err != nil {
-		_ = store.Close()
-		return nil, err
-	}
 	kernel := &core.StreamingAssets{Store: store, Budget: budget, Scratch: scratch, DiskBytes: 256 * resourcebudget.MiB, Embedder: vector}
 	product := informationcontrol.NewProduct(kernel, control)
 	return &frontierRuntime{
 		store: store, kernel: kernel, product: product, control: control, budget: budget,
-		ownerCtx: informationcontrol.Authenticate(ctx, token),
+		ownerCtx: ctx,
 	}, nil
 }
 

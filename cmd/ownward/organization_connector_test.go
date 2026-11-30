@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/HJSunDev/ownward/internal/adapter/localowner"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -24,7 +23,7 @@ func TestOrganizationWriteRetryKeepsOriginalMode(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"generation": 1})
 	}))
 	defer control.Close()
-	h := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: control.URL}, system: "test", profile: "test", vault: localowner.Vault{Root: t.TempDir()}, organization: &organizationHost{wake: make(chan struct{}, 1)}}
+	h := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: control.URL}, system: "test", organization: &organizationHost{wake: make(chan struct{}, 1)}}
 	t.Setenv("OWNWARD_DEFERRED_WRITE", "1")
 	server := mcp.NewServer(&mcp.Implementation{Name: "test"}, nil)
 	var modes, operations []string
@@ -96,7 +95,7 @@ func TestDeferredWriteGateIndependentOfExecutor(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"generation": 1})
 		}))
 		defer control.Close()
-		h := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: control.URL}, system: "test", profile: "test", vault: localowner.Vault{Root: t.TempDir()}}
+		h := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: control.URL}, system: "test"}
 		if executorReady {
 			h.organization = &organizationHost{wake: make(chan struct{}, 1)}
 			h.organization.ready.Store(true)

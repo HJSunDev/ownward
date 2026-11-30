@@ -85,12 +85,9 @@ func (s *Store) AssetEpoch(ctx context.Context) (uint64, error) {
 	return n, err
 }
 func (s *Store) SourceEpoch(ctx context.Context, id string) (uint64, error) {
-	c, done, err := s.reader(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer done()
 	var n uint64
-	err = c.QueryRowContext(ctx, "SELECT revision FROM source_epochs WHERE id=?", id).Scan(&n)
+	err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?), 0)", id).Scan(&n)
+	})
 	return n, err
 }

@@ -48,7 +48,7 @@ func isKnownRuntimeStartupEntry(entry os.DirEntry) bool {
 		return false
 	}
 	switch entry.Name() {
-	case "mcp-service.lock", "service.lock", "mcp-service.log", "mcp-service.probing.json", "service-probing.flag":
+	case "mcp-service.lock", "service.lock", "mcp-service.log":
 		return true
 	default:
 		return false
@@ -88,24 +88,20 @@ func isBlankDeploymentRoot(root string) (bool, error) {
 	return true, nil
 }
 
-// DeploymentOptions keeps initialization inside the closed migration write gate.
-// Initialize may only reuse local state; it must not invoke a semantic model.
 type DeploymentOptions struct {
 	Options
-	VectorSpace            string
-	Initialize             func(context.Context, *Store, string) error
-	Assess                 func(DeploymentInspection) error
-	Lease                  io.Closer // Caller already holds assets/.ownward.lock (e.g. verifying borrow).
-	AllowVerifyingTargetID string    // Opens stores/<id> directly during UpgradePhaseVerifying while assets/manifest.json stays upgrading-v1.
-	checkpoint             func(string) error
+	VectorSpace  string
+	DataContract *DataContract
+	Initialize   func(context.Context, *Store, string) error
+	Assess       func(DeploymentInspection) error
+	Lease        io.Closer
+	checkpoint   func(string) error
 }
 
 type borrowedLock struct{}
 
 func (borrowedLock) Close() error { return nil }
 
-// ReplaceFileDurable atomically and durably replaces to with from without
-// unlinking to beforehand (using MoveFileExW on Windows and rename+dirsync elsewhere).
 func ReplaceFileDurable(from, to string) error {
 	return replaceDurable(from, to)
 }
@@ -113,6 +109,9 @@ func ReplaceFileDurable(from, to string) error {
 func writeDurableJSON(path string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".storage-*.tmp")
@@ -179,31 +178,36 @@ func sourceDigest(ctx context.Context, path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// OpenDeployment holds the legacy lock from source isolation until the last
-// SQLite connection closes. A target is never returned before activation.
 func OpenDeployment(ctx context.Context, root string, options DeploymentOptions) (*Store, error) {
 	if !filepath.IsAbs(root) || options.Budget == nil {
 		return nil, errors.New("缺少绝对资料目录或共享预算")
 	}
 	root = filepath.Clean(root)
+	if blocked, reason, bErr := checkLegacyBlockingArtifacts(root); bErr != nil {
+		return nil, bErr
+	} else if blocked {
+		return nil, errors.New(reason)
+	}
+
 	borrowedOuter := options.Lease != nil
-	if !borrowedOuter && options.AllowVerifyingTargetID == "" {
+	if !borrowedOuter {
 		if _, sErr := os.Lstat(filepath.Join(root, "storage.json")); errors.Is(sErr, os.ErrNotExist) {
 			if _, iErr := os.Lstat(filepath.Join(root, ".init.json")); errors.Is(iErr, os.ErrNotExist) {
 				if _, rErr := os.Lstat(filepath.Join(root, "restore.json")); errors.Is(rErr, os.ErrNotExist) {
-					if _, uErr := os.Lstat(filepath.Join(root, "upgrade.json")); errors.Is(uErr, os.ErrNotExist) {
+					if _, mErr := os.Lstat(filepath.Join(root, "migrate.json")); errors.Is(mErr, os.ErrNotExist) {
 						blank, bErr := isBlankDeploymentRoot(root)
 						if bErr != nil {
 							return nil, bErr
 						}
 						if !blank {
-							return nil, errors.New("资料目录非空但缺少首版活动存储指针，拒绝作为新库打开或隐式迁移")
+							return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开或隐式迁移")
 						}
 					}
 				}
 			}
 		}
 	}
+
 	assets := filepath.Join(root, "assets")
 	if err := os.MkdirAll(assets, 0700); err != nil {
 		return nil, err
@@ -224,54 +228,16 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			lock.Close()
 		}
 	}()
+
 	if _, e := os.Lstat(filepath.Join(root, "restore.json")); e == nil {
 		return nil, errors.New("备份恢复尚未完成，请使用同一备份继续恢复")
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
 	}
-
-	// Handle explicit verifying borrowed-lock open BEFORE flipping storage.json/retired-v1.
-	if options.AllowVerifyingTargetID != "" {
-		if !validStoreID(options.AllowVerifyingTargetID) {
-			return nil, errors.New("验证目标存储身份无效")
-		}
-		j, jErr := ReadUpgradeJournal(root)
-		if jErr != nil || j.Phase != UpgradePhaseVerifying || j.TargetID != options.AllowVerifyingTargetID {
-			return nil, errors.New("升级验证目标与持久日志不一致")
-		}
-		var marker storagePointer
-		if mErr := readSmallJSON(filepath.Join(assets, "manifest.json"), &marker); mErr != nil || marker.Format != UpgradingMarkerFormat || marker.ID != options.AllowVerifyingTargetID {
-			return nil, errors.New("升级隔离标记与验证目标不一致")
-		}
-		path := filepath.Join(root, "stores", options.AllowVerifyingTargetID, "ownward.sqlite")
-		if _, statErr := os.Stat(path); statErr != nil {
-			return nil, fmt.Errorf("待验证存储缺失: %w", statErr)
-		}
-		opts := options.Options
-		opts.lease, opts.paused = borrowedLock{}, true
-		s, err := Open(ctx, path, opts)
-		if err != nil {
-			return nil, err
-		}
-		if err = s.checkActivated(ctx, options.AllowVerifyingTargetID); err != nil {
-			s.Close()
-			return nil, err
-		}
-		s.root = root
-		s.storeID = options.AllowVerifyingTargetID
-		s.lock = lock
-		owned = true
-		return s, nil
-	}
-
-	// Check upgrade.json before mutating or opening SQLite RW.
-	var upgradeJournal UpgradeJournal
-	hasUpgrade := false
-	if j, jErr := ReadUpgradeJournal(root); jErr == nil {
-		upgradeJournal = j
-		hasUpgrade = true
-	} else if !errors.Is(jErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("读取升级日志失败: %w", jErr)
+	if blocked, reason, bErr := checkLegacyBlockingArtifacts(root); bErr != nil {
+		return nil, bErr
+	} else if blocked {
+		return nil, errors.New(reason)
 	}
 
 	initPath := filepath.Join(root, ".init.json")
@@ -290,6 +256,7 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 	if pointerErr == nil && (pointer.Format != storageFormat || !validStoreID(pointer.ID)) {
 		return nil, errors.New("活动存储身份无效")
 	}
+
 	if hasInit {
 		if !validStoreID(initState.ID) {
 			return nil, errors.New("初始化状态身份无效")
@@ -301,7 +268,6 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			_ = os.Remove(initPath)
 			hasInit = false
 		} else {
-			// Interrupted before storage.json was published: verify target was never externally published and clean it up.
 			staleStore := filepath.Join(root, "stores", initState.ID)
 			if err := rejectSymlinkTree(staleStore); err != nil {
 				return nil, err
@@ -318,31 +284,11 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 		}
 	}
 
-	if hasUpgrade {
-		switch upgradeJournal.Phase {
-		case UpgradePhaseIsolating, UpgradePhaseCatchingUp, UpgradePhaseVerifying, UpgradePhasePublishing, UpgradePhaseRollingBack:
-			return nil, ErrUpgradeIncomplete
-		case UpgradePhaseCopying, UpgradePhaseUpgrading, UpgradePhasePrepared:
-			// Regime A isolates via upgrading-v1; Regime B keeps source active until catching_up.
-			if upgradeJournal.Mode != UpgradeModeCollaborativeOnline || pointerErr != nil || pointer.ID != upgradeJournal.SourceID {
-				return nil, ErrUpgradeIncomplete
-			}
-		case UpgradePhaseActivating, UpgradePhaseAdmitting, UpgradePhaseActivated, UpgradePhaseCommitting:
-			// Target is already published as active pointer; allow service startup / recovery.
-		case UpgradePhaseRestoringService:
-			expectedActive := upgradeJournal.RollbackTargetID
-			if expectedActive == "" {
-				expectedActive = upgradeJournal.SourceID
-			}
-			if pointerErr != nil || pointer.ID != expectedActive || !upgradeJournal.AllNonActiveCopiesDeleted(expectedActive) {
-				return nil, ErrUpgradeIncomplete
-			}
-		default:
-			return nil, ErrUpgradeIncomplete
-		}
+	// Reconcile any migrate.json cutpoints under exclusive assets/.ownward.lock!
+	if err := reconcileMigrationOnOpenLocked(ctx, root, pointerErr == nil, pointer, options); err != nil {
+		return nil, err
 	}
 
-	// Lock-held secondary read-only admission BEFORE opening SQLite RW (zero TOCTOU, zero premature mutation).
 	if options.Assess != nil && pointerErr == nil {
 		ins, iErr := InspectDeployment(ctx, root, InspectOptions{LockHeld: true})
 		if iErr != nil {
@@ -361,7 +307,7 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			return nil, bErr
 		}
 		if !blank {
-			return nil, errors.New("资料目录非空但缺少首版活动存储指针，拒绝作为新库打开或隐式迁移")
+			return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开或隐式迁移")
 		}
 		if err := resourcebudget.CheckFree(filepath.Join(root, "storage.json"), 64*uint64(resourcebudget.MiB)); err != nil {
 			return nil, err
@@ -445,14 +391,6 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 	s.root = root
 	s.storeID = id
 	s.lock = lock
-	// If a previous post-admit commit crashed while removing old copies, finish cleanup cleanly under L3
-	// ONLY when opening as an ordinary admitted writer (never during read-only control reads or probing),
-	// and skip auto-probing when every remaining retained copy is an unchanged refused wrong-identity source.
-	if !options.DeferForgetCompletion && !options.DeferProbingMutations &&
-		hasUpgrade && upgradeJournal.Phase == UpgradePhaseCommitting && upgradeJournal.TargetID == id && upgradeJournal.Activation.Admitted &&
-		!upgradeJournal.AllPendingCopiesBlockedUnchanged(root, id) {
-		_, _ = s.ResumeAutoCommitUpgradeJournal(ctx)
-	}
 	s.allowMaintenanceStart = !options.paused && !options.PauseMaintenance
 	if s.allowMaintenanceStart && !options.DeferForgetCompletion && !options.DeferProbingMutations {
 		s.startMaintenance()
@@ -482,6 +420,7 @@ func (s *Store) beginMigration(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
 func (s *Store) checkActivated(ctx context.Context, id string) error {
 	var active bool
 	if err := s.writer.QueryRowContext(ctx, "SELECT activated FROM storage_migration WHERE id=?", id).Scan(&active); err != nil {
@@ -492,6 +431,7 @@ func (s *Store) checkActivated(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
 func (s *Store) activateMigration(ctx context.Context, id string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
 		r, err := tx.ExecContext(ctx, "UPDATE storage_migration SET activated=1 WHERE id=?", id)

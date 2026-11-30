@@ -25,15 +25,16 @@ type hostMaterialEvent struct {
 	Tool     string `json:"tool_name,omitempty"`
 	Response any    `json:"tool_response,omitempty"`
 }
+
 type hostHookOutput struct {
 	Specific *hostHookContext `json:"hookSpecificOutput,omitempty"`
 }
+
 type hostHookContext struct {
 	Event   string `json:"hookEventName"`
 	Context string `json:"additionalContext"`
 }
 
-// 原生 Hook 调用沿用这个已连接的主体；不创建授权，不读取所有者凭据。
 func (h *hostConnector) addMaterialTool(proxy *mcp.Server, call func(context.Context, []string) ([]contract.InformationCheck, error)) {
 	root, err := os.UserCacheDir()
 	if err != nil {
@@ -43,7 +44,7 @@ func (h *hostConnector) addMaterialTool(proxy *mcp.Server, call func(context.Con
 	if value := os.Getenv("OWNWARD_HOST_STATE"); value != "" && filepath.IsAbs(value) {
 		root = value
 	}
-	mcp.AddTool(proxy, &mcp.Tool{Name: "ownward_host_event", Description: "接入包专用：处理宿主材料生命周期事件。普通任务使用 ownward_read、ownward_check。"}, func(ctx context.Context, req *mcp.CallToolRequest, input hostMaterialEvent) (*mcp.CallToolResult, hostHookOutput, error) {
+	mcp.AddTool(proxy, &mcp.Tool{Name: "ownward_host_event", Description: "接入包专用：处理宿主材料生命周期事件。普通任务使用 ownward_read、ownward_check。"}, func(ctx context.Context, _ *mcp.CallToolRequest, input hostMaterialEvent) (*mcp.CallToolResult, hostHookOutput, error) {
 		if input.Session == "" || len(input.Session) > 128 || len(input.Turn) > 128 {
 			return nil, hostHookOutput{}, errors.New("宿主会话身份无效")
 		}
@@ -62,31 +63,13 @@ func (h *hostConnector) addMaterialTool(proxy *mcp.Server, call func(context.Con
 		if input.Event == "Stop" || input.Event == "Interrupt" || input.Event == "SessionEnd" {
 			return nil, hostHookOutput{}, nil
 		}
-		// 恢复只加载宿主原连接，不在 Hook 中询问或扩张访问权。
-		h.initMu.Lock()
-		if h.credential() == "" && h.remote == nil && h.system != "" {
-			if init := req.Session.InitializeParams(); init != nil && init.ClientInfo != nil {
-				profile := "agent:" + init.ClientInfo.Name
-				if data, err := h.vault.Load(h.system, profile); err == nil {
-					var record connectorRecord
-					if json.Unmarshal([]byte(data), &record) == nil {
-						h.mu.Lock()
-						h.profile = profile
-						h.record = record
-						h.mu.Unlock()
-					}
-				}
-			}
-		}
-		h.initMu.Unlock()
 		h.mu.Lock()
-		principal := h.record.Principal
 		system := h.system
 		h.mu.Unlock()
-		if principal == "" || system == "" {
-			return nil, hookContext(input.Event, "Ownward 尚无已授权的材料连接；旧材料使用前须通过正式工具重新读取或核对。"), nil
+		if system == "" {
+			return nil, hookContext(input.Event, "Ownward 尚无活动体系身份；旧材料使用前须通过正式工具重新读取或核对。"), nil
 		}
-		sum := sha256.Sum256([]byte(input.Session + "\x00" + system + "\x00" + principal))
+		sum := sha256.Sum256([]byte(input.Session + "\x00" + system + "\x00" + contract.LocalPrincipalV2))
 		path := filepath.Join(root, hex.EncodeToString(sum[:])+".json")
 		if err := os.MkdirAll(root, 0700); err != nil {
 			return nil, hostHookOutput{}, err
@@ -150,6 +133,7 @@ func (h *hostConnector) addMaterialTool(proxy *mcp.Server, call func(context.Con
 		return nil, result, err
 	})
 }
+
 func readMaterialState(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -158,9 +142,11 @@ func readMaterialState(path string) ([]byte, error) {
 	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, hostmaterials.MaxBytes+1))
 }
+
 func hookContext(event, text string) hostHookOutput {
 	return hostHookOutput{Specific: &hostHookContext{event, text}}
 }
+
 func observeMaterial(state *hostmaterials.WorkingSet, input hostMaterialEvent) error {
 	name := input.Tool
 	if !strings.HasPrefix(name, "mcp__") {

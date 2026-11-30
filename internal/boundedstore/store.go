@@ -2,8 +2,10 @@ package boundedstore
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,80 +22,132 @@ import (
 )
 
 const ChunkBytes = 64 * 1024
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Options struct {
-	Budget                      *resourcebudget.Budget
-	LockPath                    string
-	AllowFormatUpgrade          bool
-	PauseMaintenance            bool      // Disables automatic background maintenance goroutine.
-	DeferForgetCompletion       bool      // Staging/verifying/probing stores never purge sibling copies or finalize forget as complete.
-	DeferProbingMutations       bool      // Probing stores suppress background maintenance and irreversible forget mutations until admitted.
-	allowIsolatedNativeRecovery bool      // Allows SQLite native log recovery ONLY inside a pre-registered upgrade.json target copy.
-	paused                      bool      // Restore drains control cleanup before background admission.
-	lease                       io.Closer // Deployment already owns the shared legacy lock.
+	Budget                *resourcebudget.Budget
+	LockPath              string
+	AllowFormatUpgrade    bool
+	PauseMaintenance      bool // Disables automatic background maintenance goroutine.
+	DeferForgetCompletion bool
+	DeferProbingMutations bool
+	paused                bool      // Restore drains control cleanup before background admission.
+	lease                 io.Closer // Deployment already owns the shared legacy lock.
 }
 
-// Store 不读取旧日志；旧格式迁移与启用由交付阶段控制。
 type Store struct {
-	db                           *sql.DB
-	writer                       *sql.Conn
-	readers                      chan *sql.Conn
-	jobsMu                       sync.Mutex
-	jobsChanged                  chan struct{}
-	jobsWaiters                  int
-	writeMu                      writeGate
-	vectorMu                     sync.Mutex
-	organizationMu               sync.Mutex
-	writeFailure                 error
-	mu                           sync.RWMutex
-	closed                       bool
-	budget                       *resourcebudget.Budget
-	closeOnce                    sync.Once
-	closeErr                     error
-	lock                         io.Closer
-	directory                    string
-	path                         string
-	root                         string
-	storeID                      string
-	upgradeJournalMu             sync.Mutex
-	upgradeSessionCancelMu       sync.Mutex
-	upgradeSessionCancels        map[string]chan struct{}
-	upgradeSessionBeforeCopyHook func() // test-only hook (nil in production) for deterministic forget-vs-copy race verification
-	upgradeSessionAfterCopyHook  func() // test-only hook (nil in production) for deterministic post-copy revocation verification
-	deferForget                  atomic.Bool
-	deferProbing                 atomic.Bool
-	onAdmittedMu                 sync.Mutex
-	onAdmitted                   []func()
-	readerMu                     sync.Mutex
-	readerChanged                chan struct{}
-	activeReaders                map[*sql.Conn]readerLease
-	draining                     bool
-	maintenanceMu                sync.Mutex
-	maintenanceBatch             writeGate
-	workAdmission                writeGate
-	copyMu                       sync.Mutex
-	copyFrozen                   bool
-	rebuildPauseOwner            string
-	rebuildBarrierCancel         context.CancelFunc
-	maintenanceWake              chan struct{}
-	maintenanceLifecycleMu       sync.Mutex
-	maintenanceStopped           bool
-	allowMaintenanceStart        bool
-	maintenanceCancel            context.CancelFunc
-	maintenanceDone              chan struct{}
-	maintenanceErr               error
-	lexSessionsMu                sync.Mutex
-	lexSessions                  map[string]*LexicalRebuildSession
-	lexWorkspaceSeq              atomic.Uint64
-	runEpoch                     int64
-	releaseCache                 func()
+	db                     *sql.DB
+	writer                 *sql.Conn
+	readers                chan *sql.Conn
+	jobsMu                 sync.Mutex
+	jobsChanged            chan struct{}
+	jobsWaiters            int
+	writeMu                writeGate
+	vectorMu               sync.Mutex
+	organizationMu         sync.Mutex
+	writeFailure           error
+	mu                     sync.RWMutex
+	closed                 bool
+	budget                 *resourcebudget.Budget
+	closeOnce              sync.Once
+	closeErr               error
+	lock                   io.Closer
+	directory              string
+	path                   string
+	root                   string
+	storeID                string
+	deferForget            atomic.Bool
+	deferProbing           atomic.Bool
+	onAdmittedMu           sync.Mutex
+	onAdmitted             []func()
+	cleanRelatedFnMu       sync.RWMutex
+	cleanRelatedFn         func() error
+	readerMu               sync.Mutex
+	readerChanged          chan struct{}
+	activeReaders          map[*sql.Conn]readerLease
+	draining               bool
+	maintenanceMu          sync.Mutex
+	maintenanceBatch       writeGate
+	workAdmission          writeGate
+	copyMu                 sync.Mutex
+	copyFrozen             bool
+	rebuildPauseOwner      string
+	rebuildBarrierCancel   context.CancelFunc
+	maintenanceWake        chan struct{}
+	maintenanceLifecycleMu sync.Mutex
+	maintenanceStopped     bool
+	allowMaintenanceStart  bool
+	maintenanceCancel      context.CancelFunc
+	maintenanceDone        chan struct{}
+	maintenanceErr         error
+	lexSessionsMu          sync.Mutex
+	lexSessions            map[string]*LexicalRebuildSession
+	lexWorkspaceSeq        atomic.Uint64
+	runEpoch               int64
+	releaseCache           func()
 }
 
-func tableExistsQueryer(ctx context.Context, q querier, name string) (bool, error) {
+// SetRelatedCleanup registers host/delivery material cleanup that must succeed
+// before finishForget marks a forget operation complete.
+func (s *Store) SetRelatedCleanup(fn func() error) {
+	if s == nil {
+		return
+	}
+	s.cleanRelatedFnMu.Lock()
+	s.cleanRelatedFn = fn
+	s.cleanRelatedFnMu.Unlock()
+}
+
+func (s *Store) runRelatedCleanup() error {
+	s.cleanRelatedFnMu.RLock()
+	fn := s.cleanRelatedFn
+	s.cleanRelatedFnMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func newInstanceID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "inst_" + hex.EncodeToString(b[:]), nil
+}
+
+func newSecretHex() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func tableExistsQueryer(ctx context.Context, q queryer, name string) (bool, error) {
 	var present bool
 	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", name).Scan(&present)
 	return present, err
+}
+
+func hasColumnQueryer(ctx context.Context, q queryer, table, col string) (bool, error) {
+	rows, err := q.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, kind string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
+			return false, err
+		}
+		if name == col {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 type structureIssueError struct {
@@ -105,6 +159,33 @@ func (e structureIssueError) Error() string { return e.msg }
 // testInspectShapeQueryerHook is nil in production; used by fault-injection tests
 // to inject transient SQLite I/O or busy errors on schema inspection queries.
 var testInspectShapeQueryerHook func(queryer) queryer
+
+func checkIntPKQueryer(ctx context.Context, q queryer, table, col string) error {
+	rows, err := q.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	matched := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, kind string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
+			return err
+		}
+		if name == col && pk == 1 && strings.EqualFold(strings.TrimSpace(kind), "INTEGER") {
+			matched = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !matched {
+		return structureIssueError{msg: fmt.Sprintf("表 %s 主键形态不符合存储格式", table)}
+	}
+	return nil
+}
 
 func verifyFirstVersionSQLiteShape(ctx context.Context, q queryer) error {
 	if hook := testInspectShapeQueryerHook; hook != nil {
@@ -126,69 +207,92 @@ func verifyFirstVersionSQLiteShape(ctx context.Context, q queryer) error {
 			return structureIssueError{msg: fmt.Sprintf("缺少首版核心存储表 %s", tbl)}
 		}
 	}
-	checkIntPK := func(table, col string) error {
-		rows, err := q.QueryContext(ctx, "PRAGMA table_info("+table+")")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		matched := false
-		for rows.Next() {
-			var cid, notnull, pk int
-			var name, kind string
-			var def sql.NullString
-			if err := rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
-				return err
-			}
-			if name == col && pk == 1 && strings.EqualFold(strings.TrimSpace(kind), "INTEGER") {
-				matched = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if !matched {
-			return structureIssueError{msg: fmt.Sprintf("表 %s 主键形态不符合首版格式", table)}
-		}
-		return nil
-	}
-	if err := checkIntPK("organizations", "id"); err != nil {
+	if err := checkIntPKQueryer(ctx, q, "organizations", "id"); err != nil {
 		return err
 	}
-	if err := checkIntPK("vector_filter_pages", "key"); err != nil {
+	if err := checkIntPKQueryer(ctx, q, "vector_filter_pages", "key"); err != nil {
 		return err
 	}
-	rows, err := q.QueryContext(ctx, "PRAGMA table_info(organization_execution)")
+	hasBg, err := hasColumnQueryer(ctx, q, "organization_execution", "background")
 	if err != nil {
 		return err
 	}
-	hasBg := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, kind string
-		var def sql.NullString
-		if err := rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "background" {
-			hasBg = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
 	if !hasBg {
 		return structureIssueError{msg: "表 organization_execution 缺少首版字段 background"}
 	}
 	return nil
 }
 
+func verifyV2SQLiteShape(ctx context.Context, q queryer) error {
+	if hook := testInspectShapeQueryerHook; hook != nil {
+		q = hook(q)
+	}
+	required := []string{
+		"store_meta", "store_compat", "storage_migration", "authority_header", "access_header",
+		"payloads", "content_chunks", "assets", "asset_originals", "explicit_links",
+		"source_epochs", "operation_receipts", "reclaim_jobs", "forget_operations", "forget_targets",
+		"controlled_copies", "lexical_documents", "lexical_payload_ids", "postings", "generations",
+		"derived_state", "organizations", "organization_headers", "organization_chunks", "dependencies",
+		"vectors", "vector_blocks", "vector_filter_pages", "graph_links", "graph_units",
+		"organization_execution", "rebuild_state",
+	}
+	for _, tbl := range required {
+		ok, err := tableExistsQueryer(ctx, q, tbl)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return structureIssueError{msg: fmt.Sprintf("缺少 v2 核心存储表 %s", tbl)}
+		}
+	}
+	for _, retired := range []string{"owner_drafts", "owner_events", "access_principals", "authority_items", "control_records", "upgrade_sessions", "precomputed_vectors"} {
+		ok, err := tableExistsQueryer(ctx, q, retired)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return structureIssueError{msg: fmt.Sprintf("v2 存储含未清退旧表 %s", retired)}
+		}
+	}
+	if err := checkIntPKQueryer(ctx, q, "organizations", "id"); err != nil {
+		return err
+	}
+	if err := checkIntPKQueryer(ctx, q, "vector_filter_pages", "key"); err != nil {
+		return err
+	}
+	for _, pair := range []struct{ tbl, col string }{
+		{"organization_execution", "background"},
+		{"organizations", "source_epoch"},
+		{"dependencies", "source_epoch"},
+		{"forget_operations", "instance_id"},
+		{"forget_operations", "target_hash"},
+		{"forget_operations", "status"},
+	} {
+		ok, err := hasColumnQueryer(ctx, q, pair.tbl, pair.col)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return structureIssueError{msg: fmt.Sprintf("表 %s 缺少 v2 字段 %s", pair.tbl, pair.col)}
+		}
+	}
+	return nil
+}
+
+func verifySQLiteShapeByFormat(ctx context.Context, q queryer, version int) error {
+	switch version {
+	case 1:
+		return verifyFirstVersionSQLiteShape(ctx, q)
+	case 2:
+		return verifyV2SQLiteShape(ctx, q)
+	default:
+		return structureIssueError{msg: fmt.Sprintf("不支持的数据库格式版本 %d", version)}
+	}
+}
+
 func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options) error {
 	var tableCount int
-	if err := q.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tableCount); err != nil {
+	if err := q.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tableCount); err != nil {
 		return err
 	}
 	if tableCount > 0 {
@@ -200,10 +304,10 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options)
 			return err
 		}
 		if version < MinSQLiteFormat || version > schemaVersion {
-			if version < schemaVersion && !options.AllowFormatUpgrade {
-				return ErrFormatUpgradeRequired
-			}
 			return errors.New("不支持的数据库格式")
+		}
+		if version < schemaVersion && !options.AllowFormatUpgrade {
+			return ErrFormatUpgradeRequired
 		}
 		var pageSize, vacuum int
 		if err := q.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
@@ -215,7 +319,7 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options)
 		if pageSize != 16384 || vacuum != 2 {
 			return errors.New("数据库物理格式不匹配")
 		}
-		if err := verifyFirstVersionSQLiteShape(ctx, q); err != nil {
+		if err := verifySQLiteShapeByFormat(ctx, q, version); err != nil {
 			var si structureIssueError
 			if errors.As(err, &si) {
 				return fmt.Errorf("不支持的数据库格式: %w", err)
@@ -272,9 +376,6 @@ func preverifyExistingSQLiteFile(ctx context.Context, path string, options Optio
 			_ = os.Remove(path + "-shm")
 		}
 		if isSQLiteReadonlyRecovery(err) {
-			if options.allowIsolatedNativeRecovery {
-				return nil
-			}
 			return ErrNeedsExclusiveRecovery
 		}
 		return err
@@ -292,9 +393,6 @@ func preverifyExistingSQLiteFile(ctx context.Context, path string, options Optio
 		_ = os.Remove(path + "-shm")
 	}
 	if checkErr != nil && isSQLiteReadonlyRecovery(checkErr) {
-		if options.allowIsolatedNativeRecovery {
-			return nil
-		}
 		return ErrNeedsExclusiveRecovery
 	}
 	return checkErr
@@ -302,7 +400,9 @@ func preverifyExistingSQLiteFile(ctx context.Context, path string, options Optio
 
 const schema = `
 CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
-INSERT OR IGNORE INTO store_meta VALUES('format',1),('operation_generation',1),('asset_epoch',1);
+INSERT OR IGNORE INTO store_meta VALUES('format',2),('operation_generation',1),('asset_epoch',1);
+CREATE TABLE IF NOT EXISTS storage_migration(id TEXT PRIMARY KEY, activated INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS authority_header(singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS payloads(
  id TEXT PRIMARY KEY, operation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('staging','ready','published')),
  content_bytes INTEGER NOT NULL DEFAULT 0, details_bytes INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '',
@@ -319,8 +419,6 @@ CREATE TABLE IF NOT EXISTS operation_receipts(
  kind TEXT NOT NULL, digest TEXT NOT NULL, results BLOB NOT NULL,
  PRIMARY KEY(system,principal,id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS receipt_generation ON operation_receipts(generation);
-CREATE TABLE IF NOT EXISTS control_records(
- key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL REFERENCES payloads(id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS semantic_jobs(
  asset TEXT PRIMARY KEY REFERENCES assets(id), revision INTEGER NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reclaim_jobs(
@@ -328,10 +426,7 @@ CREATE TABLE IF NOT EXISTS reclaim_jobs(
 CREATE INDEX IF NOT EXISTS pending_payloads ON payloads(state,operation,id);
 CREATE TABLE IF NOT EXISTS access_header(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), system TEXT NOT NULL, revision INTEGER NOT NULL,
- deletion_epoch INTEGER NOT NULL, frozen INTEGER NOT NULL, retired INTEGER NOT NULL, stopping INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS access_principals(
- id TEXT PRIMARY KEY, revision INTEGER NOT NULL, credential TEXT NOT NULL UNIQUE,
- permissions INTEGER NOT NULL) WITHOUT ROWID;
+ deletion_epoch INTEGER NOT NULL, stopping INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS explicit_links(
  payload TEXT NOT NULL REFERENCES payloads(id), ordinal INTEGER NOT NULL,target TEXT NOT NULL,
  qualifies INTEGER NOT NULL,start_rune INTEGER NOT NULL,end_rune INTEGER NOT NULL,
@@ -416,7 +511,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		return fail(err)
 	}
 	var tableCount int
-	if err = s.writer.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tableCount); err != nil {
+	if err = s.writer.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tableCount); err != nil {
 		return fail(err)
 	}
 	if tableCount > 0 {
@@ -425,12 +520,12 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 			return fail(errors.New("不支持的数据库格式"))
 		}
 		if version < MinSQLiteFormat || version > schemaVersion {
-			if version < schemaVersion && !options.AllowFormatUpgrade {
-				return fail(ErrFormatUpgradeRequired)
-			}
 			return fail(errors.New("不支持的数据库格式"))
 		}
-		if err = verifyFirstVersionSQLiteShape(ctx, s.writer); err != nil {
+		if version < schemaVersion && !options.AllowFormatUpgrade {
+			return fail(ErrFormatUpgradeRequired)
+		}
+		if err = verifySQLiteShapeByFormat(ctx, s.writer, version); err != nil {
 			var si structureIssueError
 			if errors.As(err, &si) {
 				return fail(fmt.Errorf("不支持的数据库格式: %w", err))
@@ -456,21 +551,29 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		return fail(err)
 	}
 	if tableCount == 0 {
+		instID, idErr := newInstanceID()
+		if idErr != nil {
+			return fail(idErr)
+		}
 		tx, err := s.writer.BeginTx(ctx, nil)
 		if err != nil {
 			return fail(err)
 		}
-		if _, err = tx.ExecContext(ctx, schema+retrievalSchema+maintenanceSchema+organizationJobsSchema+ownerSchema+compatSchema); err != nil {
+		if _, err = tx.ExecContext(ctx, schema+originalsSchema+retrievalSchema+maintenanceSchema+organizationJobsSchema+compatSchema); err != nil {
 			tx.Rollback()
 			return fail(err)
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO store_compat(key,value) VALUES
- ('storage_format',?),('asset_schema',?),('owner_work_schema',?),('derived_schema',?),('derived_layout',?)`,
-			StorageFormatV1, AssetSchemaV1, OwnerWorkSchemaV1, CurrentDerivedSchema, strconv.Itoa(CurrentDerivedLayout)); err != nil {
+ ('storage_format',?),('asset_schema',?),('derived_schema',?),('derived_layout',?)`,
+			StorageFormatV1, AssetSchemaV1, CurrentDerivedSchema, strconv.Itoa(CurrentDerivedLayout)); err != nil {
 			tx.Rollback()
 			return fail(err)
 		}
 		if _, err = tx.ExecContext(ctx, "UPDATE store_meta SET value=? WHERE key='format'", schemaVersion); err != nil {
+			tx.Rollback()
+			return fail(err)
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('instance_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", instID); err != nil {
 			tx.Rollback()
 			return fail(err)
 		}
@@ -488,7 +591,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	if err = s.writer.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='format'").Scan(&version); err != nil {
 		return fail(err)
 	}
-	if version != schemaVersion {
+	if version != schemaVersion && !options.AllowFormatUpgrade {
 		return fail(errors.New("不支持的数据库格式"))
 	}
 	for i := 0; i < 2; i++ {
@@ -515,8 +618,6 @@ func configure(ctx context.Context, c *sql.Conn, cacheKB int, readOnly bool) err
 		return err
 	}
 	if readOnly {
-		// Query execution writes only connection-local temporary tables. Main
-		// database mutations remain exclusively behind Store.write.
 		_, err = c.ExecContext(ctx, "PRAGMA temp.cache_size=-128;")
 	} else {
 		_, err = c.ExecContext(ctx, "PRAGMA temp.cache_size=-128; CREATE TEMP TABLE IF NOT EXISTS work_keys(scope TEXT NOT NULL,digest BLOB NOT NULL,PRIMARY KEY(scope,digest)) WITHOUT ROWID;")
@@ -596,8 +697,6 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Writer lifetime is owned here; cancellation is checked by each statement
-	// and before commit, so rollback finishes before the connection is reused.
 	tx, err := s.writer.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return err
@@ -632,7 +731,6 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 		s.afterWrite(ctx)
 		return nil
 	}
-	// 提交结果不确定时废弃物理连接；原操作依靠耐久回执接续。
 	_ = s.writer.Raw(func(any) error { return driver.ErrBadConn })
 	_ = s.writer.Close()
 	s.writer, s.writeFailure = s.db.Conn(context.WithoutCancel(ctx))
@@ -640,6 +738,13 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 		s.writeFailure = configure(context.WithoutCancel(ctx), s.writer, 2048, false)
 	}
 	return errors.Join(errors.New("提交结果未确认，请使用原操作身份核对回执后接续"), err, s.writeFailure)
+}
+
+func (s *Store) StoreID() string {
+	if s == nil {
+		return ""
+	}
+	return s.storeID
 }
 
 func (s *Store) Close() error {
@@ -681,8 +786,6 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
-// IsMaintenanceDeferred reports whether the store currently has any unadmitted
-// forget-completion or probing-mutation deferral barrier active.
 func (s *Store) IsMaintenanceDeferred() bool {
 	if s == nil {
 		return false
@@ -690,22 +793,19 @@ func (s *Store) IsMaintenanceDeferred() bool {
 	return s.deferForget.Load() || s.deferProbing.Load()
 }
 
-// HasPendingForget reports whether any forget operation in storage has not yet
-// reached durable state='complete'.
+// HasPendingForget reports whether any committed forget operation is still in
+// durable state='cleaning' awaiting physical erasure or copy cleanup.
 func (s *Store) HasPendingForget(ctx context.Context) (bool, error) {
 	if s == nil {
 		return false, errors.New("存储不可用")
 	}
 	var pending bool
 	err := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state!='complete')").Scan(&pending)
+		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning')").Scan(&pending)
 	})
 	return pending, err
 }
 
-// SetOnAdmitted registers a callback invoked when EnableForgetCompletion
-// transitions an unadmitted probing store into the live admitted authority
-// (for example, resuming upper-layer product cleanup loops).
 func (s *Store) SetOnAdmitted(fn func()) {
 	if s == nil || fn == nil {
 		return
@@ -715,11 +815,6 @@ func (s *Store) SetOnAdmitted(fn func()) {
 	s.onAdmittedMu.Unlock()
 }
 
-// EnableForgetCompletion clears the staging/probing unadmitted barrier once
-// the store is admitted as the active deployment authority, lazily starts the
-// background maintenance worker if deferred during probing, wakes maintenance
-// so pending forgets can drain, purge superseded copies, and finalize honestly,
-// and notifies any registered upper-layer admission callbacks.
 func (s *Store) EnableForgetCompletion() {
 	if s == nil {
 		return

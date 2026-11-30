@@ -71,7 +71,14 @@ func (s *Store) stageGraph(ctx context.Context, v OrganizationVersion, orgID int
 		if e := s.write(ctx, func(tx *sql.Tx) error {
 			for _, id := range []string{relation.TargetID, relation.InferredBy} {
 				if id != "" && id != v.Asset && relation.TargetRevision != 0 {
-					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO dependencies(organization,asset,revision,snapshot) VALUES(?,?,?,'')", orgID, id, relation.TargetRevision); e != nil {
+					var depEpoch uint64
+					if e := tx.QueryRowContext(ctx, `SELECT coalesce(
+ (SELECT d.source_epoch FROM dependencies d WHERE d.organization=? AND d.asset=? AND d.source_epoch<>0 LIMIT 1),
+ (SELECT revision FROM source_epochs WHERE id=?),
+ 0)`, orgID, id, id).Scan(&depEpoch); e != nil {
+						return e
+					}
+					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO dependencies(organization,asset,revision,source_epoch,snapshot) VALUES(?,?,?,?,'')", orgID, id, relation.TargetRevision, depEpoch); e != nil {
 						return e
 					}
 				}

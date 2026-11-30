@@ -65,6 +65,7 @@ func openControlEnv(t *testing.T, root string, withEmbedder bool) (*controlTestE
 		t.Fatal(err)
 	}
 	kernel := &core.StreamingAssets{Store: store, Budget: budget, Scratch: scratch, DiskBytes: 256 * resourcebudget.MiB, Embedder: embedder}
+	kernel.BindRelatedCleanup()
 	env := &controlTestEnv{store: store, kernel: kernel, budget: budget}
 	t.Cleanup(func() {
 		_ = kernel.Close()
@@ -77,83 +78,48 @@ func setup(t *testing.T) (*controlTestEnv, *informationcontrol.Control, context.
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "store")
 	env, c := openControlEnv(t, root, true)
-	token, err := c.InitializeOwner("所有者")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return env, c, informationcontrol.Authenticate(context.Background(), token), root
+	return env, c, context.Background(), root
 }
 
-func TestRevocationBlocksInflightCommitAndDeliveryEvenAfterRegrant(t *testing.T) {
-	_, c, owner, _ := setup(t)
-	reader, token, err := c.Enroll(owner, "日常智能体")
+func approveForgetForTest(t *testing.T, env *controlTestEnv, p *informationcontrol.Product, ctx context.Context, opID string, targets []contract.AssetVersion) contract.ForgetReceipt {
+	t.Helper()
+	rec, err := p.ProposeForget(ctx, contract.ForgetRequest{ID: opID, Targets: targets})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ProposeForget(%s): %v", opID, err)
 	}
-	ctx := informationcontrol.Authenticate(context.Background(), token)
-	if err := c.SetPermissions(owner, reader.ID, []contract.Permission{contract.ReadPermission, contract.MaintainPermission}); err != nil {
+	if rec.Status == "stopping" || rec.Status == "cleaning" || rec.Status == "completed" {
+		return rec
+	}
+	detail, err := env.kernel.InspectForgetProposal(ctx, opID, targets)
+	if err != nil {
+		t.Fatalf("InspectForgetProposal(%s): %v", opID, err)
+	}
+	decided, err := p.DecideForgetTargets(ctx, opID, true, detail.ConfirmCode, targets)
+	if err != nil {
+		t.Fatalf("DecideForgetTargets(%s): %v", opID, err)
+	}
+	return decided
+}
+
+func TestDeletionEpochBlocksInflightCommitAndDelivery(t *testing.T) {
+	env, c, ctx, _ := setup(t)
+	p := informationcontrol.NewProduct(env.kernel, c)
+	defer p.Close()
+	asset, err := p.Create(ctx, contract.CreateInput{Content: "epoch guard target"})
+	if err != nil {
 		t.Fatal(err)
 	}
 	bound, finish, err := c.Begin(ctx, contract.MaintainPermission)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.SetPermissions(ctx, reader.ID, []contract.Permission{contract.ManagePermission}); err == nil {
-		t.Fatal("普通主体自行提权")
-	}
-	if err := c.SetPermissions(owner, reader.ID, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.SetPermissions(owner, reader.ID, []contract.Permission{contract.ReadPermission, contract.MaintainPermission}); err != nil {
-		t.Fatal(err)
-	}
+	_ = approveForgetForTest(t, env, p, ctx, "epoch-bump", []contract.AssetVersion{{ID: asset.Information.ID, Revision: 1}})
 	wrote := false
 	if err := contract.Commit(bound, func() error { wrote = true; return nil }); err == nil || wrote {
-		t.Fatal("旧请求在撤销后提交")
+		t.Fatal("inflight commit succeeded across deletion epoch bump")
 	}
 	if err := finish(); err == nil {
-		t.Fatal("旧请求在撤销后交付")
-	}
-	if _, _, err := c.Begin(context.Background(), contract.ReadPermission); err == nil {
-		t.Fatal("匿名读取")
-	}
-}
-
-func TestApprovalIsOperationBoundAndDoesNotGrantManagement(t *testing.T) {
-	env, c, owner, _ := setup(t)
-	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
-	reader, token, err := c.Enroll(owner, "申请者")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := informationcontrol.Authenticate(context.Background(), token)
-	r := contract.ManagementRequest{ID: "grant-1", Operation: "permissions", SubjectID: reader.ID, Permissions: []contract.Permission{contract.ReadPermission}}
-	op, err := p.Manage(ctx, r)
-	if err != nil || op.Status != "awaiting_approval" {
-		t.Fatalf("proposal %v %v", op, err)
-	}
-	if _, err := p.Decide(ctx, r.ID, true); err == nil {
-		t.Fatal("申请者批准自己")
-	}
-	op, err = p.Decide(owner, r.ID, true)
-	if err != nil || op.Status != "completed" {
-		t.Fatalf("approved %v %v", op, err)
-	}
-	if _, err := p.Principals(ctx); err == nil {
-		t.Fatal("单次批准变成管理权")
-	}
-	r.Permissions = []contract.Permission{contract.ManagePermission}
-	if _, err := p.Manage(ctx, r); err == nil {
-		t.Fatal("操作标识可替换内容")
-	}
-	r.ID = "grant-2"
-	if _, err := p.Manage(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	op, err = p.Decide(owner, r.ID, false)
-	if err != nil || op.Status != "declined" {
-		t.Fatalf("decline %v %v", op, err)
+		t.Fatal("inflight delivery succeeded across deletion epoch bump")
 	}
 }
 
@@ -206,7 +172,6 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// 模拟尚未交付完成的流式读取副本，遗忘清理后须自动失效且释放底层暂存。
 	undelivered, err := env.kernel.ExecuteStream(owner, contract.StreamRequest{
 		Operation: "ownward_read",
 		Arguments: boundedstore.StringSource(`{"id":"` + first.Information.ID + `"}`),
@@ -216,11 +181,8 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	}
 
 	front := time.Now()
-	op, err := p.Manage(owner, contract.ManagementRequest{ID: "forget-1", Operation: "forget", Targets: []contract.AssetVersion{{ID: first.Information.ID, Revision: 1}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if op.Status != "cleaning" && op.Status != "completed" {
+	op := approveForgetForTest(t, env, p, owner, "forget-1", []contract.AssetVersion{{ID: first.Information.ID, Revision: 1}})
+	if op.Status != "stopping" && op.Status != "cleaning" && op.Status != "completed" {
 		t.Fatalf("unexpected state %s", op.Status)
 	}
 	frontLatency := time.Since(front)
@@ -234,7 +196,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 			t.Fatalf("未完成 %v", op)
 		case <-time.After(10 * time.Millisecond):
 		}
-		op, err = p.Receipt(owner, "forget-1")
+		op, err = p.ForgetStatus(owner, "forget-1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,7 +218,6 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	if err != nil || len(secondHits) != 1 || strings.Contains(secondHits[0].Summary, secret) {
 		t.Fatalf("受污染派生摘要未清除: %#v %v", secondHits, err)
 	}
-	// Close store so WAL checkpoints cleanly, then verify zero secret bytes remain on disk.
 	p.Close()
 	_ = env.kernel.Close()
 	if err := env.store.Close(); err != nil {
@@ -282,82 +243,123 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	}
 }
 
-func TestRestoreKeepsOwnershipButInvalidatesOldCredentials(t *testing.T) {
-	env, c, owner, root := setup(t)
-	before := c.SystemID()
-	backup := filepath.Join(t.TempDir(), "backup.zip")
-	if err := env.store.ExportArchive(owner, backup); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.InitializeOwner("another"); err == nil {
-		t.Fatal("可重新认领所有权")
-	}
-	target := filepath.Join(filepath.Dir(root), "restored")
-	if _, err := boundedstore.RestoreArchive(context.Background(), backup, target, boundedstore.Options{Budget: env.budget}); err != nil {
-		t.Fatal(err)
-	}
-	_, recovered := openControlEnv(t, target, false)
-	if _, _, err := recovered.Begin(owner, contract.ReadPermission); err == nil {
-		t.Fatal("旧备份激活旧凭据")
-	}
-	token, err := recovered.RecoverOwner()
+func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretInvalidatingCrossInstanceProposals(t *testing.T) {
+	env, c, ctx, root := setup(t)
+	p := informationcontrol.NewProduct(env.kernel, c)
+	defer p.Close()
+	created, err := p.Create(ctx, contract.CreateInput{Content: "shared backup record"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := recovered.Begin(informationcontrol.Authenticate(context.Background(), token), contract.ManagePermission); err != nil {
+	targets := []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}}
+	if _, err := p.ProposeForget(ctx, contract.ForgetRequest{ID: "pre-backup-op", Targets: targets}); err != nil {
 		t.Fatal(err)
 	}
-	if recovered.SystemID() != before {
-		t.Fatal("恢复改变信息体系身份")
+	origDetail, err := env.kernel.InspectForgetProposal(ctx, "pre-backup-op", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSys := c.SystemID()
+	origInst, _ := env.store.InstanceID(ctx)
+	origSecret := c.State().ConfirmSecret
+
+	backup := filepath.Join(t.TempDir(), "backup.zip")
+	if err := env.store.ExportArchive(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+
+	target1 := filepath.Join(filepath.Dir(root), "restored-1")
+	target2 := filepath.Join(filepath.Dir(root), "restored-2")
+	if _, err := boundedstore.RestoreArchive(ctx, backup, target1, boundedstore.Options{Budget: env.budget}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := boundedstore.RestoreArchive(ctx, backup, target2, boundedstore.Options{Budget: env.budget}); err != nil {
+		t.Fatal(err)
+	}
+
+	env1, c1 := openControlEnv(t, target1, false)
+	env2, c2 := openControlEnv(t, target2, false)
+	p1 := informationcontrol.NewProduct(env1.kernel, c1)
+	defer p1.Close()
+	p2 := informationcontrol.NewProduct(env2.kernel, c2)
+	defer p2.Close()
+
+	inst1, _ := env1.store.InstanceID(ctx)
+	inst2, _ := env2.store.InstanceID(ctx)
+	sec1 := c1.State().ConfirmSecret
+	sec2 := c2.State().ConfirmSecret
+
+	if c1.SystemID() != origSys || c2.SystemID() != origSys {
+		t.Fatal("ordinary restore changed SystemID")
+	}
+	if inst1 == origInst || inst2 == origInst || inst1 == inst2 {
+		t.Fatalf("expected distinct instance_ids across source and dual restores: orig=%s r1=%s r2=%s", origInst, inst1, inst2)
+	}
+	if sec1 == origSecret || sec2 == origSecret || sec1 == sec2 {
+		t.Fatal("expected distinct 256-bit confirm_secrets across source and dual restores")
+	}
+	// Pre-backup proposal must not exist or be approvable on restored instance 1!
+	if _, err := p1.DecideForgetTargets(ctx, "pre-backup-op", true, origDetail.ConfirmCode, targets); err == nil {
+		t.Fatal("pre-backup confirm_code was accepted on restored instance")
+	}
+	// Even if same op_id is re-proposed on both restored instances, r1's confirm_code MUST fail on r2!
+	if _, err := p1.ProposeForget(ctx, contract.ForgetRequest{ID: "cross-op", Targets: targets}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2.ProposeForget(ctx, contract.ForgetRequest{ID: "cross-op", Targets: targets}); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := env1.kernel.InspectForgetProposal(ctx, "cross-op", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2.DecideForgetTargets(ctx, "cross-op", true, d1.ConfirmCode, targets); err == nil {
+		t.Fatal("instance 1 confirm_code was accepted on instance 2")
 	}
 }
 
-func TestSharedGraphSurvivesAgentRevocationAndStopsAtForget(t *testing.T) {
-	env, c, owner, _ := setup(t)
+func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
+	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
 	defer p.Close()
-	principal, token, err := c.Enroll(owner, "temporary agent")
+	first, err := p.Create(ctx, contract.CreateInput{Content: "Lumen uses Beacon."})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = c.SetPermissions(owner, principal.ID, []contract.Permission{contract.ReadPermission, contract.MaintainPermission}); err != nil {
-		t.Fatal(err)
-	}
-	agent := informationcontrol.Authenticate(context.Background(), token)
-	first, err := p.Create(owner, contract.CreateInput{Content: "Lumen uses Beacon."})
+	second, err := p.Create(ctx, contract.CreateInput{Content: "Beacon is allowed only indoors."})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := p.Create(agent, contract.CreateInput{Content: "Beacon is allowed only indoors."})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, err := p.SemanticWorkFor(agent, []string{second.Information.ID})
+	w, err := p.SemanticWorkFor(ctx, []string{second.Information.ID})
 	if err != nil || len(w) != 1 {
 		t.Fatal(err)
 	}
-	input := semantics.Submission{Schema: semantics.SubmissionSchema, WorkID: w[0].ID, AssetID: w[0].Asset.ID, Revision: w[0].Asset.Revision, Capability: semantics.Capability{ID: "fixture", Version: "v1"}, Status: semantics.SubmissionComplete, Analysis: semantics.Analysis{Summary: "Beacon needs indoor conditions", Organization: &semantics.Organization{Schema: semantics.OrganizationSchema, Units: []semantics.SemanticUnit{{ID: "condition"}}, Links: []semantics.GroundedLink{{Type: "applies_in", Meaning: "Beacon's indoor restriction applies to its use by Lumen", Source: semantics.GraphEndpoint{AssetID: first.Information.ID}, Target: semantics.GraphEndpoint{AssetID: second.Information.ID, UnitID: "condition"}}}}}}
-	if _, err = p.SubmitSemantic(agent, input); err != nil {
+	input := semantics.Submission{
+		Schema: semantics.SubmissionSchema, WorkID: w[0].ID, AssetID: w[0].Asset.ID, Revision: w[0].Asset.Revision,
+		Capability: semantics.Capability{ID: "fixture", Version: "v1"}, Status: semantics.SubmissionComplete,
+		Analysis: semantics.Analysis{
+			Summary: "Beacon needs indoor conditions",
+			Organization: &semantics.Organization{
+				Schema: semantics.OrganizationSchema,
+				Units:  []semantics.SemanticUnit{{ID: "condition"}},
+				Links: []semantics.GroundedLink{{
+					Type: "applies_in", Meaning: "Beacon's indoor restriction applies to its use by Lumen",
+					Source: semantics.GraphEndpoint{AssetID: first.Information.ID},
+					Target: semantics.GraphEndpoint{AssetID: second.Information.ID, UnitID: "condition"},
+				}},
+			},
+		},
+	}
+	if _, err = p.SubmitSemantic(ctx, input); err != nil {
 		t.Fatal(err)
 	}
-	if err = c.SetPermissions(owner, principal.ID, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.Navigate(agent, []string{first.Information.ID}, nil, 1, 10); err == nil {
-		t.Fatal("revoked principal read graph")
-	}
-	if _, err = p.SubmitSemantic(agent, input); err == nil {
-		t.Fatal("revoked principal submitted")
-	}
-	nav, err := p.Navigate(owner, []string{first.Information.ID}, nil, 1, 10)
+	nav, err := p.Navigate(ctx, []string{first.Information.ID}, nil, 1, 10)
 	if err != nil || len(nav.Edges) != 1 {
-		t.Fatalf("revocation damaged shared graph: %#v %v", nav, err)
+		t.Fatalf("expected 1 graph edge before forget: %#v %v", nav, err)
 	}
-	if _, err = p.Manage(owner, contract.ManagementRequest{ID: "forget-graph", Operation: "forget", Targets: []contract.AssetVersion{{ID: first.Information.ID, Revision: 1}}}); err != nil {
-		t.Fatal(err)
-	}
+	_ = approveForgetForTest(t, env, p, ctx, "forget-graph", []contract.AssetVersion{{ID: first.Information.ID, Revision: 1}})
 	for attempt := 0; attempt < 10; attempt++ {
-		nav, err = p.Navigate(owner, []string{second.Information.ID}, nil, 1, 10)
+		nav, err = p.Navigate(ctx, []string{second.Information.ID}, nil, 1, 10)
 		if err == nil || !strings.Contains(err.Error(), "检索资料已变化") {
 			break
 		}
@@ -366,10 +368,10 @@ func TestSharedGraphSurvivesAgentRevocationAndStopsAtForget(t *testing.T) {
 	if err != nil || len(nav.Edges) != 0 {
 		t.Fatalf("forgotten graph endpoint remained: %#v %v", nav, err)
 	}
-	if _, err = p.Read(owner, second.Information.ID); err != nil {
+	if _, err = p.Read(ctx, second.Information.ID); err != nil {
 		t.Fatal("dependent original was deleted", err)
 	}
-	if _, err = p.SubmitSemantic(owner, input); err == nil {
+	if _, err = p.SubmitSemantic(ctx, input); err == nil {
 		t.Fatal("forgotten input resurrected by late work")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,21 +15,20 @@ import (
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
-func organizationJobFixture(t *testing.T) (*Store, context.Context, contract.Principal) {
+func organizationJobFixture(t *testing.T) (*Store, context.Context) {
 	t.Helper()
 	s := openTest(t, filepath.Join(t.TempDir(), "ownward.sqlite"))
-	p := contract.Principal{ID: "principal", Revision: 1, CredentialDigest: strings.Repeat("a", 64), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission, contract.ManagePermission}}
-	if e := s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 1}, 0, []contract.Principal{p}); e != nil {
+	if e := s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 1}, 0); e != nil {
 		t.Fatal(e)
 	}
-	ctx, e := s.BeginAccess(context.Background(), p.CredentialDigest, contract.MaintainPermission)
+	ctx, e := s.BeginAccess(context.Background(), "", contract.MaintainPermission)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if _, e = s.InitializeGeneration(ctx, "test-space"); e != nil {
 		t.Fatal(e)
 	}
-	return s, ctx, p
+	return s, ctx
 }
 
 func putOrganizationJob(t *testing.T, s *Store, ctx context.Context, id string, revision uint64) {
@@ -44,7 +42,7 @@ func putOrganizationJob(t *testing.T, s *Store, ctx context.Context, id string, 
 }
 
 func TestOrganizationLeaseExclusiveRenewExpiryAndRestart(t *testing.T) {
-	s, ctx, p := organizationJobFixture(t)
+	s, ctx := organizationJobFixture(t)
 	putOrganizationJob(t, s, ctx, "one", 1)
 	var wg sync.WaitGroup
 	results := make(chan *contract.OrganizationLease, 8)
@@ -89,7 +87,7 @@ func TestOrganizationLeaseExclusiveRenewExpiryAndRestart(t *testing.T) {
 		t.Fatal(e)
 	}
 	s = openTest(t, path)
-	ctx, e = s.BeginAccess(context.Background(), p.CredentialDigest, contract.MaintainPermission)
+	ctx, e = s.BeginAccess(context.Background(), "", contract.MaintainPermission)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -114,8 +112,8 @@ func TestOrganizationLeaseExclusiveRenewExpiryAndRestart(t *testing.T) {
 	}
 }
 
-func TestOrganizationWaitReleaseRevocationCorrectionAndForget(t *testing.T) {
-	s, ctx, p := organizationJobFixture(t)
+func TestOrganizationWaitReleaseControlAdvanceCorrectionAndForget(t *testing.T) {
+	s, ctx := organizationJobFixture(t)
 	done := make(chan error, 1)
 	go func() {
 		ok, e := s.WaitOrganization(ctx, "one", 3)
@@ -157,31 +155,27 @@ func TestOrganizationWaitReleaseRevocationCorrectionAndForget(t *testing.T) {
 	if e != nil || c == nil {
 		t.Fatal(e)
 	}
-	p.Revision = 2
-	p.Permissions = nil
-	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 2}, 1, []contract.Principal{p}); e != nil {
+	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 2, Stopping: true}, 1); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = s.ChangeOrganizationLease(ctx, "one", c.Lease, 60, true); e == nil {
-		t.Fatal("revoked lease released")
+		t.Fatal("stopped lease released")
 	}
-	p.Revision = 3
-	p.Permissions = []contract.Permission{contract.ReadPermission, contract.MaintainPermission, contract.ManagePermission}
-	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 3}, 2, []contract.Principal{p}); e != nil {
+	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 3, Stopping: false}, 2); e != nil {
 		t.Fatal(e)
 	}
-	ctx, e = s.BeginAccess(context.Background(), p.CredentialDigest, contract.MaintainPermission)
+	ctx, e = s.BeginAccess(context.Background(), "", contract.MaintainPermission)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if e = s.CheckOrganizationExecution(WithOrganizationExecution(ctx, "one", c.Lease), "one"); !errors.Is(e, ErrOrganizationLease) {
-		t.Fatal("reauthorization revived lease", e)
+		t.Fatal("control revision advance revived old lease", e)
 	}
 	c, e = s.ClaimOrganization(ctx, "one", "fourth", 60)
 	if e != nil || c == nil {
-		t.Fatal("revoked owner blocked fresh claim", e)
+		t.Fatal("stale holder blocked fresh claim", e)
 	}
-	manage, e := s.BeginAccess(context.Background(), p.CredentialDigest, contract.ManagePermission)
+	manage, e := s.BeginAccess(context.Background(), "", contract.ManagePermission)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -219,7 +213,7 @@ func TestOrganizationRejectsPreV1MissingExecutionTable(t *testing.T) {
 }
 
 func TestOrganizationWaitExpiryWithoutWriterAndCancellation(t *testing.T) {
-	s, ctx, _ := organizationJobFixture(t)
+	s, ctx := organizationJobFixture(t)
 	putOrganizationJob(t, s, ctx, "one", 1)
 	if c, e := s.ClaimOrganization(ctx, "one", "short", 1); e != nil || c == nil {
 		t.Fatal(e)
@@ -238,7 +232,7 @@ func TestOrganizationWaitExpiryWithoutWriterAndCancellation(t *testing.T) {
 }
 
 func TestOrganizationPublicationRechecksLeaseAndGeneration(t *testing.T) {
-	s, ctx, _ := organizationJobFixture(t)
+	s, ctx := organizationJobFixture(t)
 	putOrganizationJob(t, s, ctx, "one", 1)
 	c, e := s.ClaimOrganization(ctx, "one", "first", 60)
 	if e != nil || c == nil {
@@ -289,34 +283,8 @@ func TestOrganizationPublicationRechecksLeaseAndGeneration(t *testing.T) {
 	}
 }
 
-func TestOrganizationLeaseCannotBeUsedByAnotherPrincipal(t *testing.T) {
-	s, ctx, _ := organizationJobFixture(t)
-	putOrganizationJob(t, s, ctx, "one", 1)
-	c, e := s.ClaimOrganization(ctx, "one", "first", 60)
-	if e != nil || c == nil {
-		t.Fatal(e)
-	}
-	p := contract.Principal{ID: "other", Revision: 1, CredentialDigest: strings.Repeat("b", 64), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}}
-	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 2}, 1, []contract.Principal{p}); e != nil {
-		t.Fatal(e)
-	}
-	other, e := s.BeginAccess(context.Background(), p.CredentialDigest, contract.MaintainPermission)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = s.CheckOrganizationExecution(WithOrganizationExecution(other, "one", c.Lease), "one"); !errors.Is(e, ErrOrganizationLease) {
-		t.Fatal("cross-principal execution accepted", e)
-	}
-	if _, e = s.ChangeOrganizationLease(other, "one", c.Lease, 60, true); !errors.Is(e, ErrOrganizationLease) {
-		t.Fatal("cross-principal release accepted", e)
-	}
-	if v, e := s.ClaimOrganization(other, "one", "first", 60); e != nil || v != nil {
-		t.Fatal("cross-principal claim recovered private token", e)
-	}
-}
-
-func TestOrganizationBackgroundLimitFairnessAndRevokedReservation(t *testing.T) {
-	s, ctx, p := organizationJobFixture(t)
+func TestOrganizationBackgroundLimitFairnessAndControlRevisionAdvance(t *testing.T) {
+	s, ctx := organizationJobFixture(t)
 	putOrganizationJob(t, s, ctx, "a", 1)
 	putOrganizationJob(t, s, ctx, "b", 1)
 	first, e := s.ClaimOrganizationAfter(ctx, "", "first", 60, "", true)
@@ -336,20 +304,18 @@ func TestOrganizationBackgroundLimitFairnessAndRevokedReservation(t *testing.T) 
 	if e != nil || next == nil || next.AssetID != "b" {
 		t.Fatal("failed source starves later job", next, e)
 	}
-	p.Revision++
-	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 2}, 1, []contract.Principal{p}); e != nil {
+	if e = s.PublishAccess(context.Background(), AccessHeader{System: "system", Revision: 2}, 1); e != nil {
 		t.Fatal(e)
 	}
-	fresh, e := s.BeginAccess(context.Background(), p.CredentialDigest, contract.MaintainPermission)
+	fresh, e := s.BeginAccess(context.Background(), "", contract.MaintainPermission)
 	if e != nil {
 		t.Fatal(e)
 	}
 	reclaimed, e := s.ClaimOrganizationAfter(fresh, "a", "reconnect", 60, "", true)
 	if e != nil || reclaimed == nil {
-		t.Fatal("stale principal occupies global background reservation", e)
+		t.Fatal("stale revision occupied global background reservation", e)
 	}
 	if e = s.CheckOrganizationExecution(WithOrganizationExecution(fresh, "b", next.Lease), "b"); !errors.Is(e, ErrOrganizationLease) {
-		t.Fatal("revoked work remains valid", e)
+		t.Fatal("stale revision work remained valid", e)
 	}
 }
-

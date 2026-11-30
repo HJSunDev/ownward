@@ -5,10 +5,43 @@ import (
 	"strings"
 )
 
-const ControlStateSchema = "ownward.control-state/v1"
-const UserControlStateSchema = "ownward.control-state/v2"
+const (
+	ControlStateSchema             = "ownward.control-state/v1"
+	UserControlStateSchema         = "ownward.control-state/v2"
+	LegacyAccessControlStateSchema = "ownward.control-state/v3"
+)
 
-// ControlState 保存唯一权威决定；启用用户控制后使用 v2，旧程序不能忽略权限继续打开。
+// LegacyHandoffState and LegacyAccessState exist strictly for read-only
+// recognition of historical frozen/retired v1 deployments during preflight/restore.
+// Active v2 stores never persist or enter cross-location handoff states.
+type LegacyHandoffState struct {
+	ID    string `json:"id,omitempty"`
+	Phase string `json:"phase,omitempty"`
+}
+
+type LegacyAccessState struct {
+	Handoff *LegacyHandoffState `json:"handoff,omitempty"`
+}
+
+func (a LegacyAccessState) IsFrozenOrRetired() bool {
+	return a.Handoff != nil && (a.Handoff.Phase == "frozen" || a.Handoff.Phase == "retired")
+}
+
+// PublicControlSummary exposes an explicit allowlist of non-sensitive control
+// metadata on public status and inspection surfaces. Internal secrets (such as
+// ConfirmSecret) are excluded by construction.
+type PublicControlSummary struct {
+	Schema                 string `json:"schema"`
+	Revision               uint64 `json:"revision"`
+	ActiveComposition      string `json:"active_composition"`
+	ActiveKernelGeneration string `json:"active_kernel_generation"`
+	SystemID               string `json:"system_id,omitempty"`
+	DeletionRevision       uint64 `json:"deletion_revision"`
+	HandoffPhase           string `json:"handoff_phase,omitempty"`
+}
+
+// ControlState holds the single-system authoritative control header.
+// ConfirmSecret is strictly internal (`json:"-"`) and never marshaled to public JSON.
 type ControlState struct {
 	ReadError              error                    `json:"-"`
 	Stopping               bool                     `json:"-"`
@@ -16,53 +49,75 @@ type ControlState struct {
 	Revision               uint64                   `json:"revision"`
 	ActiveComposition      string                   `json:"active_composition"`
 	ActiveKernelGeneration string                   `json:"active_kernel_generation"`
+	ConfirmSecret          string                   `json:"-"`
 	InformationControl     *InformationControlState `json:"information_control,omitempty"`
-	Access                 *AccessState             `json:"access,omitempty"`
+	Access                 *LegacyAccessState       `json:"access,omitempty"`
 }
 
-// ControlSelection selects the identities used by one control decision.
-// Omitted records remain authoritative and are not deleted by a scoped commit.
-type ControlSelection struct {
-	Credential, Principal, Operation, Handoff, Enrollment string
-	Principals                                            bool
-	Enrollments                                           bool // load only the bounded enrollment identities
-	Pending                                               string
-	After                                                 string
-	Limit                                                 int
-	RelatedPrincipals                                     []string // bounded dependencies of an in-flight management commit
-}
-type SelectedControlAuthority interface {
-	ReadSelectedControl(ControlSelection) (ControlState, error)
+func (s ControlState) PublicSummary() PublicControlSummary {
+	out := PublicControlSummary{
+		Schema:                 s.Schema,
+		Revision:               s.Revision,
+		ActiveComposition:      s.ActiveComposition,
+		ActiveKernelGeneration: s.ActiveKernelGeneration,
+	}
+	if s.InformationControl != nil {
+		out.SystemID = strings.TrimSpace(s.InformationControl.SystemID)
+		out.DeletionRevision = s.InformationControl.DeletionRevision
+	}
+	if s.Access != nil && s.Access.Handoff != nil {
+		out.HandoffPhase = s.Access.Handoff.Phase
+	}
+	return out
 }
 
-// ControlAuthority owns the one durable control decision. Mutations use a
-// compare-and-swap revision so concurrent or stale decisions fail explicitly.
+// ControlAuthority owns the durable control decision for one local store.
 type ControlAuthority interface {
 	ReadControl() ControlState
 	CompareAndSwapControl(expectedRevision uint64, next ControlState) (ControlState, error)
 }
 
 func (s ControlState) Validate() error {
-	if (s.Schema != ControlStateSchema && s.Schema != UserControlStateSchema && s.Schema != AccessControlStateSchema) || s.Revision == 0 || strings.TrimSpace(s.ActiveComposition) == "" || strings.TrimSpace(s.ActiveKernelGeneration) == "" {
+	if (s.Schema != ControlStateSchema && s.Schema != UserControlStateSchema) || s.Revision == 0 || strings.TrimSpace(s.ActiveComposition) == "" || strings.TrimSpace(s.ActiveKernelGeneration) == "" {
 		return errors.New("权威控制状态无效")
 	}
+	if s.Access != nil {
+		return errors.New("当前版本不支持跨地点控制状态")
+	}
 	if s.InformationControl != nil {
-		if s.Schema != UserControlStateSchema && s.Schema != AccessControlStateSchema {
-			return errors.New("用户控制状态必须采用 v2 契约")
-		}
-		if s.Schema == AccessControlStateSchema {
-			if s.Access == nil {
-				return errors.New("跨地点控制状态缺失")
-			}
-			if err := s.Access.Validate(); err != nil {
-				return err
-			}
-		} else if s.Access != nil {
-			return errors.New("跨地点状态必须采用 v3 契约")
+		if s.Schema != UserControlStateSchema {
+			return errors.New("信息控制状态必须采用 v2 契约")
 		}
 		return s.InformationControl.Validate()
 	}
-	if s.Schema == UserControlStateSchema || s.Schema == AccessControlStateSchema || s.Access != nil {
+	if s.Schema == UserControlStateSchema {
+		return errors.New("信息控制状态缺失")
+	}
+	return nil
+}
+
+// ValidateInspectHeader validates a control header read during read-only
+// inspection (including legacy v1 stores carrying v3 handoff metadata).
+func (s ControlState) ValidateInspectHeader() error {
+	if s.Schema == LegacyAccessControlStateSchema {
+		if s.Revision == 0 || strings.TrimSpace(s.ActiveComposition) == "" || strings.TrimSpace(s.ActiveKernelGeneration) == "" || s.InformationControl == nil || strings.TrimSpace(s.InformationControl.SystemID) == "" {
+			return errors.New("历史跨地点控制头无效")
+		}
+		return nil
+	}
+	if (s.Schema != ControlStateSchema && s.Schema != UserControlStateSchema) || s.Revision == 0 || strings.TrimSpace(s.ActiveComposition) == "" || strings.TrimSpace(s.ActiveKernelGeneration) == "" {
+		return errors.New("权威控制头无效")
+	}
+	if s.InformationControl != nil {
+		if s.Schema != UserControlStateSchema {
+			return errors.New("用户控制状态必须采用 v2 契约")
+		}
+		if strings.TrimSpace(s.InformationControl.SystemID) == "" {
+			return errors.New("权威控制头缺少体系身份")
+		}
+		return nil
+	}
+	if s.Schema == UserControlStateSchema {
 		return errors.New("用户控制状态缺失")
 	}
 	return nil

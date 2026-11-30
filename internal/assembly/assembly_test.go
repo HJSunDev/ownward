@@ -20,7 +20,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
@@ -155,11 +154,7 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = runtime.Close() })
-			ownerToken, err := runtime.UserControl().InitializeOwner("owner")
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx := informationcontrol.Authenticate(context.Background(), ownerToken)
+			ctx := context.Background()
 			created, err := runtime.Product().Create(ctx, core.CreateInput{
 				Kind: domain.KindGeneral, Content: "装配必须显式且可校验",
 				Contexts: []domain.Context{{Key: "scope", Value: "assembly"}},
@@ -196,11 +191,7 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 		t.Fatal(err)
 	}
 	defer degraded.Close()
-	ownerToken, err := degraded.UserControl().InitializeOwner("owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := informationcontrol.Authenticate(context.Background(), ownerToken)
+	ctx := context.Background()
 	res, err := degraded.Product().Create(ctx, core.CreateInput{Kind: domain.KindGeneral, Content: "明确保留既有退化语义"})
 	if err != nil || res.Organization.Status != "pending" || !strings.Contains(res.Organization.Error, "vector unavailable") {
 		t.Fatalf("unexpected vector degradation state: %#v err=%v", res, err)
@@ -230,11 +221,7 @@ func TestAssemblyBackupRestoresSQLiteAndRejectsUnsupportedArchives(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerToken, err := runtime.UserControl().InitializeOwner("owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := informationcontrol.Authenticate(context.Background(), ownerToken)
+	ctx := context.Background()
 	created, err := runtime.Product().Create(ctx, core.CreateInput{Kind: domain.KindGeneral, Content: "组合备份必须覆盖权威资产和控制状态。"})
 	if err != nil {
 		t.Fatal(err)
@@ -253,12 +240,7 @@ func TestAssemblyBackupRestoresSQLiteAndRejectsUnsupportedArchives(t *testing.T)
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	reconnectedToken, err := restored.UserControl().RecoverOwner()
-	if err != nil {
-		t.Fatal(err)
-	}
-	restoredCtx := informationcontrol.Authenticate(context.Background(), reconnectedToken)
-	actual, err := restored.Product().Read(restoredCtx, created.Information.ID)
+	actual, err := restored.Product().Read(context.Background(), created.Information.ID)
 	if err != nil || actual.Content != created.Information.Content {
 		t.Fatalf("restored asset mismatch: %#v %v", actual, err)
 	}
@@ -443,7 +425,6 @@ func testManifestWithCapabilities(t *testing.T, mode ProductSemantics, semantic 
 			config["storage_format"] = boundedstore.StorageFormatV1
 			config["sqlite_format"] = boundedstore.CurrentSQLiteFormat
 			config["asset_schema"] = boundedstore.AssetSchemaV1
-			config["owner_work_schema"] = boundedstore.OwnerWorkSchemaV1
 			config["control_schema"] = contract.ControlStateSchema
 		}
 		if role == "kernel" {

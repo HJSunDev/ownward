@@ -97,6 +97,9 @@ func (s *StreamingAssets) CreateBatch(ctx context.Context, v []contract.CreateIn
 }
 func (s *StreamingAssets) Update(ctx context.Context, v contract.UpdateInput) (contract.MutationResult, error) {
 	input := map[string]any{"id": v.ID, "expected_revision": v.ExpectedRevision}
+	if v.KeepOriginal {
+		input["keep_original"] = true
+	}
 	if v.OrganizationMode != "" {
 		input["organization_mode"] = v.OrganizationMode
 	}

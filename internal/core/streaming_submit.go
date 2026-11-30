@@ -39,7 +39,7 @@ func (s *StreamingAssets) sourcePrefix(ctx context.Context, m contract.AssetMeta
 	return string(out), nil
 }
 
-func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node streamjson.Node) (OrganizationState, error) {
+func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node streamjson.Node, batchPeerEpochs ...map[contract.AssetVersion]uint64) (OrganizationState, error) {
 	var v boundedstore.OrganizationVersion
 	var record derived.Record
 	var normalized semantics.Submission
@@ -113,9 +113,70 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 		if len(input.InputAssets) > 660 {
 			return errors.New("语义调用的输入引用超过有界批量范围")
 		}
+		claimedEpochs := map[contract.AssetVersion]uint64{}
+		if len(batchPeerEpochs) > 0 && batchPeerEpochs[0] != nil {
+			for k, ep := range batchPeerEpochs[0] {
+				claimedEpochs[k] = ep
+			}
+		}
+		if ref.AssetID != "" && ref.Revision != 0 && ref.SourceEpoch != 0 {
+			claimedEpochs[contract.AssetVersion{ID: ref.AssetID, Revision: ref.Revision}] = ref.SourceEpoch
+		}
+		for _, cand := range ref.Candidates {
+			if cand.ID != "" && cand.Revision != 0 && cand.SourceEpoch != 0 {
+				claimedEpochs[contract.AssetVersion{ID: cand.ID, Revision: cand.Revision}] = cand.SourceEpoch
+			}
+		}
+		if record.SemanticReceipt != nil {
+			for _, prev := range record.InputAssets {
+				if prev.ID != "" && prev.Revision != 0 && prev.SourceEpoch != 0 {
+					key := contract.AssetVersion{ID: prev.ID, Revision: prev.Revision}
+					if _, exists := claimedEpochs[key]; !exists {
+						claimedEpochs[key] = prev.SourceEpoch
+					}
+				}
+			}
+		}
+
+		for i := range input.InputAssets {
+			ia := &input.InputAssets[i]
+			if ia.ID == "" || ia.Revision == 0 {
+				return errors.New("语义输入引用身份或版本无效")
+			}
+			if ia.Basis != "" {
+				verifiedEp, bErr := s.verifyInputAssetBasis(ctx, ia.ID, ia.Revision, ia.Basis)
+				if bErr != nil {
+					return bErr
+				}
+				if ia.SourceEpoch != 0 && ia.SourceEpoch != verifiedEp {
+					return errors.New("补充输入资产的来源纪元与读取依据（basis）不一致")
+				}
+				ia.SourceEpoch = verifiedEp
+				ia.Basis = ""
+				continue
+			}
+			claimedEp, ok := claimedEpochs[contract.AssetVersion{ID: ia.ID, Revision: ia.Revision}]
+			if !ok || claimedEp == 0 {
+				return errors.New("补充输入资产缺少可验证的读取依据（basis），请重新读取并携带 basis 提交")
+			}
+			if ia.SourceEpoch != 0 && ia.SourceEpoch != claimedEp {
+				return errors.New("输入资产声明的来源纪元与工作领取时的纪元不一致")
+			}
+			ia.SourceEpoch = claimedEp
+		}
+
 		for _, refs := range [][]semantics.CandidateReference{ref.Candidates, record.InputAssets, input.InputAssets} {
 			if e = s.Store.ReferencesCurrent(ctx, generation, refs); e != nil {
 				return e
+			}
+		}
+		if ref.SourceEpoch != 0 {
+			curTargetEpoch, epErr := s.Store.SourceEpoch(ctx, m.ID)
+			if epErr != nil {
+				return epErr
+			}
+			if curTargetEpoch != ref.SourceEpoch {
+				return errors.New("语义目标资产更正状态已变化，请接续当前语义工作")
 			}
 		}
 		if record.SemanticReceipt == nil && v.Snapshot != ref.TargetSnapshot {
@@ -251,13 +312,17 @@ func (s *StreamingAssets) semanticSubmitTool(ctx context.Context, operation stri
 			nodes = append(nodes, n)
 		}
 	}
+	var peerEpochs map[contract.AssetVersion]uint64
+	if len(nodes) > 1 {
+		peerEpochs = s.collectBatchClaimedEpochs(ctx, nodes)
+	}
 	results := make([]SemanticSubmissionResult, 0, len(nodes))
 	for _, n := range nodes {
 		var workID string
 		e = semanticOptional(n, "work_id", &workID, 4096)
 		var state OrganizationState
 		if e == nil {
-			state, e = s.submitStreamingSemantic(ctx, n)
+			state, e = s.submitStreamingSemantic(ctx, n, peerEpochs)
 		}
 		if e != nil && key == "submission" {
 			return nil, e
@@ -274,6 +339,41 @@ func (s *StreamingAssets) semanticSubmitTool(ctx context.Context, operation stri
 		}
 		return writeJSON(w, map[string]any{"results": results})
 	})
+}
+
+func (s *StreamingAssets) collectBatchClaimedEpochs(ctx context.Context, nodes []streamjson.Node) map[contract.AssetVersion]uint64 {
+	out := map[contract.AssetVersion]uint64{}
+	_ = s.Store.WithSnapshot(ctx, func(ctx context.Context) error {
+		gen, _, err := s.Store.Generation(ctx)
+		if err != nil {
+			return nil
+		}
+		for _, n := range nodes {
+			var assetID, workID string
+			if semanticOptional(n, "asset_id", &assetID, 4096) != nil || semanticOptional(n, "work_id", &workID, 4096) != nil || assetID == "" || workID == "" {
+				continue
+			}
+			v, err := s.Store.CurrentOrganization(ctx, gen, assetID)
+			if err != nil {
+				continue
+			}
+			rec, err := s.Store.RecordHeader(ctx, v)
+			if err != nil || rec.SemanticWorkReference == nil || rec.SemanticWorkReference.ID != workID {
+				continue
+			}
+			ref := rec.SemanticWorkReference
+			if ref.AssetID != "" && ref.Revision != 0 && ref.SourceEpoch != 0 {
+				out[contract.AssetVersion{ID: ref.AssetID, Revision: ref.Revision}] = ref.SourceEpoch
+			}
+			for _, c := range ref.Candidates {
+				if c.ID != "" && c.Revision != 0 && c.SourceEpoch != 0 {
+					out[contract.AssetVersion{ID: c.ID, Revision: c.Revision}] = c.SourceEpoch
+				}
+			}
+		}
+		return nil
+	})
+	return out
 }
 
 func (s *StreamingAssets) embedSemanticAnalysis(ctx context.Context, analysis semantics.Analysis) ([]float32, error) {

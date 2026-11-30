@@ -103,7 +103,7 @@ func (s *StreamingAssets) writeCheck(ctx context.Context, w io.Writer, ref strin
 		return e
 	}
 	out.Status = "unchanged"
-	if b.Revision == now.Revision && b.Content == now.Content && b.Notes == now.Notes {
+	if b.Revision == now.Revision && b.Content == now.Content && b.Notes == now.Notes && (b.SourceEpoch == 0 || b.SourceEpoch == now.SourceEpoch) {
 		return writeJSON(w, out)
 	}
 	out.Status = "changed"
@@ -132,4 +132,54 @@ func (s *StreamingAssets) readResult(ctx context.Context, doc *streamjson.Docume
 		return s.Store.AuthorizeRetrieval(checking, stamp)
 	}
 	return &contract.StreamResult{Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))}, Close: doc.Close, Check: check}
+}
+
+func (s *StreamingAssets) verifyInputAssetBasis(ctx context.Context, assetID string, wantRev uint64, ref string) (uint64, error) {
+	curSys := contract.InformationSystem(ctx)
+	b, err := decodeInformationBasis(strings.TrimSpace(ref))
+	if err != nil || b.Schema != contract.BasisSchema || (curSys != "" && b.System == "") || b.System != curSys ||
+		b.ID == "" || b.ID != assetID || b.Revision == 0 || b.Revision != wantRev ||
+		len(b.Content) != 64 || len(b.Notes) != 64 || b.Start < 0 || b.End <= b.Start {
+		return 0, errors.New("补充输入资产的读取依据（basis）格式、身份或版本无效")
+	}
+	m, err := s.Store.ReadAssetMeta(ctx, assetID, 0)
+	if err != nil {
+		return 0, err
+	}
+	if m.Revision != wantRev {
+		return 0, errors.New("语义实际输入版本已变化")
+	}
+	hash := sha256.New()
+	if _, err = s.writeInformation(ctx, hash, m); err != nil {
+		return 0, err
+	}
+	current, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
+		if _, err := io.WriteString(w, `{"read":false`); err != nil {
+			return err
+		}
+		return s.writeReadBasisRange(ctx, w, m, hex.EncodeToString(hash.Sum(nil)), -1, -1)
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer current.Close()
+	curBasisStr, err := fieldString(current.Root(), "basis", 2048)
+	if err != nil {
+		return 0, err
+	}
+	now, err := decodeInformationBasis(curBasisStr)
+	if err != nil {
+		return 0, err
+	}
+	curEpoch, err := s.Store.SourceEpoch(ctx, assetID)
+	if err != nil {
+		return 0, err
+	}
+	if b.Revision != now.Revision || b.Content != now.Content || b.Notes != now.Notes || b.SourceEpoch == 0 || b.SourceEpoch != curEpoch {
+		return 0, errors.New("补充输入资产在读取后已发生外部更正或内容变化，请重新读取核实")
+	}
+	if curEpoch == 0 {
+		return 0, errors.New("补充输入资产缺少有效来源纪元")
+	}
+	return curEpoch, nil
 }

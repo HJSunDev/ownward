@@ -34,11 +34,24 @@ CREATE TRIGGER IF NOT EXISTS organization_stage_published AFTER UPDATE OF state 
 CREATE TRIGGER IF NOT EXISTS block_stage_owner AFTER INSERT ON vector_blocks WHEN NEW.state<>'active' BEGIN INSERT INTO staging_owners SELECT 'vector_block',CAST(NEW.id AS TEXT),value FROM store_meta WHERE key='run_epoch'; END;
 CREATE TRIGGER IF NOT EXISTS block_stage_published AFTER UPDATE OF state ON vector_blocks WHEN NEW.state='active' BEGIN DELETE FROM staging_owners WHERE kind='vector_block' AND id=CAST(NEW.id AS TEXT); END;
 CREATE TABLE IF NOT EXISTS invalidation_jobs(asset TEXT NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,forget INTEGER NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(asset,revision,snapshot,forget)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS forget_operations(id TEXT PRIMARY KEY,principal TEXT NOT NULL,digest TEXT NOT NULL,state TEXT NOT NULL,targets INTEGER NOT NULL DEFAULT 0,terms INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS forget_operations(
+ id TEXT PRIMARY KEY,
+ principal TEXT NOT NULL,
+ instance_id TEXT NOT NULL DEFAULT '',
+ deletion_epoch INTEGER NOT NULL DEFAULT 0,
+ digest TEXT NOT NULL,
+ target_hash TEXT NOT NULL DEFAULT '',
+ state TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT '',
+ targets INTEGER NOT NULL DEFAULT 0,
+ terms INTEGER NOT NULL DEFAULT 0,
+ proposed_at INTEGER NOT NULL DEFAULT 0,
+ request_json BLOB NOT NULL DEFAULT X'',
+ error TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS forget_targets(operation TEXT NOT NULL REFERENCES forget_operations(id),asset TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(operation,asset)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS forget_target_asset ON forget_targets(asset,operation);
 CREATE VIEW IF NOT EXISTS live_assets AS SELECT a.* FROM assets a WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state IN ('cleaning','complete'));
-CREATE INDEX IF NOT EXISTS control_payload ON control_records(payload);
 CREATE INDEX IF NOT EXISTS organization_state ON organizations(state,id) WHERE state<>'active';
 CREATE INDEX IF NOT EXISTS block_state ON vector_blocks(state,id);
 CREATE INDEX IF NOT EXISTS cursor_expiry ON navigation_cursors(expires,id);
@@ -57,26 +70,4 @@ CREATE TABLE IF NOT EXISTS rebuild_state(
  round INTEGER NOT NULL DEFAULT 0,
  updated_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS upgrade_sessions(
- id TEXT PRIMARY KEY,
- target_store TEXT NOT NULL,
- fence_token TEXT NOT NULL,
- state TEXT NOT NULL,
- created_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS upgrade_progress(
- key TEXT PRIMARY KEY,
- value TEXT NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS precomputed_vectors(
- asset TEXT NOT NULL,
- revision INTEGER NOT NULL,
- payload_digest TEXT NOT NULL,
- org_snapshot TEXT NOT NULL,
- space TEXT NOT NULL,
- dimensions INTEGER NOT NULL,
- data BLOB NOT NULL,
- digest BLOB NOT NULL,
- PRIMARY KEY(asset,revision,payload_digest,org_snapshot,space)
-) WITHOUT ROWID;
 `

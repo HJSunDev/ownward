@@ -277,7 +277,11 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 	if err = notes.WriteJSON(notesHash); err != nil {
 		return err
 	}
-	basis, _ := json.Marshal(informationBasis{contract.BasisSchema, contract.InformationSystem(ctx), m.ID, m.Revision, fingerprint, hex.EncodeToString(notesHash.Sum(nil)), int(start), int(end)})
+	srcEpoch, err := s.Store.SourceEpoch(ctx, m.ID)
+	if err != nil {
+		return err
+	}
+	basis, _ := json.Marshal(informationBasis{contract.BasisSchema, contract.InformationSystem(ctx), m.ID, m.Revision, fingerprint, hex.EncodeToString(notesHash.Sum(nil)), int(start), int(end), srcEpoch})
 	if _, err = io.WriteString(w, `],"basis":`); err != nil {
 		return err
 	}

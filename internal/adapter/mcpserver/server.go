@@ -91,10 +91,24 @@ type UpdateInput struct {
 	Relations        *[]domain.ExplicitRelation `json:"explicit_relations,omitempty" jsonschema:"完整明确关系列表；同资料附加说明以 qualifies 指向自身并提供 selector。"`
 	ID               string                     `json:"id" jsonschema:"稳定的信息标识"`
 	ExpectedRevision uint64                     `json:"expected_revision" jsonschema:"调用方最后读取到的版本，用于避免覆盖并发更新"`
+	KeepOriginal     bool                       `json:"keep_original,omitempty" jsonschema:"设为 true 时将更新前版本留存至原件表供追溯；默认 false"`
 	Content          *string                    `json:"content,omitempty" jsonschema:"更新后的完整信息内容"`
 	Kind             *string                    `json:"kind,omitempty" jsonschema:"兼容既有资产的可选字段；通常省略，不参与自主语义组织"`
 	Contexts         *[]domain.Context          `json:"contexts,omitempty" jsonschema:"更新后的完整场景集合；空数组表示清除场景"`
 	Source           *domain.Source             `json:"source,omitempty" jsonschema:"更新后的来源"`
+}
+
+type ForgetRequestInput struct {
+	ID      string                  `json:"id" jsonschema:"调用方为本次遗忘提议指定的唯一操作标识"`
+	Targets []contract.AssetVersion `json:"targets" jsonschema:"拟永久遗忘的整项资产身份与当前版本号，一到六十四项；局部修改须使用 ownward_update"`
+}
+
+type ForgetStatusInput struct {
+	ID string `json:"id" jsonschema:"遗忘提议的操作标识"`
+}
+
+type ForgetReceiptOutput struct {
+	Receipt contract.ForgetReceipt `json:"receipt"`
 }
 
 type UpdateOutput struct {
@@ -170,7 +184,16 @@ func New(service contract.ProductCapability, version string) *Server {
 		&mcp.ServerOptions{Instructions: service.Rules(context.Background()), Capabilities: &mcp.ServerCapabilities{}},
 	)
 	value := &Server{service: service, server: server}
-	value.addManagementTools()
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ownward_forget_request",
+		Description: "登记整项资产永久遗忘提议（不执行任何删除，局部改写须用 ownward_update）。返回服务端权威原文预览与终端确认指引；仅人类在真实终端运行 ownward forget --approve 输入核验码后才会执行擦除。",
+		Annotations: closedWorldAnnotations(false, false, true),
+	}, value.forgetRequest)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ownward_forget_status",
+		Description: "按遗忘操作标识只读查询当前状态（awaiting_owner_confirmation、declined、cleaning 或 completed）。",
+		Annotations: closedWorldAnnotations(true, false, true),
+	}, value.forgetStatus)
 	mcp.AddTool(server, &mcp.Tool{Name: "ownward_check", Description: "重新使用旧材料前批量核对实际取得的 basis。变化则重新读取来源及相关说明；未变仅证明来源状态，不能证明当前适用性或信息完整。", Annotations: closedWorldAnnotations(true, false, true)}, value.check)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_rules",
@@ -224,8 +247,8 @@ func New(service contract.ProductCapability, version string) *Server {
 	}, value.navigate)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_semantic_work",
-		Description: "以独立的语义能力角色取得待理解的有界工作。只分析工作中的资产和各自候选上下文，不使用当前任务意图，也不直接修改资产或关系图；关系涉及本项资产；引用同次调用额外提供的资料时，用 input_assets 声明完整输入的身份与版本，按提交契约判断。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: "以独立的语义能力角色取得待理解的有界工作。只分析工作中的资产和各自候选上下文，不使用当前任务意图，也不直接修改资产或关系图；关系涉及本项资产；引用工作候选之外另行读取的补充资料时，用 input_assets 一并携带身份、版本与读取取得的 basis。",
+		Annotations: closedWorldAnnotations(false, false, true),
 	}, value.semanticWork)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_semantic_submit",
@@ -427,6 +450,7 @@ func (s *Server) update(ctx context.Context, _ *mcp.CallToolRequest, input Updat
 		Relations:        input.Relations,
 		ID:               input.ID,
 		ExpectedRevision: input.ExpectedRevision,
+		KeepOriginal:     input.KeepOriginal,
 		Content:          input.Content,
 		Contexts:         input.Contexts,
 		Source:           input.Source,
@@ -443,6 +467,30 @@ func (s *Server) update(ctx context.Context, _ *mcp.CallToolRequest, input Updat
 		return nil, UpdateOutput{}, err
 	}
 	return nil, UpdateOutput{Result: result}, nil
+}
+
+func (s *Server) forgetRequest(ctx context.Context, _ *mcp.CallToolRequest, input ForgetRequestInput) (*mcp.CallToolResult, ForgetReceiptOutput, error) {
+	fc, ok := s.service.(contract.ForgetControl)
+	if !ok {
+		return nil, ForgetReceiptOutput{}, fmt.Errorf("当前服务未启用遗忘提议接口")
+	}
+	rec, err := fc.ProposeForget(ctx, contract.ForgetRequest{ID: input.ID, Targets: input.Targets})
+	if err != nil {
+		return nil, ForgetReceiptOutput{}, err
+	}
+	return nil, ForgetReceiptOutput{Receipt: rec}, nil
+}
+
+func (s *Server) forgetStatus(ctx context.Context, _ *mcp.CallToolRequest, input ForgetStatusInput) (*mcp.CallToolResult, ForgetReceiptOutput, error) {
+	fc, ok := s.service.(contract.ForgetControl)
+	if !ok {
+		return nil, ForgetReceiptOutput{}, fmt.Errorf("当前服务未启用遗忘状态查询接口")
+	}
+	rec, err := fc.ForgetStatus(ctx, input.ID)
+	if err != nil {
+		return nil, ForgetReceiptOutput{}, err
+	}
+	return nil, ForgetReceiptOutput{Receipt: rec}, nil
 }
 
 func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest, input SearchInput) (*mcp.CallToolResult, SearchOutput, error) {

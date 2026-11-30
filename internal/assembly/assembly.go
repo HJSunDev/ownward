@@ -41,13 +41,16 @@ const (
 // Open. ProductSemantics is mandatory; providers cannot select a mode by being
 // nil, and no boolean or constructor default participates in the decision.
 type Request struct {
-	DataDir           string
-	RestoreBackup     string
-	ProductSemantics  ProductSemantics
-	OrganizedProvider contract.SemanticCapability
-	OrganizedVector   contract.VectorCapability
-	VectorBundleDir   string
-	AllowProbingOpen  bool
+	DataDir             string
+	RestoreBackup       string
+	RestoreNewSystemID  bool
+	RestoreDropDrafts   bool
+	RestoreDraftExport  string
+	AllowDerivedRebuild bool
+	ProductSemantics    ProductSemantics
+	OrganizedProvider   contract.SemanticCapability
+	OrganizedVector     contract.VectorCapability
+	VectorBundleDir     string
 }
 
 type Runtime struct {
@@ -116,13 +119,6 @@ func (r *Runtime) Backup(destination string) error {
 		return errors.New("装配运行时尚未打开资产权威")
 	}
 	return r.backup(destination)
-}
-
-func (r *Runtime) ExportHandoff(destination string) error {
-	if r == nil || r.streaming == nil {
-		return errors.New("装配运行时尚未打开资产权威")
-	}
-	return r.streaming.Store.ExportDeploymentArchive(context.Background(), filepath.Join(destination, "authority.zip"))
 }
 
 func (r *Runtime) Close() error {

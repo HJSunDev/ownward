@@ -169,27 +169,28 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 	}
 }
 
-func TestSnapshotRestoreKeepsDeletionAndInvalidatesCredentials(t *testing.T) {
-	s := retrievalStore(t)
+func TestSnapshotRestoreKeepsDeletionAndRotatesConfirmSecret(t *testing.T) {
 	ctx := context.Background()
-	p := contract.Principal{ID: "owner", Revision: 1, CredentialDigest: strings.Repeat("a", 64), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission, contract.ManagePermission}}
-	if e := s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 1}, 0, []contract.Principal{p}); e != nil {
+	srcRoot := t.TempDir()
+	o := deploymentOptions()
+	o.Initialize = func(ctx context.Context, s *Store, _ string) error {
+		_, err := s.OpenControlAuthority(ctx, contract.ControlState{
+			Schema:                 contract.ControlStateSchema,
+			Revision:               1,
+			ActiveComposition:      "comp",
+			ActiveKernelGeneration: "kern",
+		})
+		return err
+	}
+	s, e := OpenDeployment(ctx, srcRoot, o)
+	if e != nil {
 		t.Fatal(e)
 	}
+	defer s.Close()
 	putRetrievalAsset(t, s, domain.Information{ID: "a", Revision: 1, Content: "private backup original"})
 	putRetrievalAsset(t, s, domain.Information{ID: "b", Revision: 1, Content: "keep exactly"})
 	snapshot, e := s.Snapshot(ctx)
 	if e != nil {
-		t.Fatal(e)
-	}
-	// Simulate an older copy outside the controlled directory. Restore must overlay
-	// the current deletion ledger even when that old file could not be erased.
-	external := filepath.Join(t.TempDir(), "old.sqlite")
-	raw, e := os.ReadFile(snapshot.Path)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = os.WriteFile(external, raw, 0600); e != nil {
 		t.Fatal(e)
 	}
 	if e = s.StageForget(ctx, "delete-a", []ForgetTarget{{"a", 1}}); e != nil {
@@ -202,26 +203,33 @@ func TestSnapshotRestoreKeepsDeletionAndInvalidatesCredentials(t *testing.T) {
 	if _, e = os.Stat(snapshot.Path); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal("controlled backup survived forgetting", e)
 	}
-	budget, _ := resourcebudget.New(16*resourcebudget.MiB, resourcebudget.MiB)
-	restored, e := s.RestoreSnapshot(ctx, StorageSnapshot{Path: external, SHA256: snapshot.SHA256}, filepath.Join(t.TempDir(), "restored.sqlite"), Options{Budget: budget})
+	origCS := (&ControlAuthority{s}).ReadControl()
+	archivePath := filepath.Join(t.TempDir(), "after-forget.zip")
+	if e := s.ExportArchive(ctx, archivePath); e != nil {
+		t.Fatal(e)
+	}
+	budget, _ := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+	dstRoot := filepath.Join(t.TempDir(), "restored-deploy")
+	restoredCS, e := RestoreArchive(ctx, archivePath, dstRoot, Options{Budget: budget})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if restoredCS.ConfirmSecret == origCS.ConfirmSecret {
+		t.Fatal("restored confirm_secret was not rotated")
+	}
+	restored, e := OpenDeployment(ctx, dstRoot, DeploymentOptions{Options: Options{Budget: budget}})
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer restored.Close()
 	if _, e = restored.ReadAssetMeta(ctx, "a", 0); !errors.Is(e, ErrNotFound) {
-		t.Fatal("old backup resurrected deletion", e)
+		t.Fatal("backup resurrected deletion", e)
 	}
 	if got := readTest(t, restored, "b"); got != "keep exactly" {
 		t.Fatal(got)
 	}
 	if n := countTest(t, restored, "SELECT documents FROM lexical_stats"); n != 1 {
 		t.Fatal("restored lexical statistics include forgotten material", n)
-	}
-	if _, e = restored.BeginAccess(ctx, p.CredentialDigest, contract.ReadPermission); !errors.Is(e, ErrAccess) {
-		t.Fatal("restored old credential active", e)
-	}
-	if n := countTest(t, restored, "SELECT count(*) FROM access_principals WHERE id='owner'"); n != 1 {
-		t.Fatal("lost ownership identity")
 	}
 }
 
@@ -383,7 +391,7 @@ func TestWALOrdinaryAdmissionPreservesControlReserve(t *testing.T) {
 	if !errors.Is(e, context.DeadlineExceeded) {
 		t.Fatal("new reader admitted behind WAL barrier", e)
 	}
-	if e = s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 1}, 0, nil); e != nil {
+	if e = s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 1}, 0); e != nil {
 		t.Fatal("control blocked by ordinary backlog", e)
 	}
 	if c.ctx.Err() != nil {
@@ -398,28 +406,40 @@ func TestWALOrdinaryAdmissionPreservesControlReserve(t *testing.T) {
 }
 
 func TestSnapshotRejectsCorruptionAndCancellation(t *testing.T) {
-	s := retrievalStore(t)
 	ctx := context.Background()
-	if e := s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 1}, 0, nil); e != nil {
-		t.Fatal(e)
+	srcRoot := t.TempDir()
+	o := deploymentOptions()
+	o.Initialize = func(ctx context.Context, s *Store, _ string) error {
+		_, err := s.OpenControlAuthority(ctx, contract.ControlState{
+			Schema:                 contract.ControlStateSchema,
+			Revision:               1,
+			ActiveComposition:      "comp",
+			ActiveKernelGeneration: "kern",
+		})
+		return err
 	}
-	snapshot, e := s.Snapshot(ctx)
+	s, e := OpenDeployment(ctx, srcRoot, o)
 	if e != nil {
 		t.Fatal(e)
 	}
-	b, e := os.ReadFile(snapshot.Path)
+	defer s.Close()
+	archivePath := filepath.Join(t.TempDir(), "valid.zip")
+	if e := s.ExportArchive(ctx, archivePath); e != nil {
+		t.Fatal(e)
+	}
+	b, e := os.ReadFile(archivePath)
 	if e != nil {
 		t.Fatal(e)
 	}
-	b[len(b)-1] ^= 1
-	damaged := filepath.Join(t.TempDir(), "damaged.sqlite")
+	// Flip a byte inside the stored sqlite payload near the middle of the archive.
+	b[len(b)/2] ^= 0xff
+	damaged := filepath.Join(t.TempDir(), "damaged.zip")
 	if e = os.WriteFile(damaged, b, 0600); e != nil {
 		t.Fatal(e)
 	}
-	destination := filepath.Join(t.TempDir(), "restore.sqlite")
-	if restored, e := s.RestoreSnapshot(ctx, StorageSnapshot{Path: damaged, SHA256: snapshot.SHA256}, destination, Options{Budget: s.budget}); e == nil {
-		restored.Close()
-		t.Fatal("corrupt snapshot accepted")
+	destination := filepath.Join(t.TempDir(), "restore-deploy")
+	if _, e := RestoreArchive(ctx, damaged, destination, Options{Budget: s.budget}); e == nil {
+		t.Fatal("corrupt archive accepted")
 	}
 	if _, e = os.Stat(destination); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal("failed restore left visible destination", e)

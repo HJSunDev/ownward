@@ -12,6 +12,7 @@ type Record struct {
 	Schema                string                         `json:"schema"`
 	AssetID               string                         `json:"asset_id"`
 	AssetRevision         uint64                         `json:"asset_revision"`
+	SourceEpoch           uint64                         `json:"source_epoch,omitempty"`
 	GeneratedAt           time.Time                      `json:"generated_at"`
 	Provider              string                         `json:"provider"`
 	Status                string                         `json:"status"`
@@ -48,20 +49,50 @@ func Inputs(record Record) []semantics.CandidateReference {
 	if record.SemanticWorkReference != nil {
 		values = append(values, record.SemanticWorkReference.Candidates...)
 	}
-	for _, relation := range record.Analysis.Relations {
-		values = append(values, semantics.CandidateReference{ID: relation.TargetID, Revision: relation.TargetRevision})
-		if relation.InferredBy != "" {
-			values = append(values, semantics.CandidateReference{ID: relation.InferredBy, Revision: relation.TargetRevision})
+	knownEpochs := make(map[string]uint64, len(values))
+	for _, v := range values {
+		if v.ID != "" && v.SourceEpoch != 0 {
+			knownEpochs[v.ID] = v.SourceEpoch
 		}
 	}
-	seen := map[semantics.CandidateReference]bool{}
+	for _, relation := range record.Analysis.Relations {
+		values = append(values, semantics.CandidateReference{
+			ID:          relation.TargetID,
+			Revision:    relation.TargetRevision,
+			SourceEpoch: knownEpochs[relation.TargetID],
+		})
+		if relation.InferredBy != "" {
+			values = append(values, semantics.CandidateReference{
+				ID:          relation.InferredBy,
+				Revision:    relation.TargetRevision,
+				SourceEpoch: knownEpochs[relation.InferredBy],
+			})
+		}
+	}
+	type depKey struct {
+		id       string
+		revision uint64
+		snapshot string
+	}
+	seen := make(map[depKey]int, len(values))
 	result := make([]semantics.CandidateReference, 0, len(values))
 	for _, v := range values {
 		v.Similarity = 0
-		if v.ID != "" && v.ID != record.AssetID && !seen[v] {
-			result = append(result, v)
-			seen[v] = true
+		if v.SourceEpoch == 0 {
+			v.SourceEpoch = knownEpochs[v.ID]
 		}
+		if v.ID == "" || v.ID == record.AssetID {
+			continue
+		}
+		key := depKey{id: v.ID, revision: v.Revision, snapshot: v.OrganizationSnapshot}
+		if idx, exists := seen[key]; exists {
+			if result[idx].SourceEpoch == 0 && v.SourceEpoch != 0 {
+				result[idx].SourceEpoch = v.SourceEpoch
+			}
+			continue
+		}
+		seen[key] = len(result)
+		result = append(result, v)
 	}
 	return result
 }

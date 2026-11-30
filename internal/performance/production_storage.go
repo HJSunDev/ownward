@@ -120,17 +120,17 @@ type ProductionStorageBreakdown struct {
 }
 
 type ExecutionTelemetry struct {
-	GOMAXPROCS               int     `json:"gomaxprocs"`
-	GOMEMLIMITMiB            int     `json:"gomemlimit_mib"`
-	PriorityClass            string  `json:"priority_class"`
-	DriverPeakWorkingSetMiB  float64 `json:"driver_peak_working_set_mib"`
-	ChildPeakWorkingSetMiB   float64 `json:"child_peak_working_set_mib"`
-	FixtureWriteMs           int64   `json:"fixture_write_ms"`
-	SetupMs                  int64   `json:"setup_ms"`
-	MaintainMs               int64   `json:"maintain_ms"`
-	BackupMs                 int64   `json:"backup_ms"`
-	CompactAndVerifyMs       int64   `json:"compact_and_verify_ms"`
-	TotalMs                  int64   `json:"total_ms"`
+	GOMAXPROCS              int     `json:"gomaxprocs"`
+	GOMEMLIMITMiB           int     `json:"gomemlimit_mib"`
+	PriorityClass           string  `json:"priority_class"`
+	DriverPeakWorkingSetMiB float64 `json:"driver_peak_working_set_mib"`
+	ChildPeakWorkingSetMiB  float64 `json:"child_peak_working_set_mib"`
+	FixtureWriteMs          int64   `json:"fixture_write_ms"`
+	SetupMs                 int64   `json:"setup_ms"`
+	MaintainMs              int64   `json:"maintain_ms"`
+	BackupMs                int64   `json:"backup_ms"`
+	CompactAndVerifyMs      int64   `json:"compact_and_verify_ms"`
+	TotalMs                 int64   `json:"total_ms"`
 }
 
 type ProductionStorageReport struct {
@@ -280,9 +280,9 @@ func RunProductionStorage(ctx context.Context, options ProductionStorageOptions)
 		}
 	}
 
-	// 1. Initialize authentic empty SQLite deployment & owner authority via the real candidate binary.
+	// 1. Initialize authentic empty SQLite deployment & authority via the real candidate binary.
 	t1 := time.Now()
-	peakSetup, err := runCandidateBinary(ctx, binaryAbs, envDir, "setup", "-data-dir", dataDir)
+	peakSetup, err := runCandidateBinary(ctx, binaryAbs, envDir, "maintain", "-data-dir", dataDir)
 	updatePeak(peakSetup)
 	if err != nil {
 		return ProductionStorageReport{}, fmt.Errorf("候选二进制初始化部署失败: %w", err)
@@ -394,8 +394,8 @@ func RunProductionStorage(ctx context.Context, options ProductionStorageOptions)
 			CompactAndVerifyMs:      compactAndVerifyMs,
 			TotalMs:                 totalMs,
 		},
-		WorkloadStats:          written.workloadStats,
-		Breakdown:              &measured.Breakdown,
+		WorkloadStats: written.workloadStats,
+		Breakdown:     &measured.Breakdown,
 	}
 	report.Checks = []ProductionStorageCheck{
 		{Name: "production-record-count", Passed: options.Scale == expectedScale, Actual: float64(options.Scale), Maximum: float64(expectedScale), Unit: "items"},
@@ -1145,11 +1145,7 @@ func prepareReleaseFixture(ctx context.Context, dataDir string, scale, dimension
 		return 0, 0, 0, err
 	}
 	defer os.RemoveAll(archiveDir)
-	fullArchivePath := filepath.Join(archiveDir, "deployment.zip")
-	if err := store.ExportDeploymentArchive(ctx, fullArchivePath); err != nil {
-		_ = store.Close()
-		return 0, 0, 0, err
-	}
+	storeID := store.StoreID()
 	archivePath := filepath.Join(archiveDir, "authority.zip")
 	if err := store.ExportArchive(ctx, archivePath); err != nil {
 		_ = store.Close()
@@ -1158,7 +1154,7 @@ func prepareReleaseFixture(ctx context.Context, dataDir string, scale, dimension
 	if err := store.Close(); err != nil {
 		return 0, 0, 0, err
 	}
-	fullSQLiteBytes, err := compactedArchiveSQLiteBytes(ctx, fullArchivePath, filepath.Join(archiveDir, "deployment-compacted.sqlite"))
+	fullSQLiteBytes, err := compactedDeploymentSQLiteBytes(ctx, filepath.Join(dataDir, "stores", storeID, "ownward.sqlite"), filepath.Join(archiveDir, "deployment-compacted.sqlite"))
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -1201,35 +1197,19 @@ func nonSQLiteDirectorySize(root string) (int64, error) {
 	return total, err
 }
 
-func compactedArchiveSQLiteBytes(ctx context.Context, archivePath, scratchDBPath string) (int64, error) {
-	zr, err := zip.OpenReader(archivePath)
+func compactedDeploymentSQLiteBytes(ctx context.Context, sourceDBPath, scratchDBPath string) (int64, error) {
+	in, err := os.Open(sourceDBPath)
 	if err != nil {
 		return 0, err
 	}
-	defer zr.Close()
-	var found bool
-	for _, f := range zr.File {
-		if f.Name == "ownward.sqlite" {
-			rc, err := f.Open()
-			if err != nil {
-				return 0, err
-			}
-			out, err := os.OpenFile(scratchDBPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-			if err != nil {
-				_ = rc.Close()
-				return 0, err
-			}
-			_, copyErr := io.Copy(out, rc)
-			err = errors.Join(copyErr, rc.Close(), out.Sync(), out.Close())
-			if err != nil {
-				return 0, err
-			}
-			found = true
-			break
-		}
+	out, err := os.OpenFile(scratchDBPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = in.Close()
+		return 0, err
 	}
-	if !found {
-		return 0, errors.New("部署备份缺少 SQLite 数据文件")
+	_, copyErr := io.Copy(out, in)
+	if err := errors.Join(copyErr, in.Close(), out.Sync(), out.Close()); err != nil {
+		return 0, err
 	}
 	db, err := sql.Open("sqlite", scratchDBPath)
 	if err != nil {

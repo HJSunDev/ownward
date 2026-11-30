@@ -2,6 +2,11 @@ module github.com/HJSunDev/ownward
 
 go 1.25.0
 
+ignore (
+	collab
+	dist
+)
+
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.6.1

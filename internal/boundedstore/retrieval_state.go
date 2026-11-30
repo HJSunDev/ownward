@@ -67,13 +67,13 @@ func (s *Store) RecordHeader(ctx context.Context, v OrganizationVersion) (derive
 	}
 	var blob []byte
 	var asset, snapshot, status, genSpace string
-	var revision uint64
+	var revision, sourceEpoch uint64
 	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.snapshot,o.status,g.space
+		return q.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.source_epoch,o.snapshot,o.status,g.space
  FROM organization_headers h
  JOIN organizations o ON o.id=h.organization
  JOIN generations g ON g.seq=o.gen_id
- WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &snapshot, &status, &genSpace)
+ WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &sourceEpoch, &snapshot, &status, &genSpace)
 	})
 	if e != nil {
 		return out, e
@@ -85,7 +85,9 @@ func (s *Store) RecordHeader(ctx context.Context, v OrganizationVersion) (derive
 	if v.Snapshot != "" {
 		snapshot = v.Snapshot
 	}
-	return reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace), nil
+	out = reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace)
+	out.SourceEpoch = sourceEpoch
+	return out, nil
 }
 
 func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) {

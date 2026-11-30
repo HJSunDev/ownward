@@ -29,7 +29,6 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 	}
 
 	mcpData := filepath.Join(root, "mcp-data")
-	runPackagedCLI(t, binary, root, "setup", "--data-dir", mcpData)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "isolated-release-test", Version: "1"}, nil)
@@ -166,8 +165,11 @@ func (fakeHTTPMCPServer) HTTPHandler() http.Handler {
 func TestSharedMCPServicePublishesAuthenticatedIdentityAndShutsDown(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	descriptorPath := filepath.Join(dataDir, "runtime", "mcp-service.json")
+	controlPath := filepath.Join(dataDir, "runtime", "mcp-control.json")
 	t.Setenv(sharedMCPDescriptorEnvironment, descriptorPath)
+	t.Setenv(sharedMCPControlDescriptorEnvironment, controlPath)
 	t.Setenv(sharedMCPTokenEnvironment, "test-token")
+	t.Setenv(sharedMCPControlTokenEnvironment, "test-control-token")
 	t.Setenv(sharedMCPIdentityEnvironment, "sha256:"+strings.Repeat("a", 64))
 	result := make(chan error, 1)
 	go func() {
@@ -185,6 +187,10 @@ func TestSharedMCPServicePublishesAuthenticatedIdentityAndShutsDown(t *testing.T
 	}
 	if descriptor == nil {
 		t.Fatal("shared service did not publish its descriptor")
+	}
+	ctrlDesc, err := readSharedMCPControlDescriptor(controlPath)
+	if err != nil || ctrlDesc.ControlToken != "test-control-token" || ctrlDesc.ServiceIdentity != descriptor.ServiceIdentity {
+		t.Fatalf("shared service control descriptor mismatch: %v %#v", err, ctrlDesc)
 	}
 	identity, err := probeSharedMCP(context.Background(), descriptor)
 	if err != nil || identity != descriptor.ServiceIdentity {
@@ -208,6 +214,9 @@ func TestSharedMCPServicePublishesAuthenticatedIdentityAndShutsDown(t *testing.T
 	}
 	if _, err := os.Stat(descriptorPath); !os.IsNotExist(err) {
 		t.Fatalf("shared descriptor survived owner shutdown: %v", err)
+	}
+	if _, err := os.Stat(controlPath); !os.IsNotExist(err) {
+		t.Fatalf("shared control descriptor survived owner shutdown: %v", err)
 	}
 }
 

@@ -231,7 +231,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			_ = tx.Rollback()
 			return err
 		}
-		stmtOrg, err := prep("INSERT INTO organizations(gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq) VALUES(?,?,?,?,'active',?,?,0,?)")
+		stmtOrg, err := prep("INSERT INTO organizations(gen_id,asset,revision,source_epoch,snapshot,state,status,work_id,expected,pub_seq) VALUES(?,?,?,?,?,'active',?,?,0,?)")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -251,7 +251,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			_ = tx.Rollback()
 			return err
 		}
-		stmtDep, err := prep("INSERT OR IGNORE INTO dependencies(organization,asset,revision,snapshot) VALUES(?,?,?,?)")
+		stmtDep, err := prep("INSERT OR IGNORE INTO dependencies(organization,asset,revision,source_epoch,snapshot) VALUES(?,?,?,?,?)")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -383,6 +383,11 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 					if _, err := stmtExplicitLink.ExecContext(ctx, payloadID, rOrd, rel.TargetID, qualifies, startRune, endRune); err != nil {
 						return err
 					}
+					if qualifies && rel.TargetID != "" && rel.TargetID != asset.ID {
+						if _, err := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", rel.TargetID); err != nil {
+							return err
+						}
+					}
 				}
 
 				clear(termMap)
@@ -474,7 +479,11 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 					workID = rec.SemanticWorkReference.ID
 				}
 				pubSeq := seededOrgs
-				resOrg, err := stmtOrg.ExecContext(ctx, genSeq, asset.ID, rec.AssetRevision, snap, rec.Status, workID, pubSeq)
+				orgSourceEpoch := rec.SourceEpoch
+				if orgSourceEpoch == 0 {
+					orgSourceEpoch = rec.AssetRevision
+				}
+				resOrg, err := stmtOrg.ExecContext(ctx, genSeq, asset.ID, rec.AssetRevision, orgSourceEpoch, snap, rec.Status, workID, pubSeq)
 				if err != nil {
 					return err
 				}
@@ -530,7 +539,11 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 
 				for _, ref := range rec.InputAssets {
 					if ref.ID != "" && ref.ID != asset.ID {
-						if _, err := stmtDep.ExecContext(ctx, orgID, ref.ID, ref.Revision, ref.OrganizationSnapshot); err != nil {
+						depEpoch := ref.SourceEpoch
+						if depEpoch == 0 {
+							depEpoch = ref.Revision
+						}
+						if _, err := stmtDep.ExecContext(ctx, orgID, ref.ID, ref.Revision, depEpoch, ref.OrganizationSnapshot); err != nil {
 							if orgDoc != nil {
 								orgDoc.Close()
 							}
@@ -541,7 +554,11 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 				if rec.SemanticWorkReference != nil {
 					for _, ref := range rec.SemanticWorkReference.Candidates {
 						if ref.ID != "" && ref.ID != asset.ID {
-							if _, err := stmtDep.ExecContext(ctx, orgID, ref.ID, ref.Revision, ref.OrganizationSnapshot); err != nil {
+							depEpoch := ref.SourceEpoch
+							if depEpoch == 0 {
+								depEpoch = ref.Revision
+							}
+							if _, err := stmtDep.ExecContext(ctx, orgID, ref.ID, ref.Revision, depEpoch, ref.OrganizationSnapshot); err != nil {
 								if orgDoc != nil {
 									orgDoc.Close()
 								}
@@ -610,7 +627,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 				for _, rel := range rec.Analysis.Relations {
 					for _, depID := range []string{rel.TargetID, rel.InferredBy} {
 						if depID != "" && depID != asset.ID && rel.TargetRevision != 0 {
-							if _, err := stmtDep.ExecContext(ctx, orgID, depID, rel.TargetRevision, ""); err != nil {
+							if _, err := stmtDep.ExecContext(ctx, orgID, depID, rel.TargetRevision, rel.TargetRevision, ""); err != nil {
 								if orgDoc != nil {
 									orgDoc.Close()
 								}
@@ -835,6 +852,8 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 	}
 	if _, err := finalTx.ExecContext(ctx, `DROP TABLE IF EXISTS seed_postings_stage;
  DELETE FROM staging_owners WHERE kind='payload' AND EXISTS(SELECT 1 FROM payloads p WHERE p.id=staging_owners.id AND p.state='published');
+ UPDATE organizations SET source_epoch=coalesce((SELECT revision FROM source_epochs WHERE id=organizations.asset), organizations.revision);
+ UPDATE dependencies SET source_epoch=coalesce((SELECT revision FROM source_epochs WHERE id=dependencies.asset), dependencies.revision);
  CREATE INDEX IF NOT EXISTS postings_document ON postings(payload,term);`); err != nil {
 		_ = finalTx.Rollback()
 		return err

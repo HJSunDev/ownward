@@ -11,7 +11,6 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
 )
@@ -24,11 +23,6 @@ func TestBoundedForgetCleansTransportCopyWithoutDeletingOtherSource(t *testing.T
 		t.Fatal(e)
 	}
 	defer r.Close()
-	token, e := r.UserControl().InitializeOwner("test owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	a, e := r.Product().Create(ctx, contract.CreateInput{Content: strings.Repeat("forgotten original ", 1000)})
 	if e != nil {
 		t.Fatal(e)
@@ -75,12 +69,9 @@ func TestBoundedForgetCleansTransportCopyWithoutDeletingOtherSource(t *testing.T
 	if scope.Disk.Used() < 10000 {
 		t.Fatal("transport fixture not retained")
 	}
-	_, e = r.Management().Manage(ctx, contract.ManagementRequest{ID: "forget-copy", Operation: "forget", Targets: []contract.AssetVersion{{ID: a.Information.ID, Revision: 1}}})
-	if e != nil {
-		t.Fatal(e)
-	}
+	_ = approveForgetRuntime(t, r, ctx, "forget-copy", []contract.AssetVersion{{ID: a.Information.ID, Revision: 1}})
 	for {
-		receipt, e := r.Management().Receipt(ctx, "forget-copy")
+		receipt, e := r.Management().ForgetStatus(ctx, "forget-copy")
 		if e != nil {
 			t.Fatal(e)
 		}

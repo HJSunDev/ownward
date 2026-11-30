@@ -91,7 +91,13 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		embeddingError = "长信息等待语义结果生成检索表示"
 	}
 	refs := make([]semantics.CandidateReference, 0, 12)
+	var targetSourceEpoch uint64
 	e = s.Store.WithSnapshot(ctx, func(ctx context.Context) error {
+		var epErr error
+		targetSourceEpoch, epErr = s.Store.SourceEpoch(ctx, m.ID)
+		if epErr != nil {
+			return epErr
+		}
 		positions := map[string]int{}
 		appendRef := func(id string, similarity float64) error {
 			if id == m.ID {
@@ -111,7 +117,11 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 			if e != nil {
 				return e
 			}
-			ref := semantics.CandidateReference{ID: id, Revision: candidate.Revision, Similarity: similarity}
+			candEpoch, e := s.Store.SourceEpoch(ctx, id)
+			if e != nil {
+				return e
+			}
+			ref := semantics.CandidateReference{ID: id, Revision: candidate.Revision, SourceEpoch: candEpoch, Similarity: similarity}
 			org, e := s.Store.CurrentOrganization(ctx, generation, id)
 			if e == nil {
 				depends, e := s.Store.DependsOn(ctx, org, m.ID)
@@ -207,11 +217,11 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 	if _, e = rand.Read(nonce[:]); e != nil {
 		return current, e
 	}
-	ref := semantics.WorkReference{Schema: semantics.WorkReferenceSchema, ID: "sw_" + hex.EncodeToString(nonce[:]), Generation: generation, AssetID: m.ID, Revision: m.Revision, Candidates: refs, CreatedAt: time.Now().UTC()}
+	ref := semantics.WorkReference{Schema: semantics.WorkReferenceSchema, ID: "sw_" + hex.EncodeToString(nonce[:]), Generation: generation, AssetID: m.ID, Revision: m.Revision, SourceEpoch: targetSourceEpoch, Candidates: refs, CreatedAt: time.Now().UTC()}
 	if e = ref.Validate(); e != nil {
 		return current, e
 	}
-	record := derived.Record{AssetID: m.ID, AssetRevision: m.Revision, GeneratedAt: ref.CreatedAt, Provider: s.Embedder.Name(), Status: "pending", Error: embeddingError, SemanticWorkReference: &ref, InputsKnown: true, InputAssets: refs, EmbeddingSpace: space, Embedding: vector}
+	record := derived.Record{AssetID: m.ID, AssetRevision: m.Revision, SourceEpoch: targetSourceEpoch, GeneratedAt: ref.CreatedAt, Provider: s.Embedder.Name(), Status: "pending", Error: embeddingError, SemanticWorkReference: &ref, InputsKnown: true, InputAssets: refs, EmbeddingSpace: space, Embedding: vector}
 	return s.publishRecord(ctx, generation, record)
 }
 
@@ -302,7 +312,7 @@ func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.
 			for i, f := range []struct {
 				k string
 				v any
-			}{{"schema", semantics.WorkSchema}, {"id", ref.ID}, {"generation", ref.Generation}, {"created_at", ref.CreatedAt}, {"organization_schema", semantics.OrganizationSchema}, {"organization_instructions", semantics.OrganizationInstruction()}, {"target_snapshot", ref.TargetSnapshot}} {
+			}{{"schema", semantics.WorkSchema}, {"id", ref.ID}, {"generation", ref.Generation}, {"source_epoch", ref.SourceEpoch}, {"created_at", ref.CreatedAt}, {"organization_schema", semantics.OrganizationSchema}, {"organization_instructions", semantics.OrganizationInstruction()}, {"target_snapshot", ref.TargetSnapshot}} {
 				if i > 0 {
 					io.WriteString(w, ",")
 				}
@@ -368,6 +378,10 @@ func (s *StreamingAssets) writeSemanticCandidate(ctx context.Context, w io.Write
 	}
 	io.WriteString(w, `,"revision":`)
 	writeJSON(w, c.Revision)
+	if c.SourceEpoch != 0 {
+		io.WriteString(w, `,"source_epoch":`)
+		writeJSON(w, c.SourceEpoch)
+	}
 	io.WriteString(w, `,"semantic_similarity":`)
 	writeJSON(w, c.Similarity)
 	io.WriteString(w, `,"content":`)

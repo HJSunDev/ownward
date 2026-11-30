@@ -21,8 +21,7 @@ func TestConnectorToolDiscoveryFitsEnvelope(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	service := mcpserver.NewStreamingStorage(nil, "review", t.TempDir(), budget, 32*resourcebudget.MiB)
-	service.AddManagementTools(nil) // Same formal tool set as productServer; no tool handler is invoked.
+	service := mcpserver.NewStreamingStorage(nil, "review", t.TempDir(), budget, 32*resourcebudget.MiB) // Same formal tool set as productServer; no tool handler is invoked.
 	httpService := httptest.NewServer(service.HTTPHandler())
 	defer httpService.Close()
 	upstream, e := mcp.NewClient(&mcp.Implementation{Name: "review"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpService.URL, DisableStandaloneSSE: true}, nil)

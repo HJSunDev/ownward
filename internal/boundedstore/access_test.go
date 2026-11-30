@@ -4,43 +4,37 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 )
 
-func TestRevocationBlocksPreparedMutationAndDelivery(t *testing.T) {
+func TestStoppingAndEpochAdvanceBlockPreparedMutationAndDelivery(t *testing.T) {
 	s := openTest(t, filepath.Join(t.TempDir(), "ownward.sqlite"))
 	ctx := context.Background()
-	p := contract.Principal{ID: "principal", Revision: 1, CredentialDigest: strings.Repeat("a", 64), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}}
-	if err := s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 1}, 0, []contract.Principal{p}); err != nil {
+	if err := s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 1, DeletionEpoch: 0}, 0); err != nil {
 		t.Fatal(err)
 	}
-	writeCtx, err := s.BeginAccess(ctx, p.CredentialDigest, contract.MaintainPermission)
+	writeCtx, err := s.BeginAccess(ctx, "", contract.MaintainPermission)
 	if err != nil {
 		t.Fatal(err)
 	}
 	op := operation("revoke")
 	write := stageTest(t, s, op, "a", "正文", 1)
-	p.Revision = 2
-	p.Permissions = nil
-	if err = s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 2}, 1, []contract.Principal{p}); err != nil {
+	if err = s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 2, DeletionEpoch: 0, Stopping: true}, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.Publish(writeCtx, receipt(op, write), []AssetWrite{write}); !errors.Is(err, ErrAccess) {
-		t.Fatal("已撤销写入未拒绝", err)
+		t.Fatal("停止状态写入未拒绝", err)
 	}
 	if err = s.AuthorizeDelivery(writeCtx, nil); !errors.Is(err, ErrAccess) {
-		t.Fatal("已撤销交付未拒绝", err)
+		t.Fatal("停止状态交付未拒绝", err)
 	}
-	p.Revision = 3
-	p.Permissions = []contract.Permission{contract.ReadPermission, contract.MaintainPermission}
-	if err = s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 3}, 2, []contract.Principal{p}); err != nil {
+	if err = s.PublishAccess(ctx, AccessHeader{System: "system", Revision: 3, DeletionEpoch: 1, Stopping: false}, 2); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.AuthorizeDelivery(writeCtx, nil); !errors.Is(err, ErrAccess) {
-		t.Fatal("重新授权复活了旧调用", err)
+		t.Fatal("删除纪元推进后旧调用未失效", err)
 	}
 	if _, err = s.ReadAssetMeta(ctx, "a", 0); !errors.Is(err, ErrNotFound) {
 		t.Fatal("被拒绝暂存可见", err)
@@ -50,7 +44,7 @@ func TestRevocationBlocksPreparedMutationAndDelivery(t *testing.T) {
 	}
 }
 
-func TestControlCASAndStorageLock(t *testing.T) {
+func TestControlAuthorityCASAndStorageLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ownward.sqlite")
 	s := openTest(t, path)
 	ctx := context.Background()
@@ -58,26 +52,30 @@ func TestControlCASAndStorageLock(t *testing.T) {
 		other.Close()
 		t.Fatal("重复实例取得资料库")
 	}
-	p, err := s.Stage(ctx, "control-one", StringSource("控制决定"), nil)
+	auth, err := s.OpenControlAuthority(ctx, contract.ControlState{
+		Schema:                 contract.ControlStateSchema,
+		Revision:               1,
+		ActiveComposition:      "comp-1",
+		ActiveKernelGeneration: "kern-1",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.PublishControl(ctx, ControlRecord{Key: "decision", Revision: 1, Payload: p}, 0); err != nil {
+	cur := auth.ReadControl()
+	if cur.ReadError != nil || cur.Revision != 1 || len(cur.ConfirmSecret) != 64 {
+		t.Fatalf("unexpected initial control state: %#v", cur)
+	}
+	next := cur
+	next.Revision = 2
+	next.ActiveKernelGeneration = "kern-2"
+	if _, err := auth.CompareAndSwapControl(1, next); err != nil {
 		t.Fatal(err)
 	}
-	p2, err := s.Stage(ctx, "control-two", StringSource("另一决定"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.PublishControl(ctx, ControlRecord{Key: "decision", Revision: 1, Payload: p2}, 0); err == nil {
+	if _, err := auth.CompareAndSwapControl(1, next); err == nil {
 		t.Fatal("过期控制修订被接受")
 	}
-	revision, r, err := s.OpenControl(ctx, "decision")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Close()
-	if revision != 1 {
-		t.Fatal("控制修订变化")
+	after := auth.ReadControl()
+	if after.ReadError != nil || after.Revision != 2 || after.ActiveKernelGeneration != "kern-2" {
+		t.Fatalf("unexpected control state after CAS: %#v", after)
 	}
 }

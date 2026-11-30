@@ -14,8 +14,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// 快存（延后组织准备）由系统显式选择启用，与执行器是否就绪无关；
-// 执行器就绪只影响“是否有人提前组织”，不影响保存速度。
 func deferredWriteEnabled() bool {
 	return os.Getenv("OWNWARD_DEFERRED_WRITE") == "1"
 }
@@ -23,6 +21,7 @@ func deferredWriteEnabled() bool {
 func isAssetMutation(name string) bool {
 	return name == "ownward_create" || name == "ownward_create_batch" || name == "ownward_update"
 }
+
 func mutationDigest(name string, args json.RawMessage) string {
 	var value any
 	_ = json.Unmarshal(args, &value)
@@ -41,6 +40,7 @@ func requestMutationDigest(ctx context.Context, name string, args json.RawMessag
 	}
 	return mutationDigest(name, args), nil
 }
+
 func connectionID() string {
 	var data [24]byte
 	if _, err := rand.Read(data[:]); err != nil {
@@ -51,11 +51,7 @@ func connectionID() string {
 
 func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
 	if !isAssetMutation(request.Params.Name) {
-		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-		if err != nil && h.remote != nil {
-			return nil, errRemoteUnavailable
-		}
-		return result, err
+		return session.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
 	}
 	h.operationMu.Lock()
 	defer h.operationMu.Unlock()
@@ -71,7 +67,7 @@ func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRe
 		var state struct {
 			Generation uint64 `json:"generation"`
 		}
-		if err := h.controlCall(ctx, "generation", h.credential(), nil, &state); err != nil {
+		if err := h.controlCall(ctx, "generation", nil, &state); err != nil {
 			return nil, err
 		}
 		if state.Generation == 0 {
@@ -91,27 +87,25 @@ func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRe
 			h.record.Deferred[key] = true
 		}
 		h.mu.Unlock()
-		if err := h.save(); err != nil {
-			return nil, err
-		}
 	}
 	restore, err := h.deferOrganization(ctx, request, deferred)
 	if err != nil {
 		return nil, err
 	}
 	defer restore()
-	result, err := session.CallTool(contract.WithOperation(ctx, op), &mcp.CallToolParams{Meta: mcp.Meta{"ownward/operation": op.ID, "ownward/generation": op.Generation}, Name: request.Params.Name, Arguments: request.Params.Arguments})
+	result, err := session.CallTool(contract.WithOperation(ctx, op), &mcp.CallToolParams{
+		Meta:      mcp.Meta{"ownward/operation": op.ID, "ownward/generation": op.Generation},
+		Name:      request.Params.Name,
+		Arguments: request.Params.Arguments,
+	})
 	if err != nil {
-		return nil, errRemoteUnavailable
+		return nil, errUpstreamUnavailable
 	}
 	if !result.IsError {
 		h.mu.Lock()
 		delete(h.record.Mutations, key)
 		delete(h.record.Deferred, key)
 		h.mu.Unlock()
-		if err := h.save(); err != nil {
-			return nil, err
-		}
 	}
 	return result, nil
 }

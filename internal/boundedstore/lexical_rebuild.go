@@ -1118,7 +1118,7 @@ func (s *Store) repairPayloadLexicalAtomic(ctx context.Context, scratchDB *sql.D
 			return e
 		}
 		var forgotten bool
-		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state<>'staging')", assetID).Scan(&forgotten); e != nil {
+		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", assetID).Scan(&forgotten); e != nil {
 			return e
 		}
 		if forgotten {
@@ -1472,7 +1472,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 				FROM live_assets a
 				JOIN payloads p ON p.id = a.payload
 				WHERE a.deleted=0
-				  AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state<>'staging')
+				  AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state IN ('cleaning','complete'))
 				  AND a.id>? ORDER BY a.id LIMIT 64`, cursor)
 			if e != nil {
 				return e
@@ -2004,7 +2004,7 @@ func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, li
 		err := l.store.view(ctx, func(q queryer) error {
 			rows, e := q.QueryContext(ctx, `SELECT id, revision, payload FROM live_assets a
 				WHERE a.deleted=0
-				  AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state<>'staging')
+				  AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state IN ('cleaning','complete'))
 				  AND a.id>? ORDER BY a.id LIMIT 2048`, cursor)
 			if e != nil {
 				return e

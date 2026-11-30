@@ -43,8 +43,10 @@ type Work struct {
 // content remains authoritative in the asset store and is resolved only when
 // a pending work item is exposed again.
 type CandidateReference struct {
-	ID                   string  `json:"id"`
-	Revision             uint64  `json:"revision"`
+	ID                   string  `json:"id" jsonschema:"输入资产身份"`
+	Revision             uint64  `json:"revision" jsonschema:"输入资产版本号"`
+	SourceEpoch          uint64  `json:"source_epoch,omitempty" jsonschema:"由语义工作领取结果绑定的来源纪元"`
+	Basis                string  `json:"basis,omitempty" jsonschema:"工作候选之外另行读取补充材料时取得的 b1-... 依据令牌，用于核验读取后未发生同版本外部更正"`
 	Similarity           float64 `json:"semantic_similarity,omitempty"`
 	OrganizationSnapshot string  `json:"organization_snapshot,omitempty"`
 }
@@ -58,6 +60,7 @@ type WorkReference struct {
 	Generation     string               `json:"generation"`
 	AssetID        string               `json:"asset_id"`
 	Revision       uint64               `json:"asset_revision"`
+	SourceEpoch    uint64               `json:"source_epoch,omitempty"`
 	Candidates     []CandidateReference `json:"candidates,omitempty"`
 	Previous       *Analysis            `json:"previous_analysis,omitempty"`
 	CreatedAt      time.Time            `json:"created_at"`
@@ -76,7 +79,7 @@ type Capability struct {
 // 只有通过内核校验后，才会进入当前派生组织状态。
 type Submission struct {
 	ExecutionLease string               `json:"execution_lease,omitempty" jsonschema:"宿主在延后组织协议下填入领取凭据；旧调用省略"`
-	InputAssets    []CandidateReference `json:"input_assets,omitempty" jsonschema:"宿主实际送入同一次判断的完整资产版本与组织快照引用；批量调用包含其他工作及候选，补充材料须仍为当前可访问版本，并共同纳入来源验证和遗忘范围"`
+	InputAssets    []CandidateReference `json:"input_assets,omitempty" jsonschema:"宿主实际送入同一次判断的完整资产版本与组织快照引用；同批工作与候选自动继承领取纪元，另行读取的补充材料必须携带读取取得的 basis 以便核验未发生同版本外部更正"`
 	Schema         string               `json:"schema" jsonschema:"固定填写 ownward.semantic-submission/v1"`
 	WorkID         string               `json:"work_id" jsonschema:"原样复制语义工作的 id"`
 	AssetID        string               `json:"asset_id" jsonschema:"原样复制语义工作的 asset.id"`

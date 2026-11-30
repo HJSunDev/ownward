@@ -29,7 +29,7 @@ func publishDependentOrganizationForTest(t *testing.T, s *Store, ctx context.Con
 }
 
 func TestCompletedOrganizationReleasesClaimForDependencyCorrection(t *testing.T) {
-	s, ctx, _ := organizationJobFixture(t)
+	s, ctx := organizationJobFixture(t)
 	putOrganizationJob(t, s, ctx, "source", 1)
 	putOrganizationJob(t, s, ctx, "consumer", 1)
 	c, e := s.ClaimOrganization(ctx, "consumer", "first", 300)
@@ -37,7 +37,7 @@ func TestCompletedOrganizationReleasesClaimForDependencyCorrection(t *testing.T)
 		t.Fatal(e)
 	}
 	guard := WithOrganizationExecution(ctx, "consumer", c.Lease)
-	publishDependentOrganizationForTest(t, s, guard, c.Generation, derived.Record{AssetID: "consumer", AssetRevision: 1, Status: "ready", InputsKnown: true, InputAssets: []semantics.CandidateReference{{ID: "source", Revision: 1}}, Analysis: semantics.Analysis{Summary: "consumer depends on source"}})
+	publishDependentOrganizationForTest(t, s, guard, c.Generation, derived.Record{AssetID: "consumer", AssetRevision: 1, SourceEpoch: 1, Status: "ready", InputsKnown: true, InputAssets: []semantics.CandidateReference{{ID: "source", Revision: 1, SourceEpoch: 1}}, Analysis: semantics.Analysis{Summary: "consumer depends on source"}})
 	if e = s.DrainMaintenance(ctx); e != nil {
 		t.Fatal(e)
 	}

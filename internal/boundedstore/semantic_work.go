@@ -120,12 +120,15 @@ func (s *Store) ReferencesCurrent(ctx context.Context, generation string, refs [
 			}
 		}
 		for _, ref := range refs {
-			var revision uint64
-			if e := q.QueryRowContext(ctx, "SELECT revision FROM live_assets WHERE id=? AND deleted=0", ref.ID).Scan(&revision); e != nil {
+			var revision, curEpoch uint64
+			if e := q.QueryRowContext(ctx, "SELECT a.revision, coalesce((SELECT revision FROM source_epochs WHERE id=a.id), 0) FROM live_assets a WHERE a.id=? AND a.deleted=0", ref.ID).Scan(&revision, &curEpoch); e != nil {
 				return e
 			}
 			if ref.Revision == 0 || revision != ref.Revision {
 				return errors.New("语义实际输入版本已变化")
+			}
+			if ref.SourceEpoch == 0 || curEpoch != ref.SourceEpoch {
+				return errors.New("语义实际输入更正状态已变化")
 			}
 			if ref.OrganizationSnapshot != "" {
 				if !hasGen {

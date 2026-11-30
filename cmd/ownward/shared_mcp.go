@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,31 +24,31 @@ import (
 	"github.com/HJSunDev/ownward/internal/codexplugin"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"strconv"
 )
 
 const (
-	sharedMCPDescriptorEnvironment      = "OWNWARD_SHARED_MCP_DESCRIPTOR"
-	sharedMCPFinalDescriptorEnvironment = "OWNWARD_SHARED_MCP_FINAL_DESCRIPTOR"
-	sharedMCPProbeGateEnvironment       = "OWNWARD_SHARED_MCP_PROBE_GATE"
-	sharedMCPTokenEnvironment           = "OWNWARD_SHARED_MCP_TOKEN"
-	sharedMCPIdentityEnvironment        = "OWNWARD_SHARED_MCP_IDENTITY"
-	sharedMCPCompositionEnvironment     = "OWNWARD_SHARED_MCP_COMPOSITION"
-	sharedMCPStatusPath                 = "/__ownward/service"
-	sharedMCPShutdownPath               = "/__ownward/shutdown"
+	sharedMCPDescriptorEnvironment        = "OWNWARD_SHARED_MCP_DESCRIPTOR"
+	sharedMCPControlDescriptorEnvironment = "OWNWARD_SHARED_MCP_CONTROL_DESCRIPTOR"
+	sharedMCPTokenEnvironment             = "OWNWARD_SHARED_MCP_TOKEN"
+	sharedMCPControlTokenEnvironment      = "OWNWARD_SHARED_MCP_CONTROL_TOKEN"
+	sharedMCPIdentityEnvironment          = "OWNWARD_SHARED_MCP_IDENTITY"
+	sharedMCPCompositionEnvironment       = "OWNWARD_SHARED_MCP_COMPOSITION"
+	sharedMCPIdleTimeoutEnvironment       = "OWNWARD_SHARED_MCP_IDLE_TIMEOUT"
+	disableSharedDaemonSpawnEnvironment   = "OWNWARD_DISABLE_SHARED_DAEMON_SPAWN"
+	sharedMCPStatusPath                   = "/__ownward/service"
+	sharedMCPShutdownPath                 = "/__ownward/shutdown"
+	controlTokenHeader                    = "X-Ownward-Control-Token"
 )
 
 type sharedMCPServiceStatus struct {
 	ServiceIdentity     string
 	CompositionIdentity string
-	UpgradeProtocol     string
 	Admitting           bool
 	StoreID             string
 	Executable          string
 }
 
 type sharedMCPDescriptor struct {
-	ManagedRoot     string `json:"managed_root,omitempty"`
 	Schema          string `json:"schema"`
 	PID             int    `json:"pid"`
 	Endpoint        string `json:"endpoint"`
@@ -57,26 +58,74 @@ type sharedMCPDescriptor struct {
 	StartedAt       string `json:"started_at"`
 }
 
+type sharedMCPControlDescriptor struct {
+	Schema          string `json:"schema"`
+	PID             int    `json:"pid"`
+	Endpoint        string `json:"endpoint"`
+	ControlToken    string `json:"control_token"`
+	ServiceIdentity string `json:"service_identity"`
+	DataIdentity    string `json:"data_identity"`
+	StartedAt       string `json:"started_at"`
+}
+
 type bearerTransport struct {
-	token      string
-	base       http.RoundTripper
-	credential func() string
+	token string
+	base  http.RoundTripper
 }
 
 func (transport bearerTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	clone := request.Clone(request.Context())
 	clone.Header = request.Header.Clone()
 	clone.Header.Set("Authorization", "Bearer "+transport.token)
-	if transport.credential != nil {
-		clone.Header.Set(principalHeader, transport.credential())
-	}
 	if op, ok := contract.Operation(request.Context()); ok {
 		clone.Header.Set("X-Ownward-Operation", op.ID)
 		clone.Header.Set("X-Ownward-Generation", strconv.FormatUint(op.Generation, 10))
 	}
-	return transport.base.RoundTrip(clone)
+	base := transport.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
 }
 
+func protectDataDirectory(dataDir string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	if err := protectDirectoryACL(dataDir); err != nil {
+		return err
+	}
+	storesDir := filepath.Join(dataDir, "stores")
+	if info, err := os.Stat(storesDir); err == nil && info.IsDir() {
+		_ = protectDirectoryACL(storesDir)
+		if entries, rErr := os.ReadDir(storesDir); rErr == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				subDir := filepath.Join(storesDir, entry.Name())
+				_ = protectDirectoryACL(subDir)
+				sqlitePath := filepath.Join(subDir, "ownward.sqlite")
+				if st, sErr := os.Stat(sqlitePath); sErr == nil && !st.IsDir() {
+					_ = protectFileACL(sqlitePath)
+				}
+			}
+		}
+	}
+	runtimeDir := filepath.Join(dataDir, "runtime")
+	if info, err := os.Stat(runtimeDir); err == nil && info.IsDir() {
+		if err := protectDirectoryACL(runtimeDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runSharedMCPConnector connects `ownward mcp` stdio to the shared local daemon.
+// It strictly loads ONLY `mcp-service.json` (`bearer_token`) and never reads `mcp-control.json`.
 func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, compositionIdentity string, stdout, stderr io.Writer) error {
 	descriptor, err := ensureSharedMCPService(ctx, dataDir, binaryVersion, compositionIdentity, stderr)
 	if err != nil {
@@ -86,7 +135,7 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	if err != nil {
 		return err
 	}
-	transport := &connectorTransport{base: bearerTransport{token: descriptor.BearerToken, base: http.DefaultTransport, credential: host.credential}}
+	transport := &connectorTransport{base: bearerTransport{token: descriptor.BearerToken, base: http.DefaultTransport}}
 	httpClient := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-connect-or-start", Version: binaryVersion}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: descriptor.Endpoint, HTTPClient: httpClient, MaxRetries: 1, DisableStandaloneSSE: true}, nil)
@@ -102,6 +151,7 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	if streamScope != nil {
 		defer streamScope.Close()
 	}
+	host.streaming = streamScope
 	var organizationTools []*mcp.Tool
 	for tool, toolErr := range session.Tools(ctx, nil) {
 		if toolErr != nil {
@@ -144,7 +194,6 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	return nil
 }
 
-// 正式宿主可能只读取工具目录首屏；完整目录仍须落在64KiB信封内。
 func newConnectorServer(version string, result *mcp.InitializeResult, executors ...contract.OrganizationExecutor) *mcp.Server {
 	instructions := ""
 	if result != nil {
@@ -158,16 +207,12 @@ func newConnectorServer(version string, result *mcp.InitializeResult, executors 
 
 func connectorTool(tool *mcp.Tool) mcp.Tool {
 	copy := *tool
-	// 输出Schema是可选目录元数据；上游仍校验真实输出，正文与输入契约不变。
 	copy.OutputSchema = nil
 	return copy
 }
 
 func organizationProxyCapabilities(result *mcp.InitializeResult, executors ...contract.OrganizationExecutor) *mcp.ServerCapabilities {
 	out := &mcp.ServerCapabilities{}
-	// The protocol is advertised only when this connector has a validated
-	// executor registration. A kernel can expose semantic jobs without
-	// promising that every host can run deferred organization.
 	if len(executors) == 0 || executors[0] == nil {
 		return out
 	}
@@ -191,8 +236,14 @@ func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, composi
 	if err != nil {
 		return nil, err
 	}
+	if err := protectDataDirectory(normalizedDataDir); err != nil {
+		return nil, err
+	}
 	runtimeDir := filepath.Join(normalizedDataDir, "runtime")
 	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := protectDirectoryACL(runtimeDir); err != nil {
 		return nil, err
 	}
 	lock, err := acquireServiceStartupLockContext(ctx, filepath.Join(runtimeDir, "mcp-service.lock"), 130*time.Second)
@@ -201,6 +252,7 @@ func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, composi
 	}
 	defer lock.release()
 	descriptorPath := filepath.Join(runtimeDir, "mcp-service.json")
+	controlPath := filepath.Join(runtimeDir, "mcp-control.json")
 	ins := inspectSharedMCPDescriptor(ctx, descriptorPath)
 	switch ins.State {
 	case descriptorAlive:
@@ -214,21 +266,17 @@ func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, composi
 				return existing, nil
 			}
 		}
-		if existing.ManagedRoot != "" {
-			return nil, errors.New("此信息体系由系统服务托管，请通过 ownward service-install --upgrade 完成版本切换")
-		}
-		return nil, fmt.Errorf("资料仍由另一版本服务使用，当前页面与连接已保留；请运行 ownward upgrade --data-dir %s 或经安装入口完成版本切换", normalizedDataDir)
+		return nil, fmt.Errorf("资料仍由另一版本服务使用（PID %d），请先停止旧服务后再试", existing.PID)
 	case descriptorUnknown:
-		// Never delete a descriptor whose process liveness could not be disproved
-		// (for example, cancelled ctx or a running process temporarily failing probe).
-		if ins.Descriptor != nil && ins.Descriptor.ManagedRoot != "" && ctx.Err() == nil {
-			return nil, errors.New("系统托管服务暂不可用，请保留原连接等待服务恢复")
-		}
 		return nil, ins.Err
 	case descriptorDead:
 		removeDescriptorIfMatches(descriptorPath, ins.Descriptor)
+		removeControlDescriptorIfDead(controlPath, ins.Descriptor)
 	}
-	_, startup, err := startSharedMCPService(normalizedDataDir, descriptorPath, identity, stderr, compositionIdentity)
+	if os.Getenv(disableSharedDaemonSpawnEnvironment) == "1" {
+		return nil, errors.New("后台守护启动已被禁用或不可用")
+	}
+	_, startup, err := startSharedMCPService(normalizedDataDir, descriptorPath, controlPath, identity, stderr, compositionIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +300,7 @@ func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, composi
 		} else if readErr != nil {
 			lastErr = readErr
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("共享 Ownward 内核未在 120 秒内就绪: %w", lastErr)
 }
@@ -309,7 +357,15 @@ func sharedMCPIdentityFromArtifacts(dataDir, binaryVersion string, binary, bundl
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), dataIdentity
 }
 
-func startSharedMCPService(dataDir, descriptorPath, identity string, stderr io.Writer, composition ...string) (*os.Process, <-chan error, error) {
+func randomHexToken32() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func startSharedMCPService(dataDir, descriptorPath, controlPath, identity string, stderr io.Writer, composition ...string) (*os.Process, <-chan error, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, nil, err
@@ -318,38 +374,30 @@ func startSharedMCPService(dataDir, descriptorPath, identity string, stderr io.W
 	if len(composition) > 0 {
 		comp = composition[0]
 	}
-	return startSharedMCPServiceForExecutable(executable, dataDir, descriptorPath, "", identity, comp, false, stderr)
-}
-
-func startSharedMCPServiceForExecutable(executable, dataDir, descriptorPath, finalDescriptorPath, identity, composition string, probeGate bool, stderr io.Writer) (*os.Process, <-chan error, error) {
-	tokenBytes := make([]byte, 32)
-	if _, err := rand.Read(tokenBytes); err != nil {
+	bearerToken, err := randomHexToken32()
+	if err != nil {
 		return nil, nil, err
 	}
-	token := hex.EncodeToString(tokenBytes)
+	controlToken, err := randomHexToken32()
+	if err != nil {
+		return nil, nil, err
+	}
 	logPath := filepath.Join(filepath.Dir(descriptorPath), "mcp-service.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, nil, err
 	}
-	args := []string{"mcp-http", "--data-dir", dataDir, "--listen", "127.0.0.1:0"}
-	if probeGate {
-		args = append(args, "--probe-gate")
-	}
-	command := exec.Command(executable, args...)
+	_ = protectFileACL(logPath)
+	command := exec.Command(executable, "mcp-http", "--data-dir", dataDir, "--listen", "127.0.0.1:0")
 	command.Env = append(os.Environ(),
 		sharedMCPDescriptorEnvironment+"="+descriptorPath,
-		sharedMCPTokenEnvironment+"="+token,
+		sharedMCPControlDescriptorEnvironment+"="+controlPath,
+		sharedMCPTokenEnvironment+"="+bearerToken,
+		sharedMCPControlTokenEnvironment+"="+controlToken,
 		sharedMCPIdentityEnvironment+"="+identity,
 	)
-	if finalDescriptorPath != "" {
-		command.Env = append(command.Env, sharedMCPFinalDescriptorEnvironment+"="+finalDescriptorPath)
-	}
-	if probeGate {
-		command.Env = append(command.Env, sharedMCPProbeGateEnvironment+"=1")
-	}
-	if composition != "" {
-		command.Env = append(command.Env, sharedMCPCompositionEnvironment+"="+composition)
+	if comp != "" {
+		command.Env = append(command.Env, sharedMCPCompositionEnvironment+"="+comp)
 	}
 	command.Stdout = logFile
 	command.Stderr = logFile
@@ -377,15 +425,38 @@ func parseSharedMCPDescriptorBytes(data []byte) (*sharedMCPDescriptor, error) {
 	if descriptor.Schema != "ownward.shared-mcp/v1" || descriptor.PID <= 0 || descriptor.BearerToken == "" || descriptor.ServiceIdentity == "" || descriptor.DataIdentity == "" {
 		return nil, errors.New("共享 Ownward 端点描述无效")
 	}
-	parsed, err := url.Parse(descriptor.Endpoint)
+	if err := validateLoopbackEndpoint(descriptor.Endpoint); err != nil {
+		return nil, err
+	}
+	return &descriptor, nil
+}
+
+func parseSharedMCPControlDescriptorBytes(data []byte) (*sharedMCPControlDescriptor, error) {
+	var descriptor sharedMCPControlDescriptor
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&descriptor); err != nil {
+		return nil, err
+	}
+	if descriptor.Schema != "ownward.mcp-control/v1" || descriptor.PID <= 0 || descriptor.ControlToken == "" || descriptor.ServiceIdentity == "" || descriptor.DataIdentity == "" {
+		return nil, errors.New("本机 Ownward 控制端点描述无效")
+	}
+	if err := validateLoopbackEndpoint(descriptor.Endpoint); err != nil {
+		return nil, err
+	}
+	return &descriptor, nil
+}
+
+func validateLoopbackEndpoint(endpoint string) error {
+	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Scheme != "http" {
-		return nil, errors.New("共享 Ownward 端点不是有效的本机 HTTP 地址")
+		return errors.New("共享 Ownward 端点不是有效的本机 HTTP 地址")
 	}
 	host, _, err := net.SplitHostPort(parsed.Host)
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
-		return nil, errors.New("共享 Ownward 端点必须位于本机回环地址")
+		return errors.New("共享 Ownward 端点必须位于本机回环地址")
 	}
-	return &descriptor, nil
+	return nil
 }
 
 func readSharedMCPDescriptor(path string) (*sharedMCPDescriptor, error) {
@@ -394,6 +465,14 @@ func readSharedMCPDescriptor(path string) (*sharedMCPDescriptor, error) {
 		return nil, err
 	}
 	return parseSharedMCPDescriptorBytes(data)
+}
+
+func readSharedMCPControlDescriptor(path string) (*sharedMCPControlDescriptor, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseSharedMCPControlDescriptorBytes(data)
 }
 
 type descriptorState int
@@ -426,9 +505,6 @@ func isLoopbackConnectionRefused(err error) bool {
 	return false
 }
 
-// inspectSharedMCPDescriptor classifies a service discovery descriptor into
-// absent, confirmed-dead, alive, or unknown. Callers MUST NEVER remove a
-// descriptor file when State is descriptorAlive or descriptorUnknown.
 func inspectSharedMCPDescriptor(ctx context.Context, path string) descriptorInspection {
 	if err := ctx.Err(); err != nil {
 		return descriptorInspection{State: descriptorUnknown, Err: err}
@@ -478,8 +554,6 @@ func inspectSharedMCPDescriptor(ctx context.Context, path string) descriptorInsp
 	}
 }
 
-// removeDescriptorIfMatches removes path ONLY if its current on-disk contents
-// still match expected (or remain corrupt/unparseable when expected == nil).
 func removeDescriptorIfMatches(path string, expected *sharedMCPDescriptor) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -497,91 +571,23 @@ func removeDescriptorIfMatches(path string, expected *sharedMCPDescriptor) {
 	}
 }
 
-// removeDescriptorIfOwnedByPID removes path ONLY if its current on-disk contents
-// belong to the specified PID (and optional serviceIdentity).
-func removeDescriptorIfOwnedByPID(path string, pid int, serviceIdentity string) {
-	if pid <= 0 {
+func removeControlDescriptorIfDead(path string, deadService *sharedMCPDescriptor) {
+	data, err := os.ReadFile(path)
+	if err != nil {
 		return
 	}
-	cur, err := readSharedMCPDescriptor(path)
-	if err == nil && cur.PID == pid && (serviceIdentity == "" || cur.ServiceIdentity == serviceIdentity) {
+	cur, parseErr := parseSharedMCPControlDescriptorBytes(data)
+	if parseErr != nil {
+		_ = os.Remove(path)
+		return
+	}
+	if deadService != nil && cur.PID == deadService.PID {
+		_ = os.Remove(path)
+		return
+	}
+	if checkProcessLiveness(cur.PID) == processLivenessDead {
 		_ = os.Remove(path)
 	}
-}
-
-// stopSharedMCPDescriptor shuts down the service referenced by path and waits
-// until the process has definitively exited. It NEVER removes path on cancelled
-// contexts, probe failures while the PID is still alive, or shutdown timeouts.
-func stopSharedMCPDescriptor(ctx context.Context, path string, waitTimeout time.Duration, rejectManaged bool) error {
-	ins := inspectSharedMCPDescriptor(ctx, path)
-	switch ins.State {
-	case descriptorAbsent:
-		return nil
-	case descriptorDead:
-		removeDescriptorIfMatches(path, ins.Descriptor)
-		return nil
-	case descriptorUnknown:
-		return ins.Err
-	}
-	d := ins.Descriptor
-	if rejectManaged && d.ManagedRoot != "" {
-		return errors.New("此资料库由系统托管服务运行，请使用 ownward service-install --upgrade 完成升级")
-	}
-	if err := shutdownSharedMCP(ctx, d); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		after := inspectSharedMCPDescriptor(ctx, path)
-		if after.State == descriptorAbsent {
-			if d.PID == os.Getpid() || checkProcessLiveness(d.PID) != processLivenessAlive {
-				return nil
-			}
-		} else if after.State == descriptorDead {
-			removeDescriptorIfMatches(path, d)
-			return nil
-		} else {
-			return err
-		}
-	}
-	deadline := time.Now().Add(waitTimeout)
-	for time.Now().Before(deadline) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		after := inspectSharedMCPDescriptor(ctx, path)
-		switch after.State {
-		case descriptorAbsent:
-			if d.PID == os.Getpid() || checkProcessLiveness(d.PID) != processLivenessAlive {
-				return nil
-			}
-		case descriptorDead:
-			removeDescriptorIfMatches(path, d)
-			return nil
-		case descriptorAlive:
-			if after.Descriptor.PID != d.PID || after.Descriptor.ServiceIdentity != d.ServiceIdentity {
-				if d.PID == os.Getpid() || checkProcessLiveness(d.PID) != processLivenessAlive {
-					return nil
-				}
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	after := inspectSharedMCPDescriptor(ctx, path)
-	if after.State == descriptorDead {
-		removeDescriptorIfMatches(path, d)
-		return nil
-	}
-	if after.State == descriptorAbsent && (d.PID == os.Getpid() || checkProcessLiveness(d.PID) != processLivenessAlive) {
-		return nil
-	}
-	return errors.New("等待本地服务安全退出超时（已保留发现文件）")
 }
 
 func probeSharedMCPStatus(parent context.Context, descriptor *sharedMCPDescriptor) (sharedMCPServiceStatus, error) {
@@ -611,7 +617,6 @@ func probeSharedMCPStatus(parent context.Context, descriptor *sharedMCPDescripto
 	return sharedMCPServiceStatus{
 		ServiceIdentity:     raw["service_identity"],
 		CompositionIdentity: raw["composition_identity"],
-		UpgradeProtocol:     raw["upgrade_protocol"],
 		Admitting:           admitting,
 		StoreID:             raw["store_id"],
 		Executable:          raw["executable"],
@@ -647,88 +652,102 @@ func shutdownSharedMCP(parent context.Context, descriptor *sharedMCPDescriptor) 
 }
 
 func sharedComposition(parent context.Context, d *sharedMCPDescriptor) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, d.Endpoint+sharedMCPStatusPath, nil)
+	st, err := probeSharedMCPStatus(parent, d)
 	if err != nil {
 		return "", err
 	}
-	r.Header.Set("Authorization", "Bearer "+d.BearerToken)
-	response, err := http.DefaultClient.Do(r)
-	if err != nil {
-		return "", err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", errors.New("当前运行状态无法核实")
-	}
-	var status map[string]string
-	if err = json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&status); err != nil {
-		return "", err
-	}
-	if status["service_identity"] != d.ServiceIdentity {
+	if st.ServiceIdentity != d.ServiceIdentity {
 		return "", errors.New("服务身份已变化")
 	}
-	return status["composition_identity"], nil
+	return st.CompositionIdentity, nil
 }
 
-func publishSharedMCPDescriptorFromEnvironment(endpoint string) (publishFinal func() error, cleanup func(), err error) {
-	path := strings.TrimSpace(os.Getenv(sharedMCPDescriptorEnvironment))
-	if path == "" {
-		return nil, func() {}, nil
+func publishSharedMCPDescriptorsFromEnvironment(endpoint, resolvedBearerToken, resolvedControlToken string) (cleanup func(), err error) {
+	servicePath := strings.TrimSpace(os.Getenv(sharedMCPDescriptorEnvironment))
+	controlPath := strings.TrimSpace(os.Getenv(sharedMCPControlDescriptorEnvironment))
+	if servicePath == "" && controlPath == "" {
+		return func() {}, nil
 	}
-	finalPath := strings.TrimSpace(os.Getenv(sharedMCPFinalDescriptorEnvironment))
 	identity := strings.TrimSpace(os.Getenv(sharedMCPIdentityEnvironment))
-	token := strings.TrimSpace(os.Getenv(sharedMCPTokenEnvironment))
-	dataDir, err := normalizeDataDirectory(filepath.Dir(filepath.Dir(path)))
+	if identity == "" {
+		identity = "sha256:" + strings.Repeat("0", 64)
+	}
+	basePath := servicePath
+	if basePath == "" {
+		basePath = controlPath
+	}
+	dataDir, err := normalizeDataDirectory(filepath.Dir(filepath.Dir(basePath)))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	dataHash := sha256.Sum256([]byte(dataDir))
-	descriptor := &sharedMCPDescriptor{Schema: "ownward.shared-mcp/v1", PID: os.Getpid(), Endpoint: endpoint, BearerToken: token, ServiceIdentity: identity, DataIdentity: "sha256:" + hex.EncodeToString(dataHash[:]), StartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
-	if identity == "" || token == "" {
-		return nil, nil, errors.New("共享 Ownward 服务缺少启动身份或令牌")
-	}
-	if err := atomicWriteSharedMCPDescriptor(path, descriptor); err != nil {
-		return nil, nil, err
-	}
-	removeIfOwned := func(target string) {
-		if target == "" {
-			return
+	dataIdentity := "sha256:" + hex.EncodeToString(dataHash[:])
+	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	pid := os.Getpid()
+
+	if servicePath != "" {
+		if resolvedBearerToken == "" {
+			return nil, errors.New("共享 Ownward 服务缺少启动令牌")
 		}
-		current, err := readSharedMCPDescriptor(target)
-		if err == nil && current.PID == descriptor.PID && current.ServiceIdentity == descriptor.ServiceIdentity {
-			_ = os.Remove(target)
+		desc := &sharedMCPDescriptor{
+			Schema:          "ownward.shared-mcp/v1",
+			PID:             pid,
+			Endpoint:        endpoint,
+			BearerToken:     resolvedBearerToken,
+			ServiceIdentity: identity,
+			DataIdentity:    dataIdentity,
+			StartedAt:       startedAt,
+		}
+		if err := atomicWriteSharedMCPDescriptor(servicePath, desc); err != nil {
+			return nil, err
 		}
 	}
-	if finalPath != "" && finalPath != path {
-		publishFinal = func() error {
-			if err := atomicWriteSharedMCPDescriptor(finalPath, descriptor); err != nil {
-				return err
+	if controlPath != "" && resolvedControlToken != "" {
+		ctrlDesc := &sharedMCPControlDescriptor{
+			Schema:          "ownward.mcp-control/v1",
+			PID:             pid,
+			Endpoint:        endpoint,
+			ControlToken:    resolvedControlToken,
+			ServiceIdentity: identity,
+			DataIdentity:    dataIdentity,
+			StartedAt:       startedAt,
+		}
+		if err := atomicWriteSharedControlDescriptor(controlPath, ctrlDesc); err != nil {
+			if servicePath != "" {
+				_ = os.Remove(servicePath)
 			}
-			removeIfOwned(path)
-			return nil
+			return nil, err
 		}
 	}
 	cleanup = func() {
-		removeIfOwned(path)
-		if finalPath != "" && finalPath != path {
-			removeIfOwned(finalPath)
+		if servicePath != "" {
+			if cur, rErr := readSharedMCPDescriptor(servicePath); rErr == nil && cur.PID == pid && cur.ServiceIdentity == identity {
+				_ = os.Remove(servicePath)
+			}
+		}
+		if controlPath != "" {
+			if cur, rErr := readSharedMCPControlDescriptor(controlPath); rErr == nil && cur.PID == pid && cur.ServiceIdentity == identity {
+				_ = os.Remove(controlPath)
+			}
 		}
 	}
-	return publishFinal, cleanup, nil
+	return cleanup, nil
 }
 
-func atomicWriteSharedMCPDescriptor(path string, descriptor *sharedMCPDescriptor) error {
-	data, err := json.MarshalIndent(descriptor, "", "  ")
+func atomicWriteProtectedJSON(path string, prefix string, payload any) error {
+	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".mcp-service-*.tmp")
+	if err := protectDirectoryACL(dir); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(dir, prefix)
 	if err != nil {
 		return err
 	}
@@ -749,5 +768,19 @@ func atomicWriteSharedMCPDescriptor(path string, descriptor *sharedMCPDescriptor
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return boundedstore.ReplaceFileDurable(temporaryPath, path)
+	if err := protectFileACL(temporaryPath); err != nil {
+		return err
+	}
+	if err := boundedstore.ReplaceFileDurable(temporaryPath, path); err != nil {
+		return err
+	}
+	return protectFileACL(path)
+}
+
+func atomicWriteSharedMCPDescriptor(path string, descriptor *sharedMCPDescriptor) error {
+	return atomicWriteProtectedJSON(path, ".mcp-service-*.tmp", descriptor)
+}
+
+func atomicWriteSharedControlDescriptor(path string, descriptor *sharedMCPControlDescriptor) error {
+	return atomicWriteProtectedJSON(path, ".mcp-control-*.tmp", descriptor)
 }

@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -22,15 +20,6 @@ import (
 // 组织材料交回调用者；已有持有者如实返回。测试不启动任何执行器。
 func TestOrganizeThinContractWithoutExecutor(t *testing.T) {
 	ctx := context.Background()
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case controlPrefix + "self":
-			json.NewEncoder(w).Encode(contract.Principal{ID: "local", Revision: 1, Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}})
-		default:
-			json.NewEncoder(w).Encode(map[string]any{})
-		}
-	}))
-	defer control.Close()
 	work := json.RawMessage(`[{"schema":"ownward.semantic-work/v1","id":"w1"}]`)
 	call := func(c context.Context, request *mcp.CallToolRequest, name string, args any) (*mcp.CallToolResult, error) {
 		var payload map[string]any
@@ -67,7 +56,7 @@ func TestOrganizeThinContractWithoutExecutor(t *testing.T) {
 	if organizeRequestID("p", "a") != organizeRequestID("p", "a") || organizeRequestID("p", "a") == organizeRequestID("p", "b") {
 		t.Fatal("organize request identity must be stable per principal and asset")
 	}
-	host := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: control.URL}, record: connectorRecord{Credential: "test-local"}}
+	host := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: "http://127.0.0.1:1"}}
 	client := connect(host, call)
 	catalog, err := client.ListTools(ctx, nil)
 	if err != nil {

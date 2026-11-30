@@ -176,7 +176,7 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func inlineControlTool(name string) bool {
 	switch name {
-	case "ownward_manage", "ownward_management_status", "ownward_check":
+	case "ownward_check":
 		return true
 	}
 	return false

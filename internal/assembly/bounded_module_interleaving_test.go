@@ -13,7 +13,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/composition"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/HJSunDev/ownward/internal/semantics"
@@ -27,11 +26,6 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer r.Close()
-	token, e := r.UserControl().InitializeOwner("synthetic transport owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	made, e := r.Product().Create(ctx, contract.CreateInput{Content: strings.Repeat("synthetic forgotten transport source. ", 6000)})
 	if e != nil {
 		t.Fatal(e)
@@ -91,14 +85,11 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 	if scope.Disk.Used() < 10000 {
 		t.Fatal("transport copy fixture did not contain long original")
 	}
-	receipt, e := r.Management().Manage(ctx, contract.ManagementRequest{ID: "forget-while-copying", Operation: "forget", Targets: []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}}})
-	if e != nil {
-		t.Fatal(e)
-	}
+	receipt := approveForgetRuntime(t, r, ctx, "forget-while-copying", []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}})
 	observeUntil := time.Now().Add(1500 * time.Millisecond)
 	for receipt.Status != "completed" && time.Now().Before(observeUntil) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().Receipt(ctx, "forget-while-copying")
+		receipt, e = r.Management().ForgetStatus(ctx, "forget-while-copying")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -121,7 +112,7 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 			t.Fatal(ctx.Err())
 		case <-time.After(10 * time.Millisecond):
 		}
-		receipt, e = r.Management().Receipt(ctx, "forget-while-copying")
+		receipt, e = r.Management().ForgetStatus(ctx, "forget-while-copying")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -152,11 +143,6 @@ func TestBReviewRebuildRestartAndPendingContinuation(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { r.Close() }()
-	token, e := r.UserControl().InitializeOwner("synthetic rebuild owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	submit := func(id string) {
 		work, e := r.Streaming().SemanticWorkFor(ctx, []string{id})
 		if e != nil || len(work) != 1 {

@@ -22,7 +22,7 @@ func stripArchiveDerived(ctx context.Context, path string) error {
 			return e
 		}
 	}
-	for _, opt := range []string{"organization_publications", "organization_current", "rebuild_state", "upgrade_sessions", "upgrade_progress", "precomputed_vectors"} {
+	for _, opt := range []string{"organization_publications", "organization_current", "rebuild_state"} {
 		var exists bool
 		if err := c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", opt).Scan(&exists); err == nil && exists {
 			if _, e = c.ExecContext(ctx, "DELETE FROM "+opt); e != nil {

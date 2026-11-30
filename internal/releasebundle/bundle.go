@@ -53,14 +53,13 @@ func ExecutableName(targetOS string) string {
 
 // 发布前置条件与真实平台验收一起维护，不能把编译通过等同于支持成立。
 func PlatformRequirements(targetOS string) []string {
-	common := []string{"graphical desktop session", "default web browser"}
 	switch targetOS {
 	case "windows":
-		return append(common, "Windows 10 or later")
+		return []string{"Windows 10 or later"}
 	case "darwin":
-		return append(common, "macOS 12 or later")
+		return []string{"macOS 12 or later"}
 	case "linux":
-		return append(common, "Linux kernel 3.2 or later", "zenity", "xdg-open", "vector runtime built for this distribution or statically linked")
+		return []string{"Linux kernel 3.2 or later", "vector runtime built for this distribution or statically linked"}
 	}
 	return nil
 }
@@ -153,9 +152,6 @@ func Assemble(options Options) (Manifest, error) {
 		return Manifest{}, err
 	}
 	if err := copyTree(embeddingRoot, filepath.Join(temporary, "bin", "embedding")); err != nil {
-		return Manifest{}, err
-	}
-	if err := writeIcons(filepath.Join(temporary, "bin")); err != nil {
 		return Manifest{}, err
 	}
 	if err := copyFile(license, filepath.Join(temporary, "LICENSE"), 0o644); err != nil {

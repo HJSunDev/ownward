@@ -8,92 +8,55 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 )
 
-type forgetKernel interface {
-	StopUsing([]contract.AssetVersion, []contract.AssetVersion, string, func([]contract.AssetVersion) error) error
+type forgetBackend interface {
+	ProposeForget(context.Context, contract.ForgetRequest) (contract.ForgetReceipt, error)
+	DecideForget(context.Context, string, bool, string, []contract.AssetVersion) (contract.ForgetReceipt, error)
+	ForgetStatus(context.Context, string) (contract.ForgetReceipt, error)
 	CleanForgotten() error
 }
 
-func (p *Product) Manage(ctx context.Context, request contract.ManagementRequest) (contract.ManagementReceipt, error) {
-	op, err := p.control.Propose(ctx, request)
-	if err != nil {
-		return contract.ManagementReceipt{}, err
-	}
-	defer p.control.releaseDeferred(request.ID)
-	if op.Status == "approved" {
-		if err := p.execute(op); err != nil {
-			return op, err
-		}
-	}
-	return p.Receipt(ctx, request.ID)
-}
-
-// Decide 由宿主的独立可信管理通道调用，不向普通 MCP 调用者注册批准工具。
-func (p *Product) Decide(ctx context.Context, id string, accept bool) (contract.ManagementReceipt, error) {
-	return p.decide(ctx, id, "", accept, false)
-}
-
-func (p *Product) DecideVersion(ctx context.Context, id, decision string, accept bool) (contract.ManagementReceipt, error) {
-	return p.decide(ctx, id, decision, accept, true)
-}
-
-func (p *Product) decide(ctx context.Context, id, decision string, accept, versioned bool) (contract.ManagementReceipt, error) {
-	var op contract.ManagementReceipt
-	var err error
-	if versioned {
-		op, err = p.control.DecideVersion(ctx, id, decision, accept)
-	} else {
-		op, err = p.control.Decide(ctx, id, accept)
-	}
-	if err != nil {
-		return contract.ManagementReceipt{}, err
-	}
-	defer p.control.releaseDeferred(id)
-	if op.Status == "approved" {
-		if err := p.execute(op); err != nil {
-			return op, err
-		}
-	}
-	return p.Receipt(ctx, id)
-}
-
-func (p *Product) Receipt(ctx context.Context, id string) (contract.ManagementReceipt, error) {
-	return p.control.Receipt(ctx, id)
-}
-
-func (p *Product) execute(op contract.ManagementReceipt) error {
-	defer p.signal()
-	p.workMu.Lock()
-	defer p.workMu.Unlock()
-	var err error
-	op, err = p.control.operation(op.Request.ID)
-	if err != nil {
-		return err
-	}
-	if op.Terminal() || op.Status == "cleaning" {
-		return nil
-	}
-	if op.Request.Operation == "permissions" {
-		return p.control.ApplyPermissions(op.Request.ID)
-	}
-	kernel, ok := p.kernel.(forgetKernel)
+func (p *Product) ProposeForget(ctx context.Context, request contract.ForgetRequest) (contract.ForgetReceipt, error) {
+	backend, ok := p.kernel.(forgetBackend)
 	if !ok {
-		return errors.New("当前内核未提供遗忘能力")
+		return contract.ForgetReceipt{}, errors.New("当前内核未提供遗忘能力")
 	}
-	var recovered []contract.AssetVersion
-	if op.Status == "stopping" {
-		recovered = op.Affected
+	return authorized(ctx, p.control, contract.MaintainPermission, func(bound context.Context) (contract.ForgetReceipt, error) {
+		return backend.ProposeForget(bound, request)
+	})
+}
+
+func (p *Product) DecideForget(ctx context.Context, id string, approve bool, confirmCode string) (contract.ForgetReceipt, error) {
+	return p.DecideForgetTargets(ctx, id, approve, confirmCode, nil)
+}
+
+func (p *Product) DecideForgetTargets(ctx context.Context, id string, approve bool, confirmCode string, expected []contract.AssetVersion) (contract.ForgetReceipt, error) {
+	backend, ok := p.kernel.(forgetBackend)
+	if !ok {
+		return contract.ForgetReceipt{}, errors.New("当前内核未提供遗忘能力")
 	}
-	err = kernel.StopUsing(op.Request.Targets, recovered, op.Request.ID, func(affected []contract.AssetVersion) error { return p.control.StartForget(op.Request.ID, affected) })
-	if errors.Is(err, contract.ErrForgetScopeChanged) && op.Status == "approved" {
-		return p.control.supersedeForget(op.Request.ID)
+	bound, _, err := p.control.Begin(ctx, contract.ManagePermission)
+	if err != nil {
+		return contract.ForgetReceipt{}, err
 	}
-	if err == nil {
-		err = p.control.mark(op.Request.ID, "cleaning", nil)
-	} else if current, readErr := p.control.operation(op.Request.ID); readErr == nil && current.Status == "stopping" {
-		_ = p.control.mark(op.Request.ID, "stopping", err)
+	rec, err := backend.DecideForget(bound, id, approve, confirmCode, expected)
+	if err != nil {
+		return contract.ForgetReceipt{}, err
 	}
-	p.signal()
-	return err
+	if approve {
+		p.control.NotifyChanged()
+		p.signal()
+	}
+	return rec, nil
+}
+
+func (p *Product) ForgetStatus(ctx context.Context, id string) (contract.ForgetReceipt, error) {
+	backend, ok := p.kernel.(forgetBackend)
+	if !ok {
+		return contract.ForgetReceipt{}, errors.New("当前内核未提供遗忘能力")
+	}
+	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) (contract.ForgetReceipt, error) {
+		return backend.ForgetStatus(bound, id)
+	})
 }
 
 func (p *Product) signal() {
@@ -105,7 +68,7 @@ func (p *Product) signal() {
 
 func (p *Product) cleanLoop() {
 	defer close(p.done)
-	delay := time.Second
+	delay := 250 * time.Millisecond
 	for {
 		select {
 		case <-p.stop:
@@ -115,52 +78,17 @@ func (p *Product) cleanLoop() {
 		if p.cleanupPaused.Load() {
 			continue
 		}
-		pending, readErr := p.control.pending()
-		failed := readErr != nil
-		for _, op := range pending {
-			select {
-			case <-p.stop:
-				return
-			default:
-			}
-			if p.cleanupPaused.Load() {
-				break
-			}
-			if op.Status == "stopping" {
-				if err := p.execute(op); err != nil {
-					failed = true
-					continue
-				}
-			}
-			p.workMu.Lock()
-			kernel, ok := p.kernel.(forgetKernel)
-			var err error
-			if !ok {
-				err = errors.New("当前内核未提供清理能力")
-			} else {
-				err = kernel.CleanForgotten()
-			}
-			if err == nil {
-				err = p.cleanRelated()
-			}
-			if err == nil {
-				err = p.control.mark(op.Request.ID, "completed", nil)
-			}
-			p.workMu.Unlock()
-			if err != nil {
-				failed = true
-				if !errors.Is(err, contract.ErrForgetCleanupDeferred) {
-					_ = p.control.mark(op.Request.ID, "cleaning", err)
-				}
-			}
+		p.workMu.Lock()
+		backend, ok := p.kernel.(forgetBackend)
+		var err error
+		if ok {
+			err = backend.CleanForgotten()
 		}
-		if p.cleanupPaused.Load() {
-			continue
+		if err == nil {
+			err = p.cleanRelated()
 		}
-		if err := p.cleanRelated(); err != nil {
-			failed = true
-		}
-		if failed {
+		p.workMu.Unlock()
+		if err != nil {
 			timer := time.NewTimer(delay)
 			select {
 			case <-p.stop:
@@ -169,12 +97,9 @@ func (p *Product) cleanLoop() {
 			case <-timer.C:
 				p.signal()
 			}
-			delay = min(delay*2, 30*time.Second)
+			delay = min(delay*2, 5*time.Second)
 		} else {
-			delay = time.Second
-			if pending, err := p.control.pending(); err != nil || len(pending) > 0 {
-				p.signal()
-			}
+			delay = 250 * time.Millisecond
 		}
 	}
 }

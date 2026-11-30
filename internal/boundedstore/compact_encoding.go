@@ -362,6 +362,10 @@ func buildOrganizationPrefixJSON(rec derived.Record) ([]byte, error) {
 	}
 	buf.WriteString(`,"asset_revision":`)
 	buf.WriteString(strconv.FormatUint(rec.AssetRevision, 10))
+	if rec.SourceEpoch != 0 {
+		buf.WriteString(`,"source_epoch":`)
+		buf.WriteString(strconv.FormatUint(rec.SourceEpoch, 10))
+	}
 	buf.WriteString(`,"generated_at":`)
 	if err := enc(rec.GeneratedAt); err != nil {
 		return nil, err
@@ -467,6 +471,7 @@ func (d *defaultNullReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
 type reassembledOrgReader struct {
 	r     io.Reader
 	close func() error
@@ -493,12 +498,12 @@ func (s *Store) openReassembledOrganization(ctx context.Context, version Organiz
 	}
 	var blob []byte
 	var asset, snapshot, status, genSpace string
-	var revision uint64
-	err = c.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.snapshot,o.status,g.space
+	var revision, sourceEpoch uint64
+	err = c.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.source_epoch,o.snapshot,o.status,g.space
  FROM organization_headers h
  JOIN organizations o ON o.id=h.organization
  JOIN generations g ON g.seq=o.gen_id
- WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &snapshot, &status, &genSpace)
+ WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &sourceEpoch, &snapshot, &status, &genSpace)
 	if err != nil {
 		done()
 		return nil, err
@@ -509,6 +514,7 @@ func (s *Store) openReassembledOrganization(ctx context.Context, version Organiz
 		return nil, err
 	}
 	rec := reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace)
+	rec.SourceEpoch = sourceEpoch
 	prefix, err := buildOrganizationPrefixJSON(rec)
 	if err != nil {
 		done()

@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
@@ -15,10 +14,8 @@ import (
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
-	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/domain"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,20 +30,15 @@ func TestStreamingStorageActualHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	credential := "unit-one-test-principal"
-	hash := sha256.Sum256([]byte(credential))
-	principal := contract.Principal{ID: "p", Revision: 1, CredentialDigest: hex.EncodeToString(hash[:]), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}}
-	if err = store.PublishAccess(ctx, boundedstore.AccessHeader{System: "system", Revision: 1}, 0, []contract.Principal{principal}); err != nil {
+	if err = store.PublishAccess(ctx, boundedstore.AccessHeader{System: "system", Revision: 1}, 0); err != nil {
 		t.Fatal(err)
 	}
 	service := &core.StreamingAssets{Store: store, Budget: budget, Scratch: root, DiskBytes: 64 * resourcebudget.MiB}
 	server := NewStreamingStorage(service, "unit-one", root, budget, 64*resourcebudget.MiB)
-	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		server.HTTPHandler().ServeHTTP(w, r.WithContext(informationcontrol.Authenticate(r.Context(), r.Header.Get("X-Ownward-Principal"))))
-	}))
+	httpServer := httptest.NewServer(server.HTTPHandler())
 	defer httpServer.Close()
 	client := mcp.NewClient(&mcp.Implementation{Name: "external-client", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL, HTTPClient: &http.Client{Transport: streamTestAuth{credential: credential}}, DisableStandaloneSSE: true}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL, DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,20 +141,10 @@ func TestStreamingStorageActualHTTP(t *testing.T) {
 	if notesIdentity.Notes != hex.EncodeToString(expectedNotes[:]) {
 		t.Fatal("说明依据身份与原实现不一致")
 	}
-	principal.Revision = 2
-	principal.Permissions = nil
-	if err = store.PublishAccess(ctx, boundedstore.AccessHeader{System: "system", Revision: 2}, 1, []contract.Principal{principal}); err != nil {
+	if err = store.PublishAccess(ctx, boundedstore.AccessHeader{System: "system", Revision: 2, Stopping: true}, 1); err != nil {
 		t.Fatal(err)
 	}
 	if !call("ownward_read", "", ReadInput{ID: read.Information.ID}).IsError {
-		t.Fatal("撤销后仍可读取")
+		t.Fatal("停止后仍可读取")
 	}
-}
-
-type streamTestAuth struct{ credential string }
-
-func (t streamTestAuth) RoundTrip(r *http.Request) (*http.Response, error) {
-	request := r.Clone(r.Context())
-	request.Header.Set("X-Ownward-Principal", t.credential)
-	return http.DefaultTransport.RoundTrip(request)
 }

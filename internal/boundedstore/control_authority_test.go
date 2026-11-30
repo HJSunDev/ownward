@@ -13,96 +13,54 @@ import (
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 )
 
-func TestSelectedControlRevocationEnrollmentAndDurability(t *testing.T) {
-	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "store.sqlite"), deploymentOptions().Options)
+func TestControlAuthorityAutoInitializesSystemSecretAndInstanceID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(ctx, dbPath, deploymentOptions().Options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	a, e := s.OpenControlAuthority(context.Background(), contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "composition", ActiveKernelGeneration: "kernel"})
+
+	a, e := s.OpenControlAuthority(ctx, contract.ControlState{
+		Schema:                 contract.ControlStateSchema,
+		Revision:               1,
+		ActiveComposition:      "composition",
+		ActiveKernelGeneration: "kernel",
+	})
 	if e != nil {
 		t.Fatal(e)
 	}
 	c := informationcontrol.New(a)
-	owner, e := c.InitializeOwner("Owner")
-	if e != nil {
-		t.Fatal(e)
+	if c.SystemID() == "" {
+		t.Fatal("expected auto-initialized SystemID")
 	}
-	ctx := informationcontrol.Authenticate(context.Background(), owner)
-	p, token, e := c.Enroll(ctx, "Agent")
-	if e != nil {
-		t.Fatal(e)
+	st := c.State()
+	if len(st.ConfirmSecret) != 64 {
+		t.Fatalf("expected 64-hex confirm_secret, got %d", len(st.ConfirmSecret))
 	}
-	if e = c.SetPermissions(ctx, p.ID, []contract.Permission{contract.ReadPermission}); e != nil {
-		t.Fatal(e)
+	instID, err := s.InstanceID(ctx)
+	if err != nil || len(instID) == 0 {
+		t.Fatalf("expected non-empty instance_id, got %q (%v)", instID, err)
 	}
-	agent := informationcontrol.Authenticate(context.Background(), token)
-	_, finish, e := c.Begin(agent, contract.ReadPermission)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = c.SetPermissions(ctx, p.ID, nil); e != nil {
-		t.Fatal(e)
-	}
-	if e = finish(); e == nil {
-		t.Fatal("revoked lease survived")
-	}
-	if _, e = s.BeginAccess(agent, contract.AuthenticationDigest(agent), contract.ReadPermission); e == nil {
-		t.Fatal("SQL authority ignored revocation")
-	}
-	op, e := c.Propose(ctx, contract.ManagementRequest{ID: "grant", Operation: "permissions", SubjectID: p.ID, Permissions: []contract.Permission{contract.ReadPermission}})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = c.ApplyPermissions(op.Request.ID); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = c.Self(agent); e != nil {
-		t.Fatal(e)
-	}
-	invitation, e := c.Invite(ctx, "invitation")
-	if e != nil {
-		t.Fatal(e)
-	}
-	proof := "test-only-enrollment-proof-with-more-than-thirty-two-characters"
-	if _, e = c.Join(invitation.ID, proof, "Remote", []contract.Permission{contract.ReadPermission}); e != nil {
-		t.Fatal(e)
-	}
-	_, marker, e := c.EnrollmentPreview(ctx, invitation.ID)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if _, e = c.DecideEnrollment(ctx, invitation.ID, marker, true); e != nil {
-		t.Fatal(e)
-	}
-	joined, newToken, e := c.ClaimEnrollment(invitation.ID, proof)
-	if e != nil || newToken == "" || joined.Principal == "" {
-		t.Fatal("claim failed", e)
-	}
-	if _, e = c.Self(informationcontrol.Authenticate(context.Background(), newToken)); e != nil {
-		t.Fatal(e)
-	}
+
 	var buf bytes.Buffer
-	if e = a.ExportControl(context.Background(), &buf); e != nil {
+	if e = a.ExportControl(ctx, &buf); e != nil {
 		t.Fatal(e)
 	}
-	var all contract.ControlState
-	if e = json.Unmarshal(buf.Bytes(), &all); e != nil {
+	var exported contract.ControlState
+	if e = json.Unmarshal(buf.Bytes(), &exported); e != nil {
 		t.Fatal(e)
 	}
-	if e = all.Validate(); e != nil {
+	if e = exported.Validate(); e != nil {
 		t.Fatal(e)
 	}
-	if len(all.InformationControl.Principals) != 3 || len(all.InformationControl.Operations) != 1 {
-		t.Fatal("scoped commit lost other records")
-	}
-	h := a.ReadControl()
-	if len(h.InformationControl.Operations) != 0 {
-		t.Fatal("startup loaded operation history")
+	if exported.InformationControl == nil || exported.InformationControl.SystemID != c.SystemID() {
+		t.Fatalf("unexpected exported system ID: %+v", exported)
 	}
 }
 
-func TestSelectedControlForgetCommitAndChangedTarget(t *testing.T) {
+func TestControlForgetProposalAndTargetRevisionGuard(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	s, e := OpenDeployment(ctx, root, deploymentOptions())
@@ -110,6 +68,11 @@ func TestSelectedControlForgetCommitAndChangedTarget(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
+	a, e := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "c", ActiveKernelGeneration: "k"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := informationcontrol.New(a)
 	for rev := uint64(1); rev <= 4; rev++ {
 		op := operation(fmt.Sprintf("seed-asset-%d", rev))
 		w := stageTest(t, s, op, "asset", fmt.Sprintf("revision %d", rev), rev)
@@ -120,41 +83,49 @@ func TestSelectedControlForgetCommitAndChangedTarget(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	a, e := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "c", ActiveKernelGeneration: "k"})
+
+	// Stale revision 3 must be rejected at proposal time without hiding revision 4.
+	if _, e = s.ProposeForget(ctx, contract.ForgetRequest{
+		ID:      "forget-stale",
+		Targets: []contract.AssetVersion{{ID: "asset", Revision: 3}},
+	}); e == nil {
+		t.Fatal("accepted stale target revision 3")
+	}
+	if _, e = s.ReadAssetMeta(ctx, "asset", 0); e != nil {
+		t.Fatal("stale proposal altered live asset:", e)
+	}
+
+	// Current revision 4 proposal + confirm_code approval commits barrier and hides asset.
+	prop, e := s.ProposeForget(ctx, contract.ForgetRequest{
+		ID:      "forget-current",
+		Targets: []contract.AssetVersion{{ID: "asset", Revision: 4}},
+	})
+	if e != nil || prop.Status != "awaiting_owner_confirmation" {
+		t.Fatalf("propose failed: %+v %v", prop, e)
+	}
+	// Pure proposal MUST NOT hide live asset!
+	if _, e = s.ReadAssetMeta(ctx, "asset", 0); e != nil {
+		t.Fatalf("pure proposal prematurely hid live asset: %v", e)
+	}
+
+	bound, finish, e := c.Begin(ctx, contract.ManagePermission)
 	if e != nil {
 		t.Fatal(e)
 	}
-	c := informationcontrol.New(a)
-	token, e := c.InitializeOwner("Owner")
+	bound, e = s.BeginAccess(bound, "", contract.ManagePermission)
 	if e != nil {
 		t.Fatal(e)
 	}
-	ctx = informationcontrol.Authenticate(ctx, token)
-	for _, rev := range []uint64{3, 4} {
-		id := fmt.Sprintf("forget-%d", rev)
-		targets := []contract.AssetVersion{{ID: "asset", Revision: rev}}
-		if _, e = c.Propose(ctx, contract.ManagementRequest{ID: id, Operation: "forget", Targets: targets}); e != nil {
-			t.Fatal(e)
-		}
-		e = c.StartForget(id, targets)
-		if rev == 3 {
-			if e == nil {
-				t.Fatal("accepted stale target")
-			}
-			receipt, e := c.Receipt(ctx, id)
-			if e != nil || receipt.Status != "approved" {
-				t.Fatal("failed target blocked authority", e)
-			}
-			if _, e = s.ReadAssetMeta(context.Background(), "asset", 0); e != nil {
-				t.Fatal(e)
-			}
-		} else {
-			if e != nil {
-				t.Fatal(e)
-			}
-			if _, e = s.ReadAssetMeta(context.Background(), "asset", 0); !errors.Is(e, ErrNotFound) {
-				t.Fatal("forgotten original remains visible", e)
-			}
-		}
+	detail, e := s.InspectForgetProposal(bound, "forget-current", nil)
+	if e != nil || detail.ConfirmCode == "" {
+		t.Fatalf("inspect proposal failed: %+v %v", detail, e)
+	}
+	decided, e := s.DecideForget(bound, "forget-current", true, detail.ConfirmCode, nil)
+	if e != nil || (decided.Status != "stopping" && decided.Status != "cleaning") {
+		t.Fatalf("decide forget failed: %+v %v", decided, e)
+	}
+	_ = finish()
+	if _, e = s.ReadAssetMeta(ctx, "asset", 0); !errors.Is(e, ErrNotFound) {
+		t.Fatal("approved forget left asset visible:", e)
 	}
 }

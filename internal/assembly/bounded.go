@@ -3,7 +3,6 @@ package assembly
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -22,7 +21,7 @@ func compatibilityCheckError(v CompatibilityVerdict) error {
 	case ActionUpgradeRequired:
 		return &CompatibilityError{Err: ErrUpgradeRequired, Verdict: v}
 	default:
-		if v.Inspection.HasControl && v.Inspection.ControlState.Access != nil && v.Inspection.ControlState.Access.Handoff != nil && v.Inspection.ControlState.Access.Handoff.Phase == "retired" {
+		if v.Inspection.LegacyRetired || (v.Inspection.HasControl && v.Inspection.ControlState.Access != nil && v.Inspection.ControlState.Access.Handoff != nil && v.Inspection.ControlState.Access.Handoff.Phase == "retired") {
 			return informationcontrol.ErrInactive
 		}
 		return &CompatibilityError{Err: ErrIncompatibleStore, Verdict: v}
@@ -30,21 +29,6 @@ func compatibilityCheckError(v CompatibilityVerdict) error {
 }
 
 func openBoundedWith(request Request, manifest composition.Manifest, resource resources) (*Runtime, error) {
-	return openBoundedInternal(request, manifest, resource, nil, "", false)
-}
-
-// OpenForVerification opens a staged target store during UpgradePhaseVerifying
-// while borrowing the caller's assets/.ownward.lock and keeping
-// assets/manifest.json isolated as upgrading-v1 (zero exposure to ordinary openers).
-func OpenForVerification(request Request, lease io.Closer, targetStoreID string) (*Runtime, error) {
-	manifest, err := currentManifest()
-	if err != nil {
-		return nil, err
-	}
-	return openBoundedInternal(request, manifest, productionResources, lease, targetStoreID, true)
-}
-
-func openBoundedInternal(request Request, manifest composition.Manifest, resource resources, lease io.Closer, verifyTargetID string, pauseMaintenance bool) (*Runtime, error) {
 	request, e := validateRequest(request, resource)
 	if e != nil {
 		return nil, e
@@ -70,11 +54,8 @@ func openBoundedInternal(request Request, manifest composition.Manifest, resourc
 		return nil, e
 	}
 	options := boundedstore.Options{
-		Budget:                budget,
-		AllowFormatUpgrade:    false,
-		PauseMaintenance:      verifyTargetID != "" || pauseMaintenance,
-		DeferForgetCompletion: verifyTargetID != "" || request.AllowProbingOpen || pauseMaintenance,
-		DeferProbingMutations: request.AllowProbingOpen,
+		Budget:             budget,
+		AllowFormatUpgrade: false,
 	}
 	var vector contract.VectorCapability
 	if request.ProductSemantics == Collaborative {
@@ -102,25 +83,39 @@ func openBoundedInternal(request Request, manifest composition.Manifest, resourc
 		if !native {
 			return nil, errors.New("不支持的备份格式")
 		}
-		if _, e = boundedstore.RestoreArchive(context.Background(), request.RestoreBackup, request.DataDir, options); e != nil {
+		if _, e = boundedstore.RestoreArchiveWithOptions(context.Background(), request.RestoreBackup, request.DataDir, boundedstore.RestoreOptions{
+			Options:             options,
+			NewSystemID:         request.RestoreNewSystemID,
+			DropDrafts:          request.RestoreDropDrafts,
+			DraftExportManifest: request.RestoreDraftExport,
+			DataContract:        &targetContract,
+			InitialControl:      &initial,
+		}); e != nil {
 			return nil, e
 		}
 	}
 
+	if request.AllowDerivedRebuild {
+		options.PauseMaintenance = true
+	}
+	checkVerdict := func(verdict CompatibilityVerdict) error {
+		if request.AllowDerivedRebuild && verdict.Action == ActionUpgradeRequired && !verdict.ChangesFormat {
+			return nil
+		}
+		return compatibilityCheckError(verdict)
+	}
+
 	// Layer 1: Read-only pre-admission check BEFORE touching request.DataDir RW!
-	if verifyTargetID == "" {
-		ins, iErr := boundedstore.InspectDeployment(context.Background(), request.DataDir, boundedstore.InspectOptions{LockHeld: lease != nil})
-		if iErr != nil {
-			if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
-				return nil, iErr
-			}
-			// Exclusive WAL recovery will happen under assets/.ownward.lock only if
-			// format & contract remain compatible (AllowFormatUpgrade stays false).
-		} else {
-			verdict := AssessCompatibilityForOpen(ins, targetContract, request.AllowProbingOpen)
-			if err := compatibilityCheckError(verdict); err != nil {
-				return nil, err
-			}
+	// Note: If .init.json exists without storage.json, OpenDeployment cleans it under exclusive .ownward.lock!
+	ins, iErr := boundedstore.InspectDeployment(context.Background(), request.DataDir)
+	if iErr != nil {
+		if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
+			return nil, iErr
+		}
+	} else if !ins.HasUnfinishedInit && !(ins.HasMigrationJournal && ins.StoreID != "") {
+		verdict := AssessCompatibility(ins, targetContract)
+		if err := checkVerdict(verdict); err != nil {
+			return nil, err
 		}
 	}
 
@@ -139,17 +134,13 @@ func openBoundedInternal(request Request, manifest composition.Manifest, resourc
 		space = vector.Space().ID
 	}
 	depOpts := boundedstore.DeploymentOptions{
-		Options:                options,
-		VectorSpace:            space,
-		Initialize:             initialize,
-		Lease:                  lease,
-		AllowVerifyingTargetID: verifyTargetID,
-	}
-	if verifyTargetID == "" {
-		// Layer 2: Lock-held secondary read-only admission inside OpenDeployment BEFORE boundedstore.Open!
-		depOpts.Assess = func(ins boundedstore.DeploymentInspection) error {
-			return compatibilityCheckError(AssessCompatibilityForOpen(ins, targetContract, request.AllowProbingOpen))
-		}
+		Options:      options,
+		VectorSpace:  space,
+		DataContract: &targetContract,
+		Initialize:   initialize,
+		Assess: func(ins boundedstore.DeploymentInspection) error {
+			return checkVerdict(AssessCompatibility(ins, targetContract))
+		},
 	}
 	store, e := boundedstore.OpenDeployment(context.Background(), request.DataDir, depOpts)
 	if e != nil {
@@ -168,9 +159,6 @@ func openBoundedInternal(request Request, manifest composition.Manifest, resourc
 	if state.ReadError != nil {
 		return nil, state.ReadError
 	}
-	if state.Access != nil && state.Access.Handoff != nil && state.Access.Handoff.Phase == "retired" {
-		return nil, informationcontrol.ErrInactive
-	}
 	scratch := filepath.Join(request.DataDir, "scratch")
 	if e = os.MkdirAll(scratch, 0700); e != nil {
 		return nil, e
@@ -186,16 +174,9 @@ func openBoundedInternal(request Request, manifest composition.Manifest, resourc
 		Embedder:         vector,
 		KernelGeneration: initial.ActiveKernelGeneration,
 	}
+	kernel.BindRelatedCleanup()
 	c := informationcontrol.New(a)
-	var product *informationcontrol.Product
-	if verifyTargetID != "" || request.AllowProbingOpen || pauseMaintenance {
-		product = informationcontrol.NewProductPaused(kernel, c)
-		if request.AllowProbingOpen {
-			store.SetOnAdmitted(product.ResumeCleanup)
-		}
-	} else {
-		product = informationcontrol.NewProduct(kernel, c)
-	}
+	product := informationcontrol.NewProduct(kernel, c)
 	var ownedVector contract.VectorCapability
 	if request.ProductSemantics == Collaborative {
 		ownedVector = vector

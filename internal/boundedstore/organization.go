@@ -24,7 +24,7 @@ func decodeRecordFromStreamDoc(root streamjson.Node) (derived.Record, bool, stri
 		key   string
 		value any
 	}{
-		{"schema", &out.Schema}, {"asset_id", &out.AssetID}, {"asset_revision", &out.AssetRevision},
+		{"schema", &out.Schema}, {"asset_id", &out.AssetID}, {"asset_revision", &out.AssetRevision}, {"source_epoch", &out.SourceEpoch},
 		{"generated_at", &out.GeneratedAt}, {"provider", &out.Provider}, {"status", &out.Status},
 		{"error", &out.Error}, {"inputs_known", &out.InputsKnown}, {"input_assets", &out.InputAssets},
 		{"embedding_space", &out.EmbeddingSpace}, {"semantic_work_reference", &out.SemanticWorkReference},
@@ -210,7 +210,7 @@ func nodeDecode(n streamjson.Node, key string, out any) error {
 }
 
 // StageOrganization accepts the kernel's normalized record, not an AI response.
-//Bounded header metadata is stored compactly in organization_headers while the
+// Bounded header metadata is stored compactly in organization_headers while the
 // semantic organization subtree (when non-null) is stored once in 64 KiB chunks.
 func (s *Store) StageOrganization(ctx context.Context, generation string, source contract.ContentSource) (OrganizationVersion, error) {
 	return s.stageOrganization(ctx, generation, source, nil, "")
@@ -263,19 +263,36 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 	if err != nil {
 		return v, err
 	}
+	var explicitSourceEpoch uint64
+	if err = nodeDecode(root, "source_epoch", &explicitSourceEpoch); err != nil {
+		return v, err
+	}
 	hasWork = hasWork && work.Kind != 'n'
 	if hasWork {
 		v.WorkID, err = nodeString(work, "id")
 		if err != nil {
 			return v, err
 		}
+		if explicitSourceEpoch == 0 {
+			if err = nodeDecode(work, "source_epoch", &explicitSourceEpoch); err != nil {
+				return v, err
+			}
+		}
 	}
 
 	var genSeq, expectedID int64
 	var genSpace string
+	var assetSourceEpoch uint64
 	err = s.view(ctx, func(q queryer) error {
 		if e := q.QueryRowContext(ctx, "SELECT seq,space FROM generations WHERE id=?", generation).Scan(&genSeq, &genSpace); e != nil {
 			return e
+		}
+		if explicitSourceEpoch != 0 {
+			assetSourceEpoch = explicitSourceEpoch
+		} else {
+			if e := q.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?), 0)", v.Asset).Scan(&assetSourceEpoch); e != nil {
+				return e
+			}
 		}
 		return q.QueryRowContext(ctx, `SELECT coalesce(
  (SELECT organization FROM organization_heads WHERE gen_id=? AND asset=?),
@@ -289,8 +306,8 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 
 	var orgID int64
 	err = s.write(ctx, func(tx *sql.Tx) error {
-		res, e := tx.ExecContext(ctx, `INSERT INTO organizations(gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq)
- VALUES(?,?,?,?,'staging',?,?,?,0)`, genSeq, v.Asset, v.Revision, v.Snapshot, v.Status, v.WorkID, expectedID)
+		res, e := tx.ExecContext(ctx, `INSERT INTO organizations(gen_id,asset,revision,source_epoch,snapshot,state,status,work_id,expected,pub_seq)
+ VALUES(?,?,?,?,?,'staging',?,?,?,0)`, genSeq, v.Asset, v.Revision, assetSourceEpoch, v.Snapshot, v.Status, v.WorkID, expectedID)
 		if e != nil {
 			return e
 		}
@@ -416,7 +433,13 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 			return nil
 		}
 		return s.write(ctx, func(tx *sql.Tx) error {
-			_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO dependencies(organization,asset,revision,snapshot) VALUES(?,?,?,?)", orgID, ref.ID, ref.Revision, ref.OrganizationSnapshot)
+			depEpoch := ref.SourceEpoch
+			if depEpoch == 0 {
+				if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?), 0)", ref.ID).Scan(&depEpoch); e != nil {
+					return e
+				}
+			}
+			_, e := tx.ExecContext(ctx, "INSERT INTO dependencies(organization,asset,revision,source_epoch,snapshot) VALUES(?,?,?,?,?) ON CONFLICT(organization,asset,revision,snapshot) DO UPDATE SET source_epoch=CASE WHEN dependencies.source_epoch=0 THEN excluded.source_epoch ELSE dependencies.source_epoch END", orgID, ref.ID, ref.Revision, depEpoch, ref.OrganizationSnapshot)
 			return e
 		})
 	}
@@ -655,9 +678,9 @@ func organizationInputsCurrent(ctx context.Context, q queryer, id int64) (bool, 
 	var invalid int
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE closure(id) AS (
  SELECT ? UNION SELECT target.id FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations o ON o.id=x.id JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active' WHERE d.snapshot<>''
-) SELECT EXISTS(SELECT 1 FROM closure x JOIN organizations o ON o.id=x.id LEFT JOIN live_assets owner ON owner.id=o.asset AND owner.deleted=0 WHERE owner.id IS NULL OR owner.revision<>o.revision
+) SELECT EXISTS(SELECT 1 FROM closure x JOIN organizations o ON o.id=x.id LEFT JOIN live_assets owner ON owner.id=o.asset AND owner.deleted=0 WHERE owner.id IS NULL OR owner.revision<>o.revision OR coalesce((SELECT revision FROM source_epochs WHERE id=o.asset),0)<>o.source_epoch
  UNION ALL SELECT 1 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations owner ON owner.id=x.id LEFT JOIN live_assets a ON a.id=d.asset AND a.deleted=0 LEFT JOIN organizations target ON target.gen_id=owner.gen_id AND target.asset=d.asset AND target.state='active'
- WHERE a.id IS NULL OR (d.revision<>0 AND a.revision<>d.revision) OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision)))`, id).Scan(&invalid)
+ WHERE a.id IS NULL OR (d.revision<>0 AND a.revision<>d.revision) OR coalesce((SELECT revision FROM source_epochs WHERE id=d.asset),0)<>d.source_epoch OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision)))`, id).Scan(&invalid)
 	return invalid == 0, err
 }
 

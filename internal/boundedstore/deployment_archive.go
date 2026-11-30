@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -23,6 +25,15 @@ type deploymentArchive struct {
 }
 
 const archiveFormat = "ownward.sqlite-backup/v1"
+
+type RestoreOptions struct {
+	Options
+	NewSystemID         bool
+	DropDrafts          bool
+	DraftExportManifest string
+	DataContract        *DataContract
+	InitialControl      *contract.ControlState
+}
 
 func IsDeploymentArchive(path string) (bool, error) {
 	z, e := zip.OpenReader(path)
@@ -39,14 +50,6 @@ func IsDeploymentArchive(path string) (bool, error) {
 }
 
 func (s *Store) ExportArchive(ctx context.Context, destination string) error {
-	return s.exportArchive(ctx, destination, false)
-}
-
-func (s *Store) ExportDeploymentArchive(ctx context.Context, destination string) error {
-	return s.exportArchive(ctx, destination, true)
-}
-
-func (s *Store) exportArchive(ctx context.Context, destination string, derived bool) error {
 	if !filepath.IsAbs(destination) {
 		return errors.New("备份路径必须为绝对路径")
 	}
@@ -65,14 +68,12 @@ func (s *Store) exportArchive(ctx context.Context, destination string, derived b
 		s.releaseTemporaryCopy(ctx, copyID, true)
 	}()
 	revision := snapshot.ControlRevision
-	if !derived {
-		if e = stripArchiveDerived(ctx, snapshot.Path); e != nil {
-			return e
-		}
-		snapshot.SHA256, e = sourceDigest(ctx, snapshot.Path)
-		if e != nil {
-			return e
-		}
+	if e = stripArchiveDerived(ctx, snapshot.Path); e != nil {
+		return e
+	}
+	snapshot.SHA256, e = sourceDigest(ctx, snapshot.Path)
+	if e != nil {
+		return e
 	}
 	var id string
 	if e = s.writer.QueryRowContext(ctx, "SELECT id FROM storage_migration WHERE activated=1").Scan(&id); e != nil {
@@ -107,7 +108,6 @@ func (s *Store) exportArchive(ctx context.Context, destination string, derived b
 	if e != nil {
 		return e
 	}
-	// A control decision during the copy invalidates its protected source.
 	if _, e = os.Stat(snapshot.Path); e != nil {
 		return e
 	}
@@ -119,24 +119,37 @@ func (s *Store) exportArchive(ctx context.Context, destination string, derived b
 		if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM access_header WHERE singleton=1),0)").Scan(&current); e != nil {
 			return e
 		}
-		var workRevision uint64
-		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='owner_work_epoch'").Scan(&workRevision); e != nil {
-			return e
-		}
-		if current != revision || workRevision != snapshot.WorkRevision {
+		if current != revision {
 			return errors.New("备份期间控制状态已改变")
 		}
-		// Linking publishes a complete file without replacing another backup.
 		return os.Link(f.Name(), destination)
 	})
 }
 
-// RestoreArchive installs a verified snapshot into an empty deployment. It is
-// also used to stage a frozen handoff; that path preserves connection identity.
-func RestoreArchive(ctx context.Context, path, destination string, options Options, preserveConnection ...bool) (contract.ControlState, error) {
+func RestoreArchive(ctx context.Context, path, destination string, options Options) (contract.ControlState, error) {
+	return RestoreArchiveWithOptions(ctx, path, destination, RestoreOptions{Options: options})
+}
+
+// RestoreArchiveWithOptions installs a verified backup into an empty deployment,
+// enforcing owner_drafts prechecks, frozen/retired --new-system-id fork rules,
+// and unconditional regeneration of (instance_id, confirm_secret).
+func RestoreArchiveWithOptions(ctx context.Context, path, destination string, opts RestoreOptions) (contract.ControlState, error) {
 	var zero contract.ControlState
 	if !filepath.IsAbs(destination) || !filepath.IsAbs(path) {
 		return zero, errors.New("恢复路径必须为绝对路径")
+	}
+	destination = filepath.Clean(destination)
+	if blocked, reason, bErr := checkLegacyBlockingArtifacts(destination); bErr != nil {
+		return zero, bErr
+	} else if blocked {
+		return zero, errors.New(reason)
+	}
+	if opts.Budget == nil {
+		var err error
+		opts.Budget, err = resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+		if err != nil {
+			return zero, err
+		}
 	}
 	if e := os.MkdirAll(filepath.Dir(destination), 0700); e != nil {
 		return zero, e
@@ -146,69 +159,61 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 		return zero, e
 	}
 	defer os.RemoveAll(stage)
-	z, e := zip.OpenReader(path)
+
+	meta, dbpath, e := extractArchiveToStage(ctx, path, stage)
 	if e != nil {
 		return zero, e
 	}
-	defer z.Close()
-	var meta deploymentArchive
-	var db *zip.File
-	seen := map[string]bool{}
-	for _, f := range z.File {
-		if seen[f.Name] || f.Mode()&os.ModeSymlink != 0 || f.FileInfo().IsDir() {
-			return zero, errors.New("备份条目无效")
-		}
-		seen[f.Name] = true
-		switch f.Name {
-		case "storage.json":
-			if f.UncompressedSize64 > 4096 {
-				return zero, errors.New("备份清单过大")
-			}
-			r, e := f.Open()
-			if e != nil {
-				return zero, e
-			}
-			e = json.NewDecoder(r).Decode(&meta)
-			r.Close()
-			if e != nil {
-				return zero, e
-			}
-		case "ownward.sqlite":
-			db = f
-		default:
-			return zero, errors.New("备份含未声明条目")
+
+	stageIns, iErr := InspectStoreCopy(ctx, stage, meta.ID)
+	if iErr != nil {
+		return zero, fmt.Errorf("校验备份数据库结构失败: %w", iErr)
+	}
+	if !stageIns.StructureValid {
+		return zero, fmt.Errorf("备份数据库结构无效: %s", stageIns.StructureIssue)
+	}
+	if stageIns.LegacyFrozen || stageIns.LegacyRetired {
+		if !opts.NewSystemID {
+			return zero, errors.New("该备份源自已冻结或已退役体系，拒绝按原体系身份可写恢复；若需分叉为全新独立体系，请显式传入 --new-system-id")
 		}
 	}
-	if db == nil || meta.Format != archiveFormat || !validStoreID(meta.ID) || len(meta.SHA256) != 64 {
-		return zero, errors.New("备份身份无效")
+	if stageIns.OwnerDraftCount > 0 {
+		if !opts.DropDrafts || opts.DraftExportManifest == "" {
+			return zero, fmt.Errorf("备份包含 %d 份未发布草稿；请先运行 `ownward export-drafts --archive %s --output <dir>` 导出草稿，再携带 `--drop-drafts --draft-export <manifest>` 恢复", stageIns.OwnerDraftCount, path)
+		}
+		if err := verifySQLiteDraftExportManifestWithRoot(ctx, destination, dbpath, opts.DraftExportManifest); err != nil {
+			return zero, err
+		}
 	}
-	if e = resourcebudget.CheckFree(filepath.Join(stage, "storage.json"), db.UncompressedSize64+64*uint64(resourcebudget.MiB)); e != nil {
-		return zero, e
+
+	initial := contract.ControlState{
+		Schema:                 contract.ControlStateSchema,
+		Revision:               1,
+		ActiveComposition:      "restored",
+		ActiveKernelGeneration: "restored",
 	}
-	dbpath := filepath.Join(stage, "stores", meta.ID, "ownward.sqlite")
-	if e = os.MkdirAll(filepath.Dir(dbpath), 0700); e != nil {
-		return zero, e
+	if opts.InitialControl != nil {
+		initial = *opts.InitialControl
 	}
-	in, e := db.Open()
-	if e != nil {
-		return zero, e
+	dc := CurrentDataContract("", "", 0)
+	if opts.DataContract != nil {
+		dc = *opts.DataContract
+	} else if stageIns.ActiveVectorSpace != "" {
+		dc = CurrentDataContract("local-embedding", stageIns.ActiveVectorSpace, SupportedVectorDimensions)
 	}
-	out, e := os.OpenFile(dbpath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		in.Close()
-		return zero, e
+	if srcDC, cErr := extractInspectedDataContract(stageIns, dc); cErr != nil {
+		return zero, cErr
+	} else if srcDC.StorageFormat != dc.StorageFormat || srcDC.AssetSchema != dc.AssetSchema || srcDC.DerivedSchema != dc.DerivedSchema || srcDC.DerivedLayout > dc.DerivedLayout {
+		return zero, fmt.Errorf("备份数据库数据契约与当前程序不兼容（storage=%s, asset=%s, derived=%s）", srcDC.StorageFormat, srcDC.AssetSchema, srcDC.DerivedSchema)
 	}
-	h := sha256.New()
-	_, e = copyContext(ctx, io.MultiWriter(out, h), in)
-	e = errors.Join(e, in.Close(), out.Sync(), out.Close())
-	if e != nil {
-		return zero, e
+
+	if stageIns.SQLiteFormat == 1 {
+		if err := convertSQLiteV1ToV2(ctx, dbpath, meta.ID, initial, dc, opts.Budget); err != nil {
+			return zero, fmt.Errorf("升级备份 v1 存储结构至 v2 失败: %w", err)
+		}
 	}
-	if hex.EncodeToString(h.Sum(nil)) != meta.SHA256 {
-		return zero, errors.New("备份正文摘要不匹配")
-	}
-	preserve := len(preserveConnection) > 0 && preserveConnection[0]
-	s, e := Open(ctx, dbpath, Options{Budget: options.Budget, AllowFormatUpgrade: !preserve, paused: true})
+
+	s, e := Open(ctx, dbpath, Options{Budget: opts.Budget, paused: true})
 	if e != nil {
 		return zero, e
 	}
@@ -221,32 +226,16 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 		e = s.checkActivated(ctx, meta.ID)
 	}
 	if e == nil {
-		_, e = s.writer.ExecContext(ctx, "DELETE FROM controlled_copies; DELETE FROM upgrade_sessions; DELETE FROM rebuild_state;")
-	}
-	if e == nil && (len(preserveConnection) == 0 || !preserveConnection[0]) {
-		e = s.invalidateRestoreCredentials(ctx)
+		e = sanitizeRestoredStore(ctx, s, initial, opts.DataContract, opts.NewSystemID)
 	}
 	if e == nil {
-		zero, e = (&ControlAuthority{s}).ReadSelectedControl(contract.ControlSelection{})
-	}
-	if e == nil && len(preserveConnection) > 0 && preserveConnection[0] && (zero.Access == nil || zero.Access.Handoff == nil || zero.Access.Handoff.Phase != "frozen") {
-		e = errors.New("交接恢复只接受冻结的权威快照")
+		zero, e = (&ControlAuthority{s}).readControlState()
 	}
 	e = errors.Join(e, s.Close())
 	if e != nil {
 		return contract.ControlState{}, e
 	}
-	if e = os.MkdirAll(filepath.Join(stage, "assets"), 0700); e != nil {
-		return zero, e
-	}
-	if e = writeDurableJSON(filepath.Join(stage, "assets", "manifest.json"), storagePointer{ActiveMarkerFormat, meta.ID}); e != nil {
-		return zero, e
-	}
-	if e = writeDurableJSON(filepath.Join(stage, "storage.json"), storagePointer{storageFormat, meta.ID}); e != nil {
-		return zero, e
-	}
-	// Hold the original lock while installing entries into an existing empty
-	// root, so another opener cannot observe a half-installed pointer.
+
 	if _, jStatErr := os.Lstat(filepath.Join(destination, "restore.json")); errors.Is(jStatErr, os.ErrNotExist) {
 		blank, bErr := isBlankDeploymentRoot(destination)
 		if bErr != nil {
@@ -264,16 +253,17 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 		return zero, e
 	}
 	defer lock.Close()
+
 	journalPath := filepath.Join(destination, "restore.json")
 	journal := struct {
-		Archive            deploymentArchive `json:"archive"`
-		PreserveConnection bool              `json:"preserve_connection"`
-	}{meta, len(preserveConnection) > 0 && preserveConnection[0]}
+		Archive     deploymentArchive `json:"archive"`
+		NewSystemID bool              `json:"new_system_id,omitempty"`
+	}{meta, opts.NewSystemID}
 	previous := journal
 	journalErr := readSmallJSON(journalPath, &previous)
 	if journalErr == nil {
 		if previous != journal {
-			return zero, errors.New("恢复中的备份身份不同")
+			return zero, errors.New("恢复中的备份身份或参数不同")
 		}
 		if e = rejectSymlinkTree(filepath.Join(destination, "stores", meta.ID)); e != nil {
 			return zero, e
@@ -292,8 +282,7 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 			return zero, e
 		}
 	}
-	// The journal closes the ordinary entry point until all durable entries are
-	// installed. Retrying the identical archive replaces only its owned target.
+
 	if e = writeDurableJSON(filepath.Join(destination, "assets", "manifest.json"), storagePointer{ActiveMarkerFormat, meta.ID}); e != nil {
 		return zero, e
 	}
@@ -312,9 +301,198 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 	return zero, nil
 }
 
+func extractArchiveToStage(ctx context.Context, archivePath, stage string) (deploymentArchive, string, error) {
+	var meta deploymentArchive
+	z, e := zip.OpenReader(archivePath)
+	if e != nil {
+		return meta, "", e
+	}
+	defer z.Close()
+	var db *zip.File
+	seen := map[string]bool{}
+	for _, f := range z.File {
+		if seen[f.Name] || f.Mode()&os.ModeSymlink != 0 || f.FileInfo().IsDir() {
+			return meta, "", errors.New("备份条目无效")
+		}
+		seen[f.Name] = true
+		switch f.Name {
+		case "storage.json":
+			if f.UncompressedSize64 > 4096 {
+				return meta, "", errors.New("备份清单过大")
+			}
+			r, e := f.Open()
+			if e != nil {
+				return meta, "", e
+			}
+			e = json.NewDecoder(r).Decode(&meta)
+			r.Close()
+			if e != nil {
+				return meta, "", e
+			}
+		case "ownward.sqlite":
+			db = f
+		default:
+			return meta, "", errors.New("备份含未声明条目")
+		}
+	}
+	if db == nil || meta.Format != archiveFormat || !validStoreID(meta.ID) || len(meta.SHA256) != 64 {
+		return meta, "", errors.New("备份身份无效")
+	}
+	if e = resourcebudget.CheckFree(filepath.Join(stage, "storage.json"), db.UncompressedSize64+64*uint64(resourcebudget.MiB)); e != nil {
+		return meta, "", e
+	}
+	dbpath := filepath.Join(stage, "stores", meta.ID, "ownward.sqlite")
+	if e = os.MkdirAll(filepath.Dir(dbpath), 0700); e != nil {
+		return meta, "", e
+	}
+	in, e := db.Open()
+	if e != nil {
+		return meta, "", e
+	}
+	out, e := os.OpenFile(dbpath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		in.Close()
+		return meta, "", e
+	}
+	h := sha256.New()
+	_, e = copyContext(ctx, io.MultiWriter(out, h), in)
+	e = errors.Join(e, in.Close(), out.Sync(), out.Close())
+	if e != nil {
+		return meta, "", e
+	}
+	if hex.EncodeToString(h.Sum(nil)) != meta.SHA256 {
+		return meta, "", errors.New("备份正文摘要不匹配")
+	}
+	return meta, dbpath, nil
+}
+
+func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.ControlState, dc *DataContract, forkNewSystem bool) error {
+	instID, err := newInstanceID()
+	if err != nil {
+		return err
+	}
+	confirmSecret, err := newSecretHex()
+	if err != nil {
+		return err
+	}
+	var forkedSysID string
+	if forkNewSystem {
+		forkedSysID, err = newSystemID()
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
+		if _, e := tx.ExecContext(ctx, "DELETE FROM controlled_copies; DELETE FROM rebuild_state;"); e != nil {
+			return e
+		}
+		// Clear uncommitted/declined proposals so cross-instance old proposals and codes never apply.
+		if _, e := tx.ExecContext(ctx, "DELETE FROM forget_targets WHERE operation IN (SELECT id FROM forget_operations WHERE state IN ('proposed','declined','staging'))"); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "DELETE FROM forget_operations WHERE state IN ('proposed','declined','staging')"); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('instance_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", instID); e != nil {
+			return e
+		}
+		var rawHdr []byte
+		var cs contract.ControlState
+		if hErr := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&rawHdr); hErr == nil {
+			var dErr error
+			if cs, dErr = decodePersistedControlHeader(rawHdr); dErr != nil {
+				return fmt.Errorf("备份权威控制头解析失败: %w", dErr)
+			}
+		} else if !errors.Is(hErr, sql.ErrNoRows) {
+			return hErr
+		}
+		var accSys string
+		if aErr := tx.QueryRowContext(ctx, "SELECT system FROM access_header WHERE singleton=1").Scan(&accSys); aErr != nil && !errors.Is(aErr, sql.ErrNoRows) {
+			return aErr
+		}
+		accSys = strings.TrimSpace(accSys)
+		cs.Schema = contract.UserControlStateSchema
+		cs.Access = nil
+		cs.Stopping = false
+		cs.ConfirmSecret = confirmSecret
+		if initial.ActiveComposition != "" && initial.ActiveComposition != "restored" {
+			cs.ActiveComposition = initial.ActiveComposition
+		} else if cs.ActiveComposition == "" {
+			cs.ActiveComposition = "restored"
+		}
+		if initial.ActiveKernelGeneration != "" && initial.ActiveKernelGeneration != "restored" {
+			cs.ActiveKernelGeneration = initial.ActiveKernelGeneration
+		} else if cs.ActiveKernelGeneration == "" {
+			cs.ActiveKernelGeneration = "restored"
+		}
+		if cs.InformationControl == nil {
+			cs.InformationControl = &contract.InformationControlState{}
+		}
+		cs.InformationControl.SystemID = strings.TrimSpace(cs.InformationControl.SystemID)
+		if forkNewSystem {
+			cs.InformationControl.SystemID = forkedSysID
+			cs.InformationControl.DeletionRevision++
+			cs.Revision = 1
+			if _, e := tx.ExecContext(ctx, "DELETE FROM operation_receipts"); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "UPDATE store_meta SET value=value+1 WHERE key='operation_generation'"); e != nil {
+				return e
+			}
+		} else {
+			if cs.InformationControl.SystemID != "" && accSys != "" && cs.InformationControl.SystemID != accSys {
+				return errors.New("备份权威控制头与访问控制头体系身份冲突")
+			}
+			if cs.InformationControl.SystemID == "" {
+				cs.InformationControl.SystemID = accSys
+			}
+			if cs.InformationControl.SystemID == "" {
+				var hasAnyAssets bool
+				_ = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets)").Scan(&hasAnyAssets)
+				if hasAnyAssets && dc != nil && dc.StorageFormat != "" {
+					return errors.New("备份缺少权威控制体系身份，拒绝按原体系恢复；如需分叉请传入 --new-system-id")
+				}
+				sysID, sErr := newSystemID()
+				if sErr != nil {
+					return sErr
+				}
+				cs.InformationControl.SystemID = sysID
+			}
+			cs.Revision++
+		}
+		if _, e := tx.ExecContext(ctx, "INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping) VALUES(1,?,?,?,0) ON CONFLICT(singleton) DO UPDATE SET system=excluded.system,revision=excluded.revision,deletion_epoch=max(access_header.deletion_epoch,excluded.deletion_epoch),stopping=0",
+			cs.InformationControl.SystemID, cs.Revision, cs.InformationControl.DeletionRevision); e != nil {
+			return e
+		}
+		encoded, e := encodePersistedControlHeader(cs)
+		if e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "INSERT INTO authority_header(singleton,data) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET data=excluded.data", encoded); e != nil {
+			return e
+		}
+		if dc != nil {
+			var hasGen bool
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM derived_state WHERE singleton=1)").Scan(&hasGen); e != nil {
+				return e
+			}
+			mode := DerivedStateEmpty
+			if hasGen {
+				mode = DerivedStatePopulated
+			}
+			if e := writeStoreCompatTx(ctx, tx, *dc, mode); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	_, err = s.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	return err
+}
+
 func ReadDeploymentControl(ctx context.Context, root string, options Options) (contract.ControlState, error) {
-	// Control inspection MUST NEVER start background maintenance, purge rollback
-	// copies, or advance business_write_seq (R14-1).
 	options.PauseMaintenance = true
 	options.DeferForgetCompletion = true
 	options.DeferProbingMutations = true
@@ -323,12 +501,9 @@ func ReadDeploymentControl(ctx context.Context, root string, options Options) (c
 		return contract.ControlState{}, e
 	}
 	defer s.Close()
-	return (&ControlAuthority{s}).ReadSelectedControl(contract.ControlSelection{Credential: contract.AuthenticationDigest(ctx)})
+	return (&ControlAuthority{s}).readControlState()
 }
 
-// ReadDeploymentIdentity 只读取已激活库的身份与交接元数据，不取得写入权或执行恢复。
-// 支持只读识别受支持的旧格式库（1..6）以便正式入口准确识别体系身份并引导升级。
-// 返回值不含主体凭据，不可用于授权判断；真正打开仍须经当前权威验证。
 func ReadDeploymentIdentity(ctx context.Context, root string) (contract.ControlState, error) {
 	ins, err := InspectDeployment(ctx, root)
 	if err != nil {
@@ -344,36 +519,4 @@ func ReadDeploymentIdentity(ctx context.Context, root string) (contract.ControlS
 		return contract.ControlState{}, errors.New("活动存储缺少权威控制身份")
 	}
 	return ins.ControlState, nil
-}
-
-func ActivateDeploymentHandoff(ctx context.Context, root string, permit contract.Handoff, options Options) error {
-	options.PauseMaintenance = true
-	options.DeferForgetCompletion = true
-	options.DeferProbingMutations = true
-	s, e := OpenDeployment(ctx, root, DeploymentOptions{Options: options})
-	if e != nil {
-		return e
-	}
-	defer s.Close()
-	a := &ControlAuthority{s}
-	state, e := a.ReadSelectedControl(contract.ControlSelection{Handoff: permit.ID})
-	if e != nil {
-		return e
-	}
-	if state.Access == nil || state.Access.Handoff == nil {
-		return errors.New("目的地缺少交接状态")
-	}
-	h := state.Access.Handoff
-	if h.Phase == "active" && h.ID == permit.ID && h.Snapshot == permit.Snapshot && h.Target == permit.Target {
-		return nil
-	}
-	if h.Phase != "frozen" || permit.Phase != "retired" || h.ID != permit.ID || h.Target != permit.Target || permit.Revision != state.Revision+1 || !permit.LocationSaved || len(permit.Snapshot) != 64 {
-		return errors.New("接管许可与候选不匹配")
-	}
-	next := permit
-	next.Phase = "active"
-	state.Access.Handoff = &next
-	state.Revision = permit.Revision
-	_, e = a.CompareAndSwapControl(state.Revision-1, state)
-	return e
 }

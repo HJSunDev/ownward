@@ -10,9 +10,9 @@ import (
 )
 
 func TestConnectorControlCallsKeepAuthenticationAndBody(t *testing.T) {
-	for _, name := range []string{"ownward_manage", "ownward_management_status", "ownward_check"} {
+	for _, name := range []string{"ownward_check"} {
 		t.Run(name, func(t *testing.T) {
-			body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": map[string]any{"id": "request"}}})
+			body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": map[string]any{"bases": []string{"ref"}}}})
 			transport := RoundTripper{Scope: testScope(t), Next: testTransport(func(r *http.Request) (*http.Response, error) {
 				got, _ := io.ReadAll(r.Body)
 				if !bytes.Equal(got, body) || r.Header.Get("X-Ownward-Principal") != "test-principal" {
@@ -38,8 +38,10 @@ func TestConnectorControlCannotBypassReferenceOrEnvelopeLimits(t *testing.T) {
 		oversized bool
 	}{
 		{"ownward_create", map[string]any{"content": "source"}, false},
-		{"ownward_manage", map[string]any{inputField: "unknown"}, false},
-		{"ownward_manage", map[string]any{"id": "operation"}, true},
+		{"ownward_forget_request", map[string]any{"id": "op-1"}, false},
+		{"ownward_forget_status", map[string]any{"id": "op-1"}, false},
+		{"ownward_check", map[string]any{inputField: "unknown"}, false},
+		{"ownward_check", map[string]any{"bases": []string{"ref"}}, true},
 	} {
 		calls := 0
 		transport := RoundTripper{Scope: testScope(t), Next: testTransport(func(r *http.Request) (*http.Response, error) {

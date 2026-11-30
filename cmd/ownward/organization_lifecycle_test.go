@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"github.com/HJSunDev/ownward/internal/contract"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,19 +27,13 @@ func TestOrganizationBackgroundSessionRecoversAfterServerRestart(t *testing.T) {
 	}
 	var mu sync.RWMutex
 	current := handler()
-	var location contract.Location
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/remote/identity" {
-			json.NewEncoder(w).Encode(remoteIdentity{Location: location})
-			return
-		}
 		mu.RLock()
 		h := current
 		mu.RUnlock()
 		h.ServeHTTP(w, r)
 	}))
 	defer api.Close()
-	location = contract.Location{SystemID: "fixture", ServiceID: "service", Endpoint: api.URL}
 	connect := func() *mcp.ClientSession {
 		session, e := mcp.NewClient(&mcp.Implementation{Name: "review"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: api.URL, DisableStandaloneSSE: true, MaxRetries: 1}, nil)
 		if e != nil {
@@ -50,22 +42,20 @@ func TestOrganizationBackgroundSessionRecoversAfterServerRestart(t *testing.T) {
 		return session
 	}
 	session := connect()
-	defer func() { session.Close() }()
-	host := &hostConnector{system: "fixture", descriptor: &sharedMCPDescriptor{Endpoint: api.URL}, remote: &remoteConnection{Client: &http.Client{Transport: http.DefaultTransport}, Material: connectionMaterial{Location: location}}}
+	defer func() { _ = session.Close() }()
 	if _, e := organizationToolCall(ctx, nil, session, "ownward_semantic_jobs", struct{}{}); e != nil {
 		t.Fatal(e)
 	}
 	mu.Lock()
 	current = handler()
 	mu.Unlock() // same live endpoint, old server sessions lost
-	old := session
-	_, err := host.remoteOrganizationCall(ctx, &session, "ownward_semantic_jobs", struct{}{})
-	if err != nil || session == old {
-		t.Fatal("background did not recover session", err)
+	if _, e := organizationToolCall(ctx, nil, session, "ownward_semantic_jobs", struct{}{}); e == nil {
+		t.Fatal("expected stale session error after server restart")
 	}
-	_, err = host.remoteOrganizationCall(ctx, &session, "ownward_semantic_jobs", struct{}{})
-	if err != nil {
-		t.Fatal("recovered session unusable", err)
+	_ = session.Close()
+	session = connect()
+	if _, e := organizationToolCall(ctx, nil, session, "ownward_semantic_jobs", struct{}{}); e != nil {
+		t.Fatal("recovered session unusable", e)
 	}
 }
 

@@ -29,6 +29,8 @@ type BoundedAssets interface {
 	ReadAssetMeta(context.Context, string, uint64) (AssetMeta, error)
 	OpenContent(context.Context, string, uint64) (io.ReadCloser, error)
 	OpenDetails(context.Context, string, uint64) (io.ReadCloser, error)
+	OriginalRevision(context.Context, string) (uint64, error)
+	OpenOriginal(context.Context, string, bool) (uint64, io.ReadCloser, error)
 	ReadRanges(context.Context, string, uint64, []ContentRange, io.Writer) error
 	ScanAssets(context.Context, string, int) (AssetPage, error)
 }

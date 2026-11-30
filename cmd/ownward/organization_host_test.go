@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HJSunDev/ownward/internal/adapter/localowner"
 	"github.com/HJSunDev/ownward/internal/adapter/mcpserver"
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/codexplugin"
@@ -127,25 +126,22 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 	store, e := boundedstore.Open(ctx, filepath.Join(root, "ownward.sqlite"), boundedstore.Options{Budget: budget})
 	check(e)
 	defer store.Close()
-	principal := contract.Principal{ID: "local", Revision: 1, CredentialDigest: strings.Repeat("a", 64), Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission}}
-	check(store.PublishAccess(ctx, boundedstore.AccessHeader{System: "fixture", Revision: 1}, 0, []contract.Principal{principal}))
+	check(store.PublishAccess(ctx, boundedstore.AccessHeader{System: "fixture", Revision: 1}, 0))
 	vectors := &organizationOneVectorFailure{HashForTesting: embedding.HashForTesting{Dimensions: 512}}
 	submitStates := make(chan string, 8)
 	assets := &core.StreamingAssets{Store: store, Budget: budget, Scratch: root, DiskBytes: 64 * resourcebudget.MiB, Embedder: vectors}
 	service := mcpserver.NewStreamingStorage(assets, "unit2", root, budget, 64*resourcebudget.MiB)
-	var revoked atomic.Bool
+	var unavailable atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case controlPrefix + "self":
-			if revoked.Load() {
-				w.WriteHeader(403)
+		case controlPrefix + "generation":
+			if unavailable.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			json.NewEncoder(w).Encode(principal)
-		case controlPrefix + "generation":
 			json.NewEncoder(w).Encode(map[string]any{"generation": 1})
 		default:
-			service.HTTPHandler().ServeHTTP(w, r.WithContext(contract.WithAuthenticationDigest(r.Context(), principal.CredentialDigest)))
+			service.HTTPHandler().ServeHTTP(w, r)
 		}
 	}))
 	defer api.Close()
@@ -156,7 +152,7 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 	scope, e := configureStreamingConnector(transport, upstream.InitializeResult(), t.TempDir())
 	check(e)
 	defer scope.Close()
-	host := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: api.URL}, system: "fixture", profile: "agent:fixture", record: connectorRecord{Credential: "test-local", Principal: "local", Connected: true}, vault: localowner.Vault{Root: t.TempDir()}}
+	host := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: api.URL}, system: "fixture"}
 	proxy := newConnectorServer("unit2", upstream.InitializeResult())
 	host.addMaterialTool(proxy, func(context.Context, []string) ([]contract.InformationCheck, error) { return nil, nil })
 	var tools []*mcp.Tool
@@ -310,17 +306,17 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 	stop = attach()
 	wait("restart did not finish retained work", func() bool { return ready(interrupted) })
 	event("UserPromptSubmit")
-	retained := create("撤销后不应送入模型的材料。")
+	retained := create("停机后不应送入模型的材料。")
 	beforeCalls := modelCalls.Load()
-	revoked.Store(true)
-	check(store.PublishAccess(ctx, boundedstore.AccessHeader{System: "fixture", Revision: 2}, 1, nil))
+	unavailable.Store(true)
+	check(store.PublishAccess(ctx, boundedstore.AccessHeader{System: "fixture", Revision: 2, Stopping: true}, 1))
 	stop()
 	stop = attach()
 	time.Sleep(250 * time.Millisecond)
 	if modelCalls.Load() != beforeCalls || host.organization.ready.Load() {
-		t.Fatal("revoked connection restarted model")
+		t.Fatal("stopped kernel restarted model")
 	}
-	t.Logf("formal stdio path: failure isolation, reads during model request, restart and revocation; sources=%s,%s,%s,%s model calls=%d", bad, good, interrupted, retained, modelCalls.Load())
+	t.Logf("formal stdio path: failure isolation, reads during model request, restart and kernel stop; sources=%s,%s,%s,%s model calls=%d", bad, good, interrupted, retained, modelCalls.Load())
 }
 
 type organizationOneVectorFailure struct {

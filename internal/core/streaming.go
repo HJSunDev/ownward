@@ -59,7 +59,7 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	work, _ := resourcebudget.New(4*resourcebudget.MiB, 0)
 	ctx = resourcebudget.WithContext(ctx, work)
 	permission := contract.MaintainPermission
-	if request.Operation == "ownward_check" || request.Operation == "ownward_status" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" {
+	if request.Operation == "ownward_check" || request.Operation == "ownward_status" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_forget_status" {
 		permission = contract.ReadPermission
 	}
 	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), permission)
@@ -107,6 +107,12 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	}
 	if request.Operation == "ownward_semantic_submit" || request.Operation == "ownward_semantic_submit_batch" {
 		return s.semanticSubmitTool(ctx, request.Operation, args.Root())
+	}
+	if request.Operation == "ownward_forget_request" {
+		return s.forgetRequestTool(ctx, args.Root())
+	}
+	if request.Operation == "ownward_forget_status" {
+		return s.forgetStatusTool(ctx, args.Root())
 	}
 	if request.Operation == "ownward_read" {
 		id, err := fieldString(args.Root(), "id", 256)
@@ -291,6 +297,13 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 		}
 		out.Meta.Revision++
 		out.Meta.UpdatedAt = now
+		if ko, present, e := input.Field("keep_original"); e != nil {
+			return out, e
+		} else if present && ko.Kind != 'n' {
+			if err = ko.DecodeSmall(&out.KeepOriginal, 8); err != nil {
+				return out, errors.New("keep_original 必须是布尔值")
+			}
+		}
 		r, err := s.Store.OpenDetails(ctx, id, out.ExpectedRevision)
 		if err != nil {
 			return out, err

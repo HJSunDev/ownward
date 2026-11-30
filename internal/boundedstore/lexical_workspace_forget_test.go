@@ -11,7 +11,19 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/HJSunDev/ownward/internal/contract"
 )
+
+func publishTestAsset(t *testing.T, s *Store, id, text string) contract.AssetMeta {
+	t.Helper()
+	op := operation("pub-" + id)
+	w := stageTest(t, s, op, id, text, 1)
+	if err := s.Publish(context.Background(), receipt(op, w), []AssetWrite{w}); err != nil {
+		t.Fatal(err)
+	}
+	return w.Meta
+}
 
 func buildLargeSyntheticSpillText(words int) string {
 	var b strings.Builder

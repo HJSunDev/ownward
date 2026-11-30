@@ -4,12 +4,19 @@ import (
 	"context"
 	"math"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestManagedSelectedBundle(t *testing.T) {
 	root := os.Getenv("OWNWARD_EMBEDDING_TEST_BUNDLE")
+	if root == "" {
+		candidate := filepath.Join("..", "..", "dist", "isolated-vector-bundle")
+		if _, err := os.Stat(filepath.Join(candidate, "manifest.json")); err == nil {
+			root = candidate
+		}
+	}
 	if root == "" {
 		t.Skip("未提供真实向量能力包")
 	}

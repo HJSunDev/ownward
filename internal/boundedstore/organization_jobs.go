@@ -111,7 +111,7 @@ const availableOrganization = ` FROM semantic_jobs j JOIN live_assets a ON a.id=
  JOIN organization_execution x ON x.asset=j.asset CROSS JOIN derived_state d
  WHERE d.singleton=1 AND (?='' OR j.asset=?) AND
  (x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>d.generation
- OR NOT EXISTS(SELECT 1 FROM access_principals p JOIN access_header h ON h.singleton=1 WHERE p.id=x.principal AND p.revision=x.principal_revision AND (p.permissions&2)=2 AND h.system=x.system AND h.deletion_epoch=x.deletion_epoch))`
+ OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0))`
 
 func (s *Store) ClaimOrganization(ctx context.Context, asset, requestID string, seconds int) (*contract.OrganizationLease, error) {
 	return s.ClaimOrganizationAfter(ctx, asset, requestID, seconds, "", false)
@@ -148,8 +148,7 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 			var occupied bool
 			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_execution x
  JOIN semantic_jobs j ON j.asset=x.asset JOIN live_assets a ON a.id=x.asset AND a.deleted=0 AND a.revision=x.revision
- JOIN access_principals p ON p.id=x.principal AND p.revision=x.principal_revision AND (p.permissions&2)=2
- JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.deletion_epoch=x.deletion_epoch
+ JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0
  JOIN derived_state d ON d.singleton=1 AND d.generation=x.generation
  WHERE x.background=1 AND x.token<>'' AND x.expires>?)`, time.Now().UnixMilli()).Scan(&occupied); e != nil {
 				return e

@@ -70,9 +70,6 @@ func Build(ctx context.Context, repository, version string, options Options, log
 	}
 	options.Binary = filepath.Join(tmp, ExecutableName(runtime.GOOS))
 	flags := "-s -w -X main.version=" + version
-	if runtime.GOOS == "windows" {
-		flags += " -H=windowsgui"
-	}
 	cmd := exec.CommandContext(ctx, "go", "build", "-overlay", filepath.Join(tmp, "overlay.json"), "-trimpath", "-ldflags="+flags, "-o", options.Binary, "./cmd/ownward")
 	cmd.Dir = repository
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOAMD64=v1", "GOARM64=v8.0")

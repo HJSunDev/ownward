@@ -39,9 +39,6 @@ type organizationHost struct {
 	status       string
 }
 
-// attachOrganization wires the built-in Codex adapter. Other hosts may call
-// attachOrganizationExecutor with any contract.OrganizationExecutor.
-
 func (h *hostConnector) attachOrganization(ctx context.Context, initialize *mcp.InitializeResult, tools []*mcp.Tool, call func(context.Context, string, any) (*mcp.CallToolResult, error), refreshRoute ...func(context.Context) error) func() {
 	path := os.Getenv("OWNWARD_ORGANIZATION_PROFILE")
 	if path == "" || initialize == nil || initialize.Capabilities == nil {
@@ -72,7 +69,7 @@ func (h *hostConnector) attachOrganization(ctx context.Context, initialize *mcp.
 	return h.attachOrganizationExecutor(ctx, initialize, tools, executor, call, refreshRoute...)
 }
 
-func (h *hostConnector) attachOrganizationExecutor(ctx context.Context, initialize *mcp.InitializeResult, tools []*mcp.Tool, executor contract.OrganizationExecutor, call func(context.Context, string, any) (*mcp.CallToolResult, error), refreshRoute ...func(context.Context) error) func() {
+func (h *hostConnector) attachOrganizationExecutor(ctx context.Context, initialize *mcp.InitializeResult, _ []*mcp.Tool, executor contract.OrganizationExecutor, call func(context.Context, string, any) (*mcp.CallToolResult, error), refreshRoute ...func(context.Context) error) func() {
 	if executor == nil || initialize == nil || initialize.Capabilities == nil {
 		return func() {}
 	}
@@ -123,8 +120,6 @@ func (o *organizationHost) event(session, event string) {
 		delete(o.active, session)
 	}
 	active := len(o.active) > 0 || o.overflow
-	// Existing admitted work owns isolated capacity and is not restarted for an
-	// unrelated request; foreground activity prevents dispatching another task.
 	o.mu.Unlock()
 	ctx, cancel := context.WithTimeout(o.ctx, time.Second)
 	defer cancel()
@@ -137,6 +132,7 @@ func (o *organizationHost) event(session, event string) {
 	default:
 	}
 }
+
 func (o *organizationHost) setStatus(s string) { o.mu.Lock(); o.status = s; o.mu.Unlock() }
 func (o *organizationHost) state() string      { o.mu.Lock(); defer o.mu.Unlock(); return o.status }
 
@@ -152,6 +148,7 @@ func (o *organizationHost) pause(d time.Duration) bool {
 		return true
 	}
 }
+
 func (o *organizationHost) jobs(ctx context.Context, in contract.OrganizationJobRequest) (contract.OrganizationJobResult, error) {
 	var out contract.OrganizationJobResult
 	r, e := o.call(ctx, "ownward_semantic_jobs", in)
@@ -167,7 +164,6 @@ func (o *organizationHost) jobs(ctx context.Context, in contract.OrganizationJob
 
 func (o *organizationHost) loop() {
 	defer close(o.done)
-	// Heartbeat records foreground activity across all participating local connectors.
 	heartDone := make(chan struct{})
 	go func() {
 		defer close(heartDone)
@@ -203,38 +199,27 @@ func (o *organizationHost) loop() {
 			}
 			continue
 		}
-		if o.host.credential() == "" {
+		if o.host == nil || o.host.descriptor == nil {
 			if !o.pause(time.Second) {
 				return
 			}
 			continue
 		}
-		var self contract.Principal
+		var gen struct {
+			Generation uint64 `json:"generation"`
+		}
 		var authErr error
-		// 只在领取前刷新可信路由；旧地址失效不能挡住已记录的接替地址。
 		if o.refreshRoute != nil {
 			authErr = o.refreshRoute(o.ctx)
 		}
 		if authErr == nil {
 			o.host.routeMu.RLock()
-			authErr = o.host.controlCall(o.ctx, "self", o.host.credential(), nil, &self)
+			authErr = o.host.controlCall(o.ctx, "generation", nil, &gen)
 			o.host.routeMu.RUnlock()
 		}
 		if authErr != nil {
 			o.ready.Store(false)
-			o.setStatus("组织待办保留；授权或连接不可用")
-			if !o.pause(5 * time.Second) {
-				return
-			}
-			continue
-		}
-		permitted := false
-		for _, v := range self.Permissions {
-			permitted = permitted || v == contract.MaintainPermission
-		}
-		if !permitted {
-			o.ready.Store(false)
-			o.setStatus("组织待办保留；无维护权限")
+			o.setStatus("组织待办保留；内核连接不可用")
 			if !o.pause(5 * time.Second) {
 				return
 			}
@@ -293,8 +278,6 @@ func (o *organizationHost) loop() {
 			}
 			continue
 		}
-		// A single OS-backed reservation covers the whole process tree and model
-		// use on this machine, regardless of connector count or selected pool.
 		lock, e := acquireServiceStartupLock(filepath.Join(o.root, "machine.lock"), 0)
 		if e != nil {
 			if !o.pause(time.Second) {
@@ -322,8 +305,6 @@ func (o *organizationHost) loop() {
 			continue
 		}
 		lease := *out.Claim
-		// Resolve an ambiguous earlier claim with its original identity, then
-		// yield unrelated work to a newly arrived foreground dependency.
 		active, e = o.journal.foreground(o.ctx)
 		if e != nil || active {
 			o.jobs(o.ctx, contract.OrganizationJobRequest{Action: "release", AssetID: lease.AssetID, Lease: lease.Lease})
@@ -331,12 +312,12 @@ func (o *organizationHost) loop() {
 			continue
 		}
 		cursor = lease.AssetID
-		o.run(lease, self)
+		o.run(lease)
 		lock.release()
 	}
 }
 
-func (o *organizationHost) run(lease contract.OrganizationLease, self contract.Principal) bool {
+func (o *organizationHost) run(lease contract.OrganizationLease) bool {
 	ctx, cancel := context.WithCancel(o.ctx)
 	defer cancel()
 	renewDone := make(chan struct{})
@@ -364,9 +345,9 @@ func (o *organizationHost) run(lease contract.OrganizationLease, self contract.P
 		o.jobs(release, contract.OrganizationJobRequest{Action: "release", AssetID: lease.AssetID, Lease: lease.Lease})
 	}()
 	o.host.mu.Lock()
-	scope := o.host.system + ":" + self.ID
+	scope := o.host.system + ":" + contract.LocalPrincipalV2
 	o.host.mu.Unlock()
-	preparation := fmt.Sprintf("prepare:%s:%d:%s:%d", lease.AssetID, lease.Revision, lease.Generation, self.Revision)
+	preparation := fmt.Sprintf("prepare:%s:%d:%s:1", lease.AssetID, lease.Revision, lease.Generation)
 	allowed, _, e := o.journal.begin(ctx, scope, preparation, o.policy)
 	if e != nil || !allowed {
 		if e != nil {
@@ -375,7 +356,7 @@ func (o *organizationHost) run(lease contract.OrganizationLease, self contract.P
 		}
 		if e == nil {
 			identity, _ := o.executionIdentity(ctx, lease.AssetID)
-			o.blockExecution(ctx, o.statusScope(self), identity, "组织准备恢复预算已用尽，不能自动继续；原文可读。须排除执行故障后恢复组织，不要继续轮询等待。", lease)
+			o.blockExecution(ctx, o.statusScope(), identity, "组织准备恢复预算已用尽，不能自动继续；原文可读。须排除执行故障后恢复组织，不要继续轮询等待。", lease)
 		}
 		o.setStatus("组织准备预算已用尽；待办保留并继续其他资料")
 		return false
@@ -415,14 +396,14 @@ func (o *organizationHost) run(lease contract.OrganizationLease, self contract.P
 			if json.Unmarshal(work, &header) == nil && len(header) == 1 && header[0].ID != "" {
 				identity = contract.OrganizationExecutionIdentity(lease.AssetID, lease.Revision, lease.Generation, header[0].ID)
 			}
-			o.blockExecution(ctx, o.statusScope(self), identity, "组织恢复预算已用尽，不能自动继续；原文可读。须排除执行故障后恢复组织，不要继续轮询等待。", lease)
+			o.blockExecution(ctx, o.statusScope(), identity, "组织恢复预算已用尽，不能自动继续；原文可读。须排除执行故障后恢复组织，不要继续轮询等待。", lease)
 		}
 		o.setStatus("组织恢复预算已用尽；待办保留并继续其他资料")
 		return false
 	}
 	o.setStatus("正在组织；原文仍可读取")
-	runtime := &organizationruntime.Runtime{Journal: o.journal.Journal, Executor: o.executor}
-	result, e := runtime.RunReserved(ctx, organizationruntime.Execution{
+	rt := &organizationruntime.Runtime{Journal: o.journal.Journal, Executor: o.executor}
+	result, e := rt.RunReserved(ctx, organizationruntime.Execution{
 		Scope:  scope,
 		Key:    key,
 		Policy: o.policy,
@@ -447,7 +428,6 @@ func (o *organizationHost) run(lease contract.OrganizationLease, self contract.P
 		if json.Unmarshal(sub["asset_id"], &id) != nil || id != lease.AssetID {
 			return false, nil, errors.New("组织提交越出当前资产")
 		}
-		// The host carries execution identity; it does not supply semantic judgments.
 		sub["execution_lease"], _ = json.Marshal(lease.Lease)
 		input["submission"], _ = json.Marshal(sub)
 		r, e := o.call(ctx, "ownward_semantic_submit", input)
@@ -455,7 +435,6 @@ func (o *organizationHost) run(lease contract.OrganizationLease, self contract.P
 		if e == nil && !r.IsError {
 			var result struct{ Organization contract.OrganizationState }
 			if decodeTool(r, &result) == nil {
-				// 成功提交的 pending 表示语义已接受、向量待补；不再要求模型响应。
 				accepted = result.Organization.Status == "ready" || result.Organization.Status == "uncertain" || result.Organization.Status == "pending"
 			}
 		}
@@ -474,8 +453,6 @@ func (o *organizationHost) run(lease contract.OrganizationLease, self contract.P
 		result.Usage.Executor = o.executor.Descriptor()
 	}
 	if e != nil && result.Usage.TotalTokens == 0 {
-		// Runtime has already persisted the terminal status; preserve the old
-		// retry behavior for transient preparation/protocol failures.
 		o.setStatus("本项组织未完成；保留待办与累计用量，继续其他资料")
 	}
 	return !o.broken.Load()

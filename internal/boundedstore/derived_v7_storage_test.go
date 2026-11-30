@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,11 +116,12 @@ func TestV7CompactEncodingAndCrossChunkGraphText(t *testing.T) {
 		Schema:         CurrentDerivedSchema,
 		AssetID:        "asset-large",
 		AssetRevision:  1,
+		SourceEpoch:    1,
 		GeneratedAt:    time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC),
 		Provider:       "test-provider",
 		Status:         "ready",
 		InputsKnown:    true,
-		InputAssets:    []semantics.CandidateReference{{ID: "asset-empty-vec", Revision: 1}},
+		InputAssets:    []semantics.CandidateReference{{ID: "asset-empty-vec", Revision: 1, SourceEpoch: 1}},
 		EmbeddingSpace: "space-v7",
 		Embedding:      vecLarge,
 		Analysis: semantics.Analysis{
@@ -272,17 +272,10 @@ func TestV7CompactEncodingAndCrossChunkGraphText(t *testing.T) {
 		t.Fatalf("NameSearch failed: hits=%+v err=%v", nameHits, err)
 	}
 
-	// Verify VisitAdjacent (both ungrounded compact relation and grounded link meaning across chunk boundary) + OwnerMeaning!
-	auth, err := s.OpenControlAuthority(ctx, ownerInitial())
-	if err != nil {
+	// Verify VisitAdjacent (both ungrounded compact relation and grounded link meaning across chunk boundary)!
+	if _, err := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "c", ActiveKernelGeneration: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	ctrl := informationcontrol.New(auth)
-	ownerToken, err := ctrl.InitializeOwner("Owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ownerCtx := informationcontrol.Authenticate(ctx, ownerToken)
 
 	var edges []Edge
 	if err := s.VisitAdjacent(ctx, gen, "asset-large", 0, func(e Edge, valid bool) error {
@@ -303,21 +296,6 @@ func TestV7CompactEncodingAndCrossChunkGraphText(t *testing.T) {
 	var decodedMeaning string
 	if err := json.Unmarshal(meaningBuf.Bytes(), &decodedMeaning); err != nil || decodedMeaning != orgVal.Links[0].Meaning {
 		t.Fatalf("WriteGraphMeaning mismatch: err=%v len=%d", err, len(decodedMeaning))
-	}
-	var pagedMeaning strings.Builder
-	for off := int64(0); ; {
-		page, err := s.OwnerMeaning(ownerCtx, edges[1].Meaning, off)
-		if err != nil {
-			t.Fatalf("OwnerMeaning at offset %d failed: %v", off, err)
-		}
-		pagedMeaning.WriteString(page.Text)
-		if !page.More {
-			break
-		}
-		off = page.NextOffset
-	}
-	if !strings.Contains(pagedMeaning.String(), "跨 64KiB 边界的有据关系语义解释🌉") {
-		t.Fatalf("OwnerMeaning paged output corrupted")
 	}
 
 	// Pack vectors into v7 binary header + 260B float32-radius filter pages and verify exact recall!
@@ -380,9 +358,6 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 	// Part B: Paused rebuild candidate generation + Forget WITHOUT resuming rebuild -> zero residual rows!
 	putRetrievalAsset(t, s, domain.Information{ID: "asset-secret", Revision: 1, Content: "top secret ephemeral note"})
 	_ = stagePublishSimpleVec(t, s, ctx, gen, "space-1", "asset-secret", 1, deterministicTestVec(9))
-	if err := s.PutPrecomputedVector(ctx, "asset-secret", 1, "dig-1", "", "space-2", deterministicTestVec(9)); err != nil {
-		t.Fatal(err)
-	}
 	rbState, _, err := s.BeginOrResumeRebuild(ctx, RebuildProvenance{
 		SourceGeneration: gen,
 		Space:            "space-2",
@@ -398,31 +373,26 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 		t.Fatal(err)
 	}
 
-	auth, err := s.OpenControlAuthority(ctx, ownerInitial())
+	auth, err := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "c", ActiveKernelGeneration: "k"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctrl := informationcontrol.New(auth)
-	ownerTok, err := ctrl.InitializeOwner("Owner")
+	manageCtx, _, err := ctrl.Begin(ctx, contract.ManagePermission)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerAuthCtx := informationcontrol.Authenticate(ctx, ownerTok)
-	manageCtx, finishManage, err := ctrl.Begin(ownerAuthCtx, contract.ManagePermission)
+	manageCtx, err = s.BeginAccess(manageCtx, "", contract.ManagePermission)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := s.StageForget(manageCtx, "forget-secret-op", []ForgetTarget{{ID: "asset-secret", Revision: 1}}); err != nil {
-		_ = finishManage()
 		t.Fatal(err)
 	}
 	if err := s.CommitForget(manageCtx, "forget-secret-op"); err != nil {
-		_ = finishManage()
 		t.Fatal(err)
 	}
-	if err := finishManage(); err != nil {
-		t.Fatal(err)
-	}
+	ctrl.NotifyChanged()
 	if err := s.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +400,6 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 	for _, checkQ := range []string{
 		"SELECT count(*) FROM assets WHERE id='asset-secret'",
 		"SELECT count(*) FROM organizations WHERE asset='asset-secret'",
-		"SELECT count(*) FROM precomputed_vectors WHERE asset='asset-secret'",
 		"SELECT count(*) FROM vectors WHERE organization IN (?,?)",
 	} {
 		var n int64
@@ -701,333 +670,6 @@ func TestV7PackAllVectorsNearlyFullBlockAndQueryPlans(t *testing.T) {
 	if blocks := countTest(t, s, "SELECT count(*) FROM vector_blocks WHERE state='active'"); blocks != 2 {
 		t.Fatalf("expected 2 active blocks (992 + 1), got %d", blocks)
 	}
-}
-
-func TestSourceIdentitySessionCleanupAndHotJournalRecovery(t *testing.T) {
-	ctx := context.Background()
-
-	// Part 1: ClearUpgradeSessionInStore verifies unique activated storage_migration & format BEFORE any write/pragma,
-	// preserving DELETE journal_mode and session rows on missing/mismatched/unactivated identity, while succeeding idempotently on verified source!
-	for _, kind := range []string{"missing", "mismatch", "unactivated", "verified_and_idempotent"} {
-		t.Run("session-cleanup-"+kind, func(t *testing.T) {
-			storeID := strings.Repeat("1", 48)
-			dir := filepath.Join(t.TempDir(), storeID)
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			p := filepath.Join(dir, "ownward.sqlite")
-			db, err := sql.Open("sqlite", p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sid := strings.Repeat("c", 48)
-			if _, err = db.Exec("PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=DELETE; CREATE TABLE store_meta(key TEXT PRIMARY KEY,value INTEGER); INSERT INTO store_meta VALUES('format',1); CREATE TABLE upgrade_sessions(id TEXT PRIMARY KEY); INSERT INTO upgrade_sessions VALUES(?);", sid); err != nil {
-				t.Fatal(err)
-			}
-			switch kind {
-			case "mismatch":
-				if _, err = db.Exec("CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); INSERT INTO storage_migration VALUES(?,1);", strings.Repeat("2", 48)); err != nil {
-					t.Fatal(err)
-				}
-			case "unactivated":
-				if _, err = db.Exec("CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); INSERT INTO storage_migration VALUES(?,0);", storeID); err != nil {
-					t.Fatal(err)
-				}
-			case "verified_and_idempotent":
-				if _, err = db.Exec("PRAGMA journal_mode=WAL; CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); INSERT INTO storage_migration VALUES(?,1); PRAGMA wal_checkpoint(TRUNCATE);", storeID); err != nil {
-					t.Fatal(err)
-				}
-			}
-			_ = db.Close()
-
-			cErr := ClearUpgradeSessionInStore(ctx, p, sid, testCompatBudget(t))
-			dbCheck, err := sql.Open("sqlite", p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer dbCheck.Close()
-			var count int
-			var mode string
-			if err := dbCheck.QueryRow("SELECT count(*) FROM upgrade_sessions").Scan(&count); err != nil {
-				t.Fatal(err)
-			}
-			if err := dbCheck.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
-				t.Fatal(err)
-			}
-			if kind == "verified_and_idempotent" {
-				if cErr != nil || count != 0 || mode != "wal" {
-					t.Fatalf("verified source cleanup failed: err=%v count=%d mode=%s", cErr, count, mode)
-				}
-				// Repeat cleanup after session already deleted -> must succeed idempotently!
-				if err2 := ClearUpgradeSessionInStore(ctx, p, sid, testCompatBudget(t)); err2 != nil {
-					t.Fatalf("repeated ClearUpgradeSessionInStore on verified source failed: %v", err2)
-				}
-			} else {
-				if cErr == nil || count != 1 || mode != "delete" {
-					t.Fatalf("%s identity: expected error + rows=1 + journal_mode=delete, got err=%v rows=%d mode=%s", kind, cErr, count, mode)
-				}
-			}
-		})
-	}
-
-	// Part 2: Stationary DB + non-empty committed -wal (no -shm):
-	//   (1) Wrong storage_migration identity in -wal -> rejected with ZERO byte changes to main DB or -wal and ZERO -shm created!
-	//   (2) Valid storage_migration identity + session row committed ONLY in -wal -> succeeds & deletes session; idempotent repeat with stationary -wal leaves bytes untouched!
-	t.Run("stationary-wal-zero-byte-mutation-on-reject-and-valid-recovery", func(t *testing.T) {
-		root := t.TempDir()
-		seedWrong := filepath.Join(root, "seed-wrong.sqlite")
-		dbW, err := sql.Open("sqlite", seedWrong)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dbW.SetMaxOpenConns(1)
-		defer dbW.Close()
-		if _, err = dbW.Exec("PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE store_meta(key TEXT PRIMARY KEY,value INTEGER); INSERT INTO store_meta VALUES('format',1); CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); CREATE TABLE upgrade_sessions(id TEXT); PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = dbW.Exec("INSERT INTO storage_migration VALUES(?,1)", strings.Repeat("2", 48)); err != nil {
-			t.Fatal(err)
-		}
-
-		storeID := strings.Repeat("1", 48)
-		sid := strings.Repeat("c", 48)
-		dstDir := filepath.Join(root, storeID)
-		if err = os.MkdirAll(dstDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		dst := filepath.Join(dstDir, "ownward.sqlite")
-		var before [][]byte
-		for _, ext := range []string{"", "-wal"} {
-			b, rErr := os.ReadFile(seedWrong + ext)
-			if rErr != nil || len(b) == 0 {
-				t.Fatalf("fixture %s: len=%d err=%v", ext, len(b), rErr)
-			}
-			before = append(before, b)
-			if rErr = os.WriteFile(dst+ext, b, 0o600); rErr != nil {
-				t.Fatal(rErr)
-			}
-		}
-		if err = ClearUpgradeSessionInStore(ctx, dst, sid, testCompatBudget(t)); err == nil {
-			t.Fatal("expected ClearUpgradeSessionInStore to reject wrong identity in stationary -wal")
-		}
-		for i, ext := range []string{"", "-wal"} {
-			after, rErr := os.ReadFile(dst + ext)
-			if rErr != nil || !bytes.Equal(after, before[i]) {
-				t.Fatalf("wrong-identity cleanup mutated %q: %d -> %d bytes (err=%v)", ext, len(before[i]), len(after), rErr)
-			}
-		}
-
-		// Valid stationary -wal (both storage_migration AND upgrade_sessions committed solely in -wal, no -shm):
-		seedValid := filepath.Join(root, "seed-valid.sqlite")
-		dbV, err := sql.Open("sqlite", seedValid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dbV.SetMaxOpenConns(1)
-		defer dbV.Close()
-		if _, err = dbV.Exec("PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE store_meta(key TEXT PRIMARY KEY,value INTEGER); INSERT INTO store_meta VALUES('format',1); CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); CREATE TABLE upgrade_sessions(id TEXT); PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = dbV.Exec("INSERT INTO storage_migration VALUES(?,1)", storeID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = dbV.Exec("INSERT INTO upgrade_sessions VALUES(?)", sid); err != nil {
-			t.Fatal(err)
-		}
-		validDir := filepath.Join(root, "valid", storeID)
-		if err = os.MkdirAll(validDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		validDst := filepath.Join(validDir, "ownward.sqlite")
-		for _, ext := range []string{"", "-wal"} {
-			b, rErr := os.ReadFile(seedValid + ext)
-			if rErr != nil || len(b) == 0 {
-				t.Fatalf("valid fixture %s: %v", ext, rErr)
-			}
-			if rErr = os.WriteFile(validDst+ext, b, 0o600); rErr != nil {
-				t.Fatal(rErr)
-			}
-		}
-		if err = ClearUpgradeSessionInStore(ctx, validDst, sid, testCompatBudget(t)); err != nil {
-			t.Fatalf("expected valid stationary -wal cleanup to succeed, got: %v", err)
-		}
-		chk, err := sql.Open("sqlite", validDst)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer chk.Close()
-		var rem int
-		if err = chk.QueryRow("SELECT count(*) FROM upgrade_sessions").Scan(&rem); err != nil || rem != 0 {
-			t.Fatalf("expected 0 remaining upgrade_sessions after stationary -wal cleanup, got %d (err=%v)", rem, err)
-		}
-	})
-
-	// Part 3: R4 native SQLite WAL & recovery boundaries:
-	//   (1) 16-byte partial WAL header after checkpointed committed identity+session -> native mode=ro succeeds and ClearUpgradeSessionInStore removes session!
-	//   (2) Hot rollback journal (SQLITE_READONLY_ROLLBACK) -> ClearUpgradeSessionInStore returns ErrNeedsExclusiveRecovery with main DB & -journal byte-for-byte untouched;
-	//       ClearUpgradeSessionUnderJournal rejects wrong-identity hot journal without touching source, and recovers+cleans valid-identity hot journal via registered copy!
-	t.Run("short-wal-prefix-and-hot-journal-exclusive-recovery", func(t *testing.T) {
-		root := t.TempDir()
-		id, sid := strings.Repeat("1", 48), strings.Repeat("c", 48)
-		seed := filepath.Join(root, "seed-shortwal.sqlite")
-		dbS, err := sql.Open("sqlite", seed)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dbS.SetMaxOpenConns(1)
-		defer dbS.Close()
-		if _, err = dbS.Exec("PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE store_meta(key TEXT PRIMARY KEY,value INTEGER); INSERT INTO store_meta VALUES('format',1); CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); CREATE TABLE upgrade_sessions(id TEXT PRIMARY KEY);"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = dbS.Exec("INSERT INTO storage_migration VALUES(?,1)", id); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = dbS.Exec("INSERT INTO upgrade_sessions VALUES(?)", sid); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = dbS.Exec("PRAGMA wal_checkpoint(TRUNCATE); CREATE TABLE next_tx(x)"); err != nil {
-			t.Fatal(err)
-		}
-		mainBytes, err := os.ReadFile(seed)
-		if err != nil {
-			t.Fatal(err)
-		}
-		walBytes, err := os.ReadFile(seed + "-wal")
-		if err != nil || len(walBytes) < 32 {
-			t.Fatalf("wal fixture len=%d err=%v", len(walBytes), err)
-		}
-		shortDir := filepath.Join(root, "short", id)
-		if err = os.MkdirAll(shortDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		shortPath := filepath.Join(shortDir, "ownward.sqlite")
-		if err = os.WriteFile(shortPath, mainBytes, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(shortPath+"-wal", walBytes[:16], 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err = ClearUpgradeSessionInStore(ctx, shortPath, sid, testCompatBudget(t)); err != nil {
-			t.Fatalf("ClearUpgradeSessionInStore rejected 16-byte partial WAL header: %v", err)
-		}
-		chkS, err := sql.Open("sqlite", shortPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer chkS.Close()
-		var remS int
-		if err = chkS.QueryRow("SELECT count(*) FROM upgrade_sessions").Scan(&remS); err != nil || remS != 0 {
-			t.Fatalf("expected 0 sessions after short-WAL cleanup, got %d (%v)", remS, err)
-		}
-
-		// Build a genuine hot rollback journal fixture (DELETE mode transaction uncommitted on disk):
-		for _, matchID := range []bool{false, true} {
-			migID := strings.Repeat("2", 48)
-			if matchID {
-				migID = id
-			}
-			jSeed := filepath.Join(root, fmt.Sprintf("hot-%t.sqlite", matchID))
-			dbH, err := sql.Open("sqlite", jSeed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			dbH.SetMaxOpenConns(1)
-			if _, err = dbH.Exec("PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=DELETE; CREATE TABLE store_meta(key TEXT PRIMARY KEY,value INTEGER); INSERT INTO store_meta VALUES('format',1); CREATE TABLE storage_migration(id TEXT PRIMARY KEY,activated INTEGER); CREATE TABLE upgrade_sessions(id TEXT PRIMARY KEY);"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err = dbH.Exec("INSERT INTO storage_migration VALUES(?,1)", migID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err = dbH.Exec("INSERT INTO upgrade_sessions VALUES(?)", sid); err != nil {
-				t.Fatal(err)
-			}
-			// Hold an uncommitted write transaction so jSeed-journal is genuinely hot on disk!
-			connH, err := dbH.Conn(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = connH.ExecContext(ctx, "PRAGMA cache_size=1; BEGIN IMMEDIATE; CREATE TABLE crash_uncommitted(k TEXT); INSERT INTO crash_uncommitted SELECT hex(zeroblob(8192)) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<12) SELECT x FROM c);"); err != nil {
-				t.Fatal(err)
-			}
-			hMain, err := os.ReadFile(jSeed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hJour, err := os.ReadFile(jSeed + "-journal")
-			_, _ = connH.ExecContext(ctx, "ROLLBACK")
-			_ = connH.Close()
-			_ = dbH.Close()
-			if err != nil || len(hJour) == 0 {
-				t.Fatalf("expected non-empty hot rollback journal, len=%d err=%v", len(hJour), err)
-			}
-
-			dataRoot := filepath.Join(root, fmt.Sprintf("deploy-%t", matchID))
-			srcDir := filepath.Join(dataRoot, "stores", id)
-			if err = os.MkdirAll(srcDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			dstH := filepath.Join(srcDir, "ownward.sqlite")
-			if err = os.WriteFile(dstH, hMain, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err = os.WriteFile(dstH+"-journal", hJour, 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			// Direct ClearUpgradeSessionInStore MUST return ErrNeedsExclusiveRecovery with 0 byte changes!
-			directErr := ClearUpgradeSessionInStore(ctx, dstH, sid, testCompatBudget(t))
-			if !errors.Is(directErr, ErrNeedsExclusiveRecovery) {
-				t.Fatalf("match=%t: expected ErrNeedsExclusiveRecovery on hot journal, got %v", matchID, directErr)
-			}
-			gotMain, _ := os.ReadFile(dstH)
-			gotJour, _ := os.ReadFile(dstH + "-journal")
-			if !bytes.Equal(gotMain, hMain) || !bytes.Equal(gotJour, hJour) {
-				t.Fatalf("match=%t: ClearUpgradeSessionInStore mutated files under hot journal!", matchID)
-			}
-
-			// Controlled ClearUpgradeSessionUnderJournal:
-			j := UpgradeJournal{
-				Schema: UpgradeJournalSchema, ID: strings.Repeat("a", 48),
-				SourceID: id, SessionID: sid, Phase: UpgradePhaseRollingBack,
-				SourceFormat: 1, TargetFormat: 1,
-			}
-			if err = WriteUpgradeJournal(dataRoot, j); err != nil {
-				t.Fatal(err)
-			}
-			uErr := ClearUpgradeSessionUnderJournal(ctx, dataRoot, &j, testCompatBudget(t))
-			if !matchID {
-				if uErr == nil {
-					t.Fatalf("expected wrong-identity hot journal to be rejected by controlled probe recovery")
-				}
-				gotMain2, _ := os.ReadFile(dstH)
-				gotJour2, _ := os.ReadFile(dstH + "-journal")
-				if !bytes.Equal(gotMain2, hMain) || !bytes.Equal(gotJour2, hJour) {
-					t.Fatalf("wrong-identity hot journal mutated source files during controlled probe!")
-				}
-			} else {
-				if uErr != nil {
-					t.Fatalf("valid-identity hot journal controlled recovery failed: %v", uErr)
-				}
-				if !j.AllNonActiveCopiesDeleted(id) {
-					t.Fatalf("probe copy not marked deleted in journal: %+v", j.Copies)
-				}
-				chkH, oErr := sql.Open("sqlite", dstH)
-				if oErr != nil {
-					t.Fatal(oErr)
-				}
-				var remH, hasCrashTbl int
-				if oErr = chkH.QueryRow("SELECT count(*) FROM upgrade_sessions").Scan(&remH); oErr != nil {
-					_ = chkH.Close()
-					t.Fatal(oErr)
-				}
-				_ = chkH.QueryRow("SELECT count(*) FROM sqlite_master WHERE name='crash_uncommitted'").Scan(&hasCrashTbl)
-				_ = chkH.Close()
-				if remH != 0 || hasCrashTbl != 0 {
-					t.Fatalf("expected hot journal rolled back (hasCrashTbl=0) and session deleted (rem=0), got rem=%d crashTbl=%d", remH, hasCrashTbl)
-				}
-			}
-		}
-	})
 }
 
 func TestV7AssignGenerationPubSeqLinearComplexityAndQueryPlan(t *testing.T) {

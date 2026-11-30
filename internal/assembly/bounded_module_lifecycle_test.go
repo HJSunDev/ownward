@@ -16,7 +16,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/composition"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
@@ -29,11 +28,6 @@ func TestModuleReviewForgottenPendingResultIsCleaned(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer r.Close()
-	token, e := r.UserControl().InitializeOwner("test owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	marker := "MODULE_REVIEW_SYNTHETIC_FORGET_MARKER_"
 	body := strings.Repeat(marker, 400)
 	made, e := r.Product().Create(ctx, contract.CreateInput{Content: body})
@@ -46,14 +40,11 @@ func TestModuleReviewForgottenPendingResultIsCleaned(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer pending.Close()
-	receipt, e := r.Management().Manage(ctx, contract.ManagementRequest{ID: "forget-pending-result", Operation: "forget", Targets: []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}}})
-	if e != nil {
-		t.Fatal(e)
-	}
+	receipt := approveForgetRuntime(t, r, ctx, "forget-pending-result", []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}})
 	deadline := time.Now().Add(5 * time.Second)
 	for receipt.Status != "completed" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().Receipt(ctx, "forget-pending-result")
+		receipt, e = r.Management().ForgetStatus(ctx, "forget-pending-result")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -104,11 +95,6 @@ func TestModuleReviewRebuildActuallyRebuildsGeneration(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer r.Close()
-	token, e := r.UserControl().InitializeOwner("test owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	made, e := r.Product().Create(ctx, contract.CreateInput{Content: "rebuild preserves the original source"})
 	if e != nil {
 		t.Fatal(e)
@@ -139,7 +125,7 @@ func TestModuleReviewRebuildActuallyRebuildsGeneration(t *testing.T) {
 // credential is a synthetic test owner token passed in memory through stdin.
 func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 	if os.Getenv("OWNWARD_MODULE_REVIEW_CRASH_CHILD") == "1" {
-		var input struct{ Root, Token, ID string }
+		var input struct{ Root, ID string }
 		if e := json.NewDecoder(os.Stdin).Decode(&input); e != nil {
 			t.Fatal(e)
 		}
@@ -147,13 +133,13 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		ctx := informationcontrol.Authenticate(context.Background(), input.Token)
+		childCtx := context.Background()
 		args, _ := json.Marshal(map[string]string{"id": input.ID})
-		result, e := r.Streaming().ExecuteStream(ctx, contract.StreamRequest{Operation: "ownward_read", Arguments: boundedstore.StringSource(args)})
+		result, e := r.Streaming().ExecuteStream(childCtx, contract.StreamRequest{Operation: "ownward_read", Arguments: boundedstore.StringSource(args)})
 		if e != nil {
 			t.Fatal(e)
 		}
-		if e = result.Check(ctx); e != nil {
+		if e = result.Check(childCtx); e != nil {
 			t.Fatal(e)
 		}
 		os.Exit(0)
@@ -169,11 +155,6 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	token, e := r.UserControl().InitializeOwner("synthetic crash owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	marker := "MODULE_REVIEW_SYNTHETIC_CRASH_MARKER_"
 	made, e := r.Product().Create(ctx, contract.CreateInput{Content: strings.Repeat(marker, 400)})
 	if e != nil {
@@ -182,7 +163,7 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 	if e = r.Close(); e != nil {
 		t.Fatal(e)
 	}
-	input, _ := json.Marshal(struct{ Root, Token, ID string }{root, token, made.Information.ID})
+	input, _ := json.Marshal(struct{ Root, ID string }{root, made.Information.ID})
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestModuleReviewCrashScratchSurvivesRestartForget$", "-test.timeout=12s")
 	child.Env = append(os.Environ(), "OWNWARD_MODULE_REVIEW_CRASH_CHILD=1")
 	child.Stdin = bytes.NewReader(input)
@@ -235,14 +216,11 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 	if _, e = os.Stat(filepath.Join(root, "scratch", "keep-user-file")); e != nil {
 		t.Fatal("unrelated file removed", e)
 	}
-	receipt, e := r.Management().Manage(ctx, contract.ManagementRequest{ID: "forget-crash-orphan", Operation: "forget", Targets: []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}}})
-	if e != nil {
-		t.Fatal(e)
-	}
+	receipt := approveForgetRuntime(t, r, ctx, "forget-crash-orphan", []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}})
 	deadline := time.Now().Add(5 * time.Second)
 	for receipt.Status != "completed" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().Receipt(ctx, "forget-crash-orphan")
+		receipt, e = r.Management().ForgetStatus(ctx, "forget-crash-orphan")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -285,11 +263,6 @@ func TestModuleReviewRebuildRecoversAcceptedLocalWork(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer r.Close()
-	token, e := r.UserControl().InitializeOwner("synthetic recovery owner")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx = informationcontrol.Authenticate(ctx, token)
 	body := strings.Repeat("Long synthetic source for local recovery. ", 100)
 	made, e := r.Product().Create(ctx, contract.CreateInput{Content: body})
 	if e != nil {

@@ -3,131 +3,83 @@ package contract
 import (
 	"context"
 	"errors"
+	"strings"
+
+	"github.com/HJSunDev/ownward/internal/domain"
 )
 
 type Permission string
 
-// ErrForgetScopeChanged means the target was missing or its version differed
-// before a stop-use barrier committed. Storage/cleanup failures after that
-// barrier must never use this error: they still owe completion of deletion.
+// ErrForgetScopeChanged means a target was missing or its revision/content
+// changed before the stop-use barrier committed.
 var ErrForgetScopeChanged = errors.New("遗忘目标已变化，请刷新后重新确认")
 
-// ErrForgetCleanupDeferred means physical forget cleanup or copy purging is
-// intentionally deferred (e.g., unadmitted probing/verifying runtime or active
-// controlled copies) and MUST NOT be treated as forget completion.
+// ErrForgetCleanupDeferred means physical forget cleanup or controlled copy
+// purging is still blocked by an active snapshot/migration/workspace barrier
+// and MUST NOT be treated as forget completion.
 var ErrForgetCleanupDeferred = errors.New("存储遗忘清理暂缓，尚未完成全部受控副本清理")
 
-const MaxForgetTargets = 64
+// ErrForgetConflict means the caller reused an operation ID with mismatched
+// targets or attempted to flip an already-decided forget operation.
+var ErrForgetConflict = errors.New("遗忘操作目标与已登记参数不一致，或该操作已有终态决定")
 
 const (
+	MaxForgetTargets              = 64
+	LocalPrincipalV2              = "local-v2"
 	ReadPermission     Permission = "read"
 	MaintainPermission Permission = "maintain"
 	ManagePermission   Permission = "manage"
 )
 
-type Principal struct {
-	ID               string       `json:"id"`
-	Name             string       `json:"name"`
-	Permissions      []Permission `json:"permissions"`
-	Revision         uint64       `json:"revision"`
-	CredentialDigest string       `json:"credential_digest,omitempty"`
+type ForgetRequest struct {
+	ID      string         `json:"id"`
+	Targets []AssetVersion `json:"targets"`
 }
 
-type ManagementRequest struct {
-	ID              string         `json:"id"`
-	Operation       string         `json:"operation"`
-	SubjectID       string         `json:"subject_id,omitempty"`
-	SubjectRevision uint64         `json:"subject_revision,omitempty"`
-	Permissions     []Permission   `json:"permissions,omitempty"`
-	Targets         []AssetVersion `json:"targets,omitempty"`
+type ForgetTargetPreview struct {
+	ID            string                 `json:"id"`
+	Revision      uint64                 `json:"revision"`
+	Kind          domain.InformationKind `json:"kind"`
+	ContentSHA256 string                 `json:"content_sha256"`
+	ContentBytes  int64                  `json:"content_bytes"`
+	ContentPrefix string                 `json:"content_prefix"`
+	Source        domain.Source          `json:"source,omitempty"`
+	CreatedAt     string                 `json:"created_at"`
+	UpdatedAt     string                 `json:"updated_at"`
+	HasOriginal   bool                   `json:"has_original"`
 }
 
-type ManagementReceipt struct {
-	Request                 ManagementRequest `json:"request"`
-	Requester               string            `json:"requester"`
-	Approver                string            `json:"approver,omitempty"`
-	ApproverRevision        uint64            `json:"approver_revision,omitempty"`
-	ApprovedSubjectRevision uint64            `json:"approved_subject_revision,omitempty"`
-	Status                  string            `json:"status"`
-	Affected                []AssetVersion    `json:"affected,omitempty"`
-	Error                   string            `json:"error,omitempty"`
-	// Decision binds a presented confirmation to current authority. It is a
-	// derived value, never a new approval or durable operation state.
-	Decision string `json:"decision,omitempty"`
+type ForgetReceipt struct {
+	ID          string                `json:"id"`
+	SystemID    string                `json:"system_id,omitempty"`
+	Status      string                `json:"status"`
+	Digest      string                `json:"digest,omitempty"`
+	Targets     []AssetVersion        `json:"targets"`
+	Affected    []AssetVersion        `json:"affected,omitempty"`
+	Preview     []ForgetTargetPreview `json:"preview,omitempty"`
+	Instruction string                `json:"instruction,omitempty"`
+	ProposedAt  string                `json:"proposed_at,omitempty"`
+	Error       string                `json:"error,omitempty"`
 }
 
-// Terminal results are durable facts, never candidates for another execution.
-func (r ManagementReceipt) Terminal() bool {
-	return r.Status == "completed" || r.Status == "declined" || r.Status == "superseded"
+func (r ForgetReceipt) Terminal() bool {
+	return r.Status == "completed" || r.Status == "declined"
 }
 
 type InformationControlState struct {
-	SystemID         string              `json:"system_id"`
-	OwnerID          string              `json:"owner_id"`
-	Principals       []Principal         `json:"principals"`
-	Operations       []ManagementReceipt `json:"operations,omitempty"`
-	DeletionRevision uint64              `json:"deletion_revision"`
+	SystemID         string `json:"system_id"`
+	OwnerID          string `json:"owner_id,omitempty"`
+	DeletionRevision uint64 `json:"deletion_revision"`
 }
 
 func (s InformationControlState) Validate() error {
-	if s.SystemID == "" || s.OwnerID == "" {
-		return errors.New("信息体系所有权无效")
-	}
-	seen := map[string]bool{}
-	owner := false
-	for _, p := range s.Principals {
-		if p.ID == "" || p.Name == "" || p.Revision == 0 || seen[p.ID] {
-			return errors.New("接入主体无效或重复")
-		}
-		seen[p.ID] = true
-		for _, permission := range p.Permissions {
-			if permission != ReadPermission && permission != MaintainPermission && permission != ManagePermission {
-				return errors.New("授权能力无效")
-			}
-			if p.ID == s.OwnerID && permission == ManagePermission {
-				owner = true
-			}
-		}
-	}
-	if !owner {
-		return errors.New("所有者缺少管理权限")
-	}
-	operations := map[string]bool{}
-	for _, op := range s.Operations {
-		if op.Request.ID == "" || operations[op.Request.ID] || !seen[op.Requester] {
-			return errors.New("管理操作身份无效或重复")
-		}
-		operations[op.Request.ID] = true
-		switch op.Status {
-		case "awaiting_approval", "approved", "declined", "superseded", "stopping", "cleaning", "completed":
-		default:
-			return errors.New("管理操作状态无效")
-		}
-		switch op.Request.Operation {
-		case "permissions":
-			if !seen[op.Request.SubjectID] || len(op.Request.Targets) != 0 {
-				return errors.New("授权目标无效")
-			}
-			if op.Status == "stopping" || op.Status == "cleaning" {
-				return errors.New("授权操作不能进入遗忘状态")
-			}
-		case "forget":
-			if err := (ChangeScope{Schema: AssetChangeScopeSchema, Assets: op.Request.Targets}).Validate(); err != nil {
-				return err
-			}
-		default:
-			return errors.New("管理操作类型无效")
-		}
-		if op.Status == "approved" || op.Status == "stopping" || op.Status == "cleaning" || op.Status == "completed" {
-			if !seen[op.Approver] || op.ApproverRevision == 0 {
-				return errors.New("管理操作缺少批准依据")
-			}
-		}
+	if strings.TrimSpace(s.SystemID) == "" {
+		return errors.New("信息体系身份无效")
 	}
 	return nil
 }
 
-// CommitGuard 只覆盖确定性的本地提交，不得包含模型或网络调用。
+// CommitGuard serializes deterministic local commits against deletion/epoch checks.
 type CommitGuard func(func() error) error
 type commitGuardKey struct{}
 
@@ -142,12 +94,7 @@ func Commit(ctx context.Context, write func() error) error {
 	return write()
 }
 
-type InformationManagement interface {
-	Principals(context.Context) ([]Principal, error)
-	Manage(context.Context, ManagementRequest) (ManagementReceipt, error)
-	Receipt(context.Context, string) (ManagementReceipt, error)
-}
-
-type PrincipalVisitor interface {
-	VisitPrincipals(context.Context, func(Principal) error) error
+type ForgetControl interface {
+	ProposeForget(context.Context, ForgetRequest) (ForgetReceipt, error)
+	ForgetStatus(context.Context, string) (ForgetReceipt, error)
 }

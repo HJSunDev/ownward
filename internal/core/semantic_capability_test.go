@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
@@ -107,18 +106,12 @@ func openAuthenticatedStreaming(t *testing.T) (context.Context, *StreamingAssets
 		store.Close()
 		t.Fatal(err)
 	}
-	digest := strings.Repeat("a", 64)
-	principal := contract.Principal{
-		ID: "owner", Revision: 1, CredentialDigest: digest,
-		Permissions: []contract.Permission{contract.ReadPermission, contract.MaintainPermission},
-	}
-	if err := store.PublishAccess(ctx, boundedstore.AccessHeader{System: "test-system", Revision: 1}, 0, []contract.Principal{principal}); err != nil {
+	if err := store.PublishAccess(ctx, boundedstore.AccessHeader{System: "test-system", Revision: 1}, 0); err != nil {
 		store.Close()
 		t.Fatal(err)
 	}
-	authCtx := contract.WithAuthenticationDigest(ctx, digest)
 	t.Cleanup(func() { _ = store.Close() })
-	return authCtx, &StreamingAssets{
+	return ctx, &StreamingAssets{
 		Store: store, Budget: budget, Scratch: root, DiskBytes: 128 * resourcebudget.MiB, Embedder: embedder,
 	}, store
 }
@@ -130,7 +123,7 @@ func withOp(t *testing.T, ctx context.Context, store *boundedstore.Store, id str
 		t.Fatal(err)
 	}
 	return contract.WithOperation(ctx, contract.OperationIdentity{
-		ID: id, System: "test-system", Principal: "owner", Generation: gen,
+		ID: id, System: "test-system", Principal: contract.LocalPrincipalV2, Generation: gen,
 	})
 }
 

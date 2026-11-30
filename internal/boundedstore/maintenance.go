@@ -88,13 +88,9 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 		return more, e
 	}
 	if !s.deferProbing.Load() {
-		// Irreversible forget execution steps advance both write_seq and business_write_seq.
-		// Unadmitted probing stores MUST defer all forget execution until admitted as the
-		// active deployment authority (while isolated staging copies still erase forgotten
-		// rows and keep DeferForgetCompletion until sibling copies are purged).
 		e = s.write(ctx, func(tx *sql.Tx) error {
 			var e error
-			for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.forgetOwnerWork, s.forgetBatch} {
+			for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.forgetOriginals, s.forgetBatch} {
 				more, e = step(ctx, tx)
 				if e != nil || more {
 					return e
@@ -109,7 +105,7 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	// Pure physical cleanup steps do not mutate logical business state.
 	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 		var e error
-		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.recoverStage, s.reclaimPayload, s.reclaimDerived, s.expireCursors, s.expireOwnerHistory} {
+		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.recoverStage, s.reclaimPayload, s.reclaimDerived, s.expireCursors, s.expireProposedForgets} {
 			more, e = step(ctx, tx)
 			if e != nil || more {
 				return e
@@ -243,7 +239,7 @@ func (s *Store) reclaimPayload(ctx context.Context, tx *sql.Tx) (bool, error) {
 		return false, e
 	}
 	var used bool
-	if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets WHERE payload=? UNION ALL SELECT 1 FROM control_records WHERE payload=? UNION ALL SELECT 1 FROM owner_drafts WHERE payload=? UNION ALL SELECT 1 FROM asset_originals WHERE payload=?)", id, id, id, id).Scan(&used); e != nil {
+	if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets WHERE payload=? UNION ALL SELECT 1 FROM asset_originals WHERE payload=?)", id, id).Scan(&used); e != nil {
 		return false, e
 	}
 	if used {

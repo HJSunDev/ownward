@@ -48,14 +48,15 @@ type NavigationResult = contract.NavigationResult
 type SemanticSubmissionResult = contract.SemanticSubmissionResult
 
 type informationBasis struct {
-	Schema   string `json:"v"`
-	System   string `json:"s"`
-	ID       string `json:"i"`
-	Revision uint64 `json:"r"`
-	Content  string `json:"c"`
-	Notes    string `json:"n"`
-	Start    int    `json:"b"`
-	End      int    `json:"e"`
+	Schema      string `json:"v"`
+	System      string `json:"s"`
+	ID          string `json:"i"`
+	Revision    uint64 `json:"r"`
+	Content     string `json:"c"`
+	Notes       string `json:"n"`
+	Start       int    `json:"b"`
+	End         int    `json:"e"`
+	SourceEpoch uint64 `json:"ep,omitempty"`
 }
 
 func fusedSignalPriority(signals map[string]struct{}) int {

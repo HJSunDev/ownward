@@ -222,7 +222,7 @@ func TestCurrentCollaborativeManifestVerifies(t *testing.T) {
 	}
 	for _, component := range manifest.Components {
 		for _, content := range component.Content {
-			if strings.HasPrefix(content.Path, ".tmp/") {
+			if strings.HasPrefix(content.Path, "dist/") {
 				if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(content.Path))); os.IsNotExist(err) {
 					t.Skip("frozen candidate artifacts are not present in this checkout")
 				}
