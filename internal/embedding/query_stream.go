@@ -12,9 +12,14 @@ import (
 // EmbedQuerySource preserves the configured prefix, model and normalization.
 // Only the transport changes: the request string is not copied into one buffer.
 func (m *Managed) EmbedQueryReader(ctx context.Context, r io.Reader) ([]float32, error) {
-	m.requestMu.Lock()
-	defer m.requestMu.Unlock()
-	if e := m.ensureRunning(ctx); e != nil {
+	queryCtx, cancel := m.withQueryTimeout(ctx)
+	defer cancel()
+	release, e := m.acquireSlot(queryCtx, false)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
+	if e := m.ensureRunning(queryCtx); e != nil {
 		return nil, e
 	}
 	input, output := io.Pipe()
@@ -24,14 +29,14 @@ func (m *Managed) EmbedQueryReader(ctx context.Context, r io.Reader) ([]float32,
 		defer close(done)
 		_, e := io.WriteString(output, `{"input":[`)
 		if e == nil {
-			e = writeQueryString(ctx, output, io.MultiReader(strings.NewReader(m.bundle.Manifest.Space.QueryPrefix), r))
+			e = writeQueryString(queryCtx, output, io.MultiReader(strings.NewReader(m.bundle.Manifest.Space.QueryPrefix), r))
 		}
 		if e == nil {
 			_, e = io.WriteString(output, `],"model":"embeddinggemma"}`)
 		}
 		output.CloseWithError(e)
 	}()
-	vectors, e := m.embedRequest(ctx, input, 1)
+	vectors, e := m.embedRequest(queryCtx, input, 1)
 	input.Close()
 	<-done
 	if e != nil {

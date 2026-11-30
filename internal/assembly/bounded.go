@@ -49,7 +49,7 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 		return nil, e
 	}
 	resourcebudget.LimitRuntime(20 * resourcebudget.MiB)
-	budget, e := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
+	budget, e := resourcebudget.NewWithBackground(20*resourcebudget.MiB, 4*resourcebudget.MiB, 3840*1024)
 	if e != nil {
 		return nil, e
 	}

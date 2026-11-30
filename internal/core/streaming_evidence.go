@@ -17,31 +17,59 @@ import (
 )
 
 func (s *StreamingAssets) buildRetrieval(ctx context.Context, build func(context.Context, io.Writer) error) (*contract.StreamResult, error) {
-	var doc *streamjson.Document
-	var stamp boundedstore.RetrievalStamp
-	err := s.Store.WithSnapshot(ctx, func(ctx context.Context) error {
-		var err error
-		stamp, err = s.Store.RetrievalStamp(ctx)
+	return s.buildVerifiedRetrieval(ctx, true, build)
+}
+
+func (s *StreamingAssets) buildVerifiedRetrieval(ctx context.Context, retryOnDrift bool, build func(context.Context, io.Writer) error) (*contract.StreamResult, error) {
+	maxAttempts := 1
+	if retryOnDrift {
+		maxAttempts = 3
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var doc *streamjson.Document
+		var stamp boundedstore.RetrievalStamp
+		collector := boundedstore.NewDeliveryCollector()
+		snapRootCtx := boundedstore.WithDeliveryCollector(ctx, collector)
+		err := s.Store.WithSnapshot(snapRootCtx, func(snapCtx context.Context) error {
+			var err error
+			stamp, err = s.Store.RetrievalStamp(snapCtx)
+			if err != nil {
+				return err
+			}
+			doc, err = streamjson.Build(snapCtx, s.Scratch, resourcebudget.FromContext(snapCtx, s.Budget), s.DiskBytes, func(w io.Writer) error { return build(snapCtx, w) })
+			return err
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		doc, err = streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error { return build(ctx, w) })
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	check := func(delivery context.Context) error {
-		checking, cancel := context.WithCancel(context.WithoutCancel(ctx))
-		defer cancel()
-		stop := context.AfterFunc(delivery, cancel)
-		defer stop()
-		if err := delivery.Err(); err != nil {
-			return err
+		basis := collector.Basis(stamp, true)
+		if authErr := s.Store.AuthorizeDeliveryBasis(ctx, basis); authErr != nil {
+			_ = doc.Close()
+			lastErr = authErr
+			if retryOnDrift && attempt+1 < maxAttempts && ctx.Err() == nil {
+				continue
+			}
+			return nil, authErr
 		}
-		return s.Store.AuthorizeRetrieval(checking, stamp)
+		check := func(delivery context.Context) error {
+			checking, cancel := context.WithCancel(context.WithoutCancel(ctx))
+			defer cancel()
+			stop := context.AfterFunc(delivery, cancel)
+			defer stop()
+			if err := delivery.Err(); err != nil {
+				return err
+			}
+			return s.Store.AuthorizeDeliveryBasis(checking, basis)
+		}
+		return &contract.StreamResult{
+			Value:         streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))},
+			Check:         check,
+			Close:         doc.Close,
+			DeliveryToken: encodeDeliveryBasisToken(basis),
+		}, nil
 	}
-	return &contract.StreamResult{Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))}, Check: check, Close: doc.Close}, nil
+	return nil, lastErr
 }
 
 func (s *StreamingAssets) evidenceTool(ctx context.Context, operation string, args streamjson.Node) (*contract.StreamResult, error) {
@@ -68,6 +96,11 @@ func (s *StreamingAssets) evidenceTool(ctx context.Context, operation string, ar
 			stamp, e := s.Store.RetrievalStamp(ctx)
 			if e != nil {
 				return e
+			}
+			if id != "" {
+				if _, mErr := s.Store.ReadAssetMeta(ctx, id, 0); mErr != nil && !errors.Is(mErr, boundedstore.ErrNotFound) {
+					return mErr
+				}
 			}
 			refs, e := s.Store.RankEvidenceSource(ctx, stamp.Generation, id, query, limit)
 			if e != nil {

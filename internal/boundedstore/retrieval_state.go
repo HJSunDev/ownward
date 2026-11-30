@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"time"
 
+	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/streamjson"
@@ -95,8 +97,16 @@ func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) 
 		return nil, errors.New("语义工作数量必须介于一和二十之间")
 	}
 	var out []string
+	now := time.Now().UnixMilli()
 	e := s.view(ctx, func(q queryer) error {
-		rows, e := q.QueryContext(ctx, "SELECT j.asset FROM semantic_jobs j JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0 AND NOT EXISTS(SELECT 1 FROM organization_execution x WHERE x.asset=j.asset) ORDER BY a.updated,j.asset LIMIT ?", limit)
+		rows, e := q.QueryContext(ctx, `SELECT j.asset
+ FROM semantic_jobs j
+ JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ LEFT JOIN derived_state d ON d.singleton=1
+ LEFT JOIN organization_execution x ON x.asset=j.asset
+ WHERE (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>coalesce(d.generation,'')
+  OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0))
+ ORDER BY a.updated,j.asset LIMIT ?`, now, limit)
 		if e != nil {
 			return e
 		}
@@ -111,6 +121,159 @@ func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) 
 		return rows.Err()
 	})
 	return out, e
+}
+
+type ShortVectorCandidate struct {
+	Meta           contract.AssetMeta
+	Generation     string
+	Space          string
+	SourceEpoch    uint64
+	ExpectedHeadID string
+}
+
+// ShortVectorCandidates selects pending live assets up to maxBytes that are not
+// held by an active valid external lease, have no prepared semantic work or
+// accepted semantic result in the active generation, and still lack a vector.
+func (s *Store) ShortVectorCandidates(ctx context.Context, maxBytes int64, limit int, afterAsset string) ([]ShortVectorCandidate, error) {
+	return s.ShortVectorCandidatesAt(ctx, maxBytes, limit, afterAsset, time.Now().UnixMilli())
+}
+
+func (s *Store) ShortVectorCandidatesAt(ctx context.Context, maxBytes int64, limit int, afterAsset string, nowUnixMilli int64) ([]ShortVectorCandidate, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var out []ShortVectorCandidate
+	now := nowUnixMilli
+	err := s.view(ctx, func(q queryer) error {
+		var genID, space string
+		var genSeq int64
+		e := q.QueryRowContext(ctx, `SELECT d.generation,g.seq,g.space FROM derived_state d JOIN generations g ON g.id=d.generation WHERE d.singleton=1`).Scan(&genID, &genSeq, &space)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		rows, e := q.QueryContext(ctx, `SELECT `+assetColumns+`,
+ coalesce((SELECT revision FROM source_epochs WHERE id=a.id),0),
+ coalesce((SELECT organization FROM organization_heads WHERE gen_id=? AND asset=a.id), coalesce(o.id,0)),
+ coalesce(o.id,0), coalesce(o.work_id,''), coalesce(o.status,'')
+ FROM semantic_jobs j
+ JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ JOIN payloads p ON p.id=a.payload
+ LEFT JOIN organization_execution x ON x.asset=j.asset
+ LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active'
+ WHERE a.id>? AND p.content_bytes>0 AND p.content_bytes<=?
+  AND (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>?
+   OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0))
+  AND (o.id IS NULL OR (o.revision=a.revision AND o.work_id='' AND o.status='pending' AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.organization=o.id)))
+ ORDER BY a.id LIMIT ?`, genSeq, genSeq, afterAsset, maxBytes, now, genID, limit)
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var m contract.AssetMeta
+			var created, updated, workID, status string
+			var srcEpoch uint64
+			var headID, orgID int64
+			if e := rows.Scan(&m.ID, &m.Revision, &created, &updated, &m.Kind, &m.ContentBytes, &m.ContentSHA256, &srcEpoch, &headID, &orgID, &workID, &status); e != nil {
+				return e
+			}
+			if orgID != 0 {
+				var hdrBlob []byte
+				if e := q.QueryRowContext(ctx, "SELECT data FROM organization_headers WHERE organization=?", orgID).Scan(&hdrBlob); e == nil {
+					if ch, dErr := decodeCompactHeaderBlob(hdrBlob); dErr == nil && ch.Receipt != nil {
+						continue
+					}
+				}
+			}
+			m.CreatedAt, e = time.Parse(time.RFC3339Nano, created)
+			if e != nil {
+				return e
+			}
+			m.UpdatedAt, e = time.Parse(time.RFC3339Nano, updated)
+			if e != nil {
+				return e
+			}
+			out = append(out, ShortVectorCandidate{
+				Meta:           m,
+				Generation:     genID,
+				Space:          space,
+				SourceEpoch:    srcEpoch,
+				ExpectedHeadID: formatIntID(headID),
+			})
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// NextShortVectorLeaseWake returns the earliest expiration timestamp among
+// active valid organization leases currently holding pending <=maxBytes assets
+// without vectors.
+func (s *Store) NextShortVectorLeaseWake(ctx context.Context, maxBytes int64) (time.Time, bool, error) {
+	return s.NextShortVectorLeaseWakeAfter(ctx, maxBytes, time.Now().UnixMilli())
+}
+
+// NextShortVectorLeaseWakeAfter uses the exact `afterUnixMilli` boundary from
+// the start of the preceding candidate scan so any lease that was still valid
+// during the scan (`x.expires > afterUnixMilli`) is guaranteed to be observed
+// here even if it expires between the two queries.
+func (s *Store) NextShortVectorLeaseWakeAfter(ctx context.Context, maxBytes int64, afterUnixMilli int64) (time.Time, bool, error) {
+	var foundExpiry int64
+	var found bool
+	err := s.view(ctx, func(q queryer) error {
+		var genID string
+		var genSeq int64
+		e := q.QueryRowContext(ctx, `SELECT d.generation,g.seq FROM derived_state d JOIN generations g ON g.id=d.generation WHERE d.singleton=1`).Scan(&genID, &genSeq)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		rows, e := q.QueryContext(ctx, `SELECT x.expires, coalesce(o.id,0)
+ FROM semantic_jobs j
+ JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ JOIN payloads p ON p.id=a.payload
+ JOIN organization_execution x ON x.asset=j.asset
+ LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active'
+ WHERE p.content_bytes>0 AND p.content_bytes<=?
+  AND x.token<>'' AND x.expires>? AND x.revision=a.revision AND x.generation=?
+  AND EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0)
+  AND (o.id IS NULL OR (o.revision=a.revision AND o.work_id='' AND o.status='pending' AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.organization=o.id)))
+ ORDER BY x.expires ASC`,
+			genSeq, maxBytes, afterUnixMilli, genID)
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var exp, orgID int64
+			if e := rows.Scan(&exp, &orgID); e != nil {
+				return e
+			}
+			if orgID != 0 {
+				var hdrBlob []byte
+				if e := q.QueryRowContext(ctx, "SELECT data FROM organization_headers WHERE organization=?", orgID).Scan(&hdrBlob); e == nil {
+					if ch, dErr := decodeCompactHeaderBlob(hdrBlob); dErr == nil && ch.Receipt != nil {
+						continue
+					}
+				}
+			}
+			if exp > 0 {
+				foundExpiry = exp
+				found = true
+				return nil
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil || !found {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(foundExpiry), true, nil
 }
 
 func (s *Store) CopyOrganizationInventory(ctx context.Context, v OrganizationVersion, w io.Writer) error {

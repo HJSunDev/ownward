@@ -266,7 +266,7 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 
 	var ids []string
 	var revs []uint64
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 40; i++ {
 		info, err := s.Create(ctx, contract.CreateInput{
 			Kind:    domain.KindGeneral,
 			Content: fmt.Sprintf("churn item %02d initial", i),
@@ -282,7 +282,7 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 	// Continuously churn >16 assets from a separate concurrent writer goroutine
 	// so catch-up delta never converges below 16 items!
 	churnStop := make(chan struct{})
-	churnTrigger := make(chan struct{}, 1)
+	churnTrigger := make(chan chan struct{}, 1)
 	var churnWg sync.WaitGroup
 	churnWg.Add(1)
 	go func() {
@@ -292,11 +292,12 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 			select {
 			case <-churnStop:
 				return
-			case <-churnTrigger:
+			case ack := <-churnTrigger:
 				round++
-				for i := 0; i < 20; i++ {
+				for i := 0; i < 36; i++ {
 					select {
 					case <-churnStop:
+						close(ack)
 						return
 					default:
 					}
@@ -305,6 +306,7 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 						revs[i] = updated.Information.Revision
 					}
 				}
+				close(ack)
 			}
 		}
 	}()
@@ -313,11 +315,15 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 		spaceID: "emb_churn_v2",
 		onEmbed: func(n int) error {
 			if n%10 == 0 {
+				ack := make(chan struct{})
 				select {
-				case churnTrigger <- struct{}{}:
+				case churnTrigger <- ack:
+					select {
+					case <-ack:
+					case <-churnStop:
+					}
 				default:
 				}
-				time.Sleep(15 * time.Millisecond)
 			}
 			return nil
 		},

@@ -26,6 +26,7 @@ type Product struct {
 }
 
 var _ contract.ProductCapability = (*Product)(nil)
+var _ contract.SearchPageCapability = (*Product)(nil)
 var _ contract.ForgetControl = (*Product)(nil)
 
 func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
@@ -139,6 +140,19 @@ func (p *Product) SearchEvidence(ctx context.Context, input contract.EvidenceSea
 func (p *Product) Search(ctx context.Context, input contract.SearchInput) ([]contract.SearchResult, error) {
 	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) ([]contract.SearchResult, error) {
 		return p.kernel.Search(bound, input)
+	})
+}
+
+func (p *Product) SearchPage(ctx context.Context, input contract.SearchInput) (contract.SearchPage, error) {
+	return authorized(ctx, p.control, contract.ReadPermission, func(bound context.Context) (contract.SearchPage, error) {
+		if paged, ok := p.kernel.(contract.SearchPageCapability); ok {
+			return paged.SearchPage(bound, input)
+		}
+		results, err := p.kernel.Search(bound, input)
+		if err != nil {
+			return contract.SearchPage{}, err
+		}
+		return contract.SearchPage{Results: results}, nil
 	})
 }
 

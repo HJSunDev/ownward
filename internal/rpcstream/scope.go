@@ -18,6 +18,7 @@ import (
 )
 
 const EnvelopeBytes = 64 * 1024
+const DeliveryBasisHeader = "X-Ownward-Delivery-Basis"
 const inputField = "_ownward_local_input"
 const outputField = "_ownward_local_output"
 
@@ -45,13 +46,16 @@ func sameRPCIdentity(a, b json.RawMessage) bool {
 
 // Scope 只属于一个已认证连接。引用不包含文件路径，不能跨连接解析。
 type Scope struct {
-	Dir       string
-	Budget    *resourcebudget.Budget
-	DiskBytes int64
-	Disk      *resourcebudget.Disk
-	mu        sync.Mutex
-	calls     map[string]*Call
-	closed    bool
+	Dir              string
+	Budget           *resourcebudget.Budget
+	DiskBytes        int64
+	Disk             *resourcebudget.Disk
+	VerifyDelivery   func(ctx context.Context, tool, deliveryToken string) error
+	RetryCall        func(ctx context.Context, call *Call) error
+	BeforeExpandHook func(tool string)
+	mu               sync.Mutex
+	calls            map[string]*Call
+	closed           bool
 }
 
 type Call struct {
@@ -64,11 +68,43 @@ type Call struct {
 	input, output *streamjson.Document
 	outputNode    streamjson.Node
 	token         string
+	deliveryToken string
 	check         func() error
+	serverRetry   func(context.Context) error
 	once          sync.Once
 	mu            sync.Mutex
 	closed        bool
 	releaseOutput func() error
+}
+
+func (c *Call) SetDeliveryToken(token string) {
+	c.mu.Lock()
+	c.deliveryToken = token
+	c.mu.Unlock()
+}
+
+func (c *Call) DeliveryToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deliveryToken
+}
+
+func (c *Call) InputReference() map[string]string {
+	return map[string]string{inputField: c.token}
+}
+
+func (c *Call) SetServerRetry(fn func(context.Context) error) {
+	c.mu.Lock()
+	c.serverRetry = fn
+	c.mu.Unlock()
+}
+
+func RepeatableReadTool(name string) bool {
+	switch name {
+	case "ownward_rules", "ownward_status", "ownward_check", "ownward_read", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read", "ownward_forget_status":
+		return true
+	}
+	return false
 }
 
 func New(dir string, budget *resourcebudget.Budget, diskBytes int64) *Scope {
@@ -251,12 +287,171 @@ func (s *Scope) Resolve(tool string, args json.RawMessage) (*Call, error) {
 }
 
 func (c *Call) Digest(ctx context.Context) (string, error) {
+	return CanonicalCallDigest(ctx, c.Tool, c.Arguments)
+}
+
+func CanonicalCallDigest(ctx context.Context, tool string, args streamjson.Node) (string, error) {
 	h := sha256.New()
-	io.WriteString(h, c.Tool+":")
-	if err := c.Arguments.Canonical(ctx, h); err != nil {
-		return "", err
+	io.WriteString(h, tool+":")
+	switch tool {
+	case "ownward_create", "ownward_update":
+		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true, "organization_mode": true}, nil); err != nil {
+			return "", err
+		}
+	case "ownward_create_batch":
+		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true, "organization_mode": true}, map[string]map[string]bool{
+			"items": {"client_operation_id": true, "organization_mode": true},
+		}); err != nil {
+			return "", err
+		}
+	default:
+		if err := args.Canonical(ctx, h); err != nil {
+			return "", err
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// LegacyCanonicalCallDigests computes historical Unit 1 canonical digests (where
+// organization_mode was part of the digest) so existing operation_receipts
+// replay idempotently without accepting altered business content.
+func LegacyCanonicalCallDigests(ctx context.Context, tool string, args streamjson.Node) ([]string, error) {
+	var out []string
+	add := func(d string) {
+		for _, existing := range out {
+			if existing == d {
+				return
+			}
+		}
+		if d != "" {
+			out = append(out, d)
+		}
+	}
+	hRaw := sha256.New()
+	io.WriteString(hRaw, tool+":")
+	if err := args.Canonical(ctx, hRaw); err != nil {
+		return nil, err
+	}
+	add(hex.EncodeToString(hRaw.Sum(nil)))
+
+	switch tool {
+	case "ownward_create", "ownward_update":
+		hNoClient := sha256.New()
+		io.WriteString(hNoClient, tool+":")
+		if err := writeCanonicalFilteredObject(ctx, hNoClient, args, map[string]bool{"client_operation_id": true}, nil); err != nil {
+			return nil, err
+		}
+		add(hex.EncodeToString(hNoClient.Sum(nil)))
+	case "ownward_create_batch":
+		hNoClient := sha256.New()
+		io.WriteString(hNoClient, tool+":")
+		if err := writeCanonicalFilteredObject(ctx, hNoClient, args, map[string]bool{"client_operation_id": true}, map[string]map[string]bool{
+			"items": {"client_operation_id": true},
+		}); err != nil {
+			return nil, err
+		}
+		add(hex.EncodeToString(hNoClient.Sum(nil)))
+	}
+	return out, nil
+}
+
+func writeCanonicalFilteredObject(ctx context.Context, w io.Writer, n streamjson.Node, drop map[string]bool, arrayItemDrops map[string]map[string]bool) error {
+	if n.Kind != '{' {
+		return n.Canonical(ctx, w)
+	}
+	type kv struct {
+		key  string
+		node streamjson.Node
+	}
+	var fields []kv
+	it := n.Children()
+	for {
+		child, err := it.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		key, err := child.Key()
+		if err != nil {
+			return err
+		}
+		if drop[key] {
+			continue
+		}
+		fields = append(fields, kv{key: key, node: child})
+	}
+	// Preserve Canonical's sorted-key deterministic encoding.
+	for i := 0; i < len(fields); i++ {
+		for j := i + 1; j < len(fields); j++ {
+			if fields[j].key < fields[i].key {
+				fields[i], fields[j] = fields[j], fields[i]
+			}
+		}
+	}
+	if _, err := io.WriteString(w, "{"); err != nil {
+		return err
+	}
+	outIdx := 0
+	for i := range fields {
+		if i > 0 && fields[i].key == fields[i-1].key {
+			continue
+		}
+		// Pick last occurrence if duplicate keys existed.
+		node := fields[i].node
+		for i+1 < len(fields) && fields[i+1].key == fields[i].key {
+			i++
+			node = fields[i].node
+		}
+		if outIdx > 0 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		outIdx++
+		kb, _ := json.Marshal(fields[i].key)
+		if _, err := w.Write(kb); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, ":"); err != nil {
+			return err
+		}
+		if itemDrop, ok := arrayItemDrops[fields[i].key]; ok && node.Kind == '[' {
+			if _, err := io.WriteString(w, "["); err != nil {
+				return err
+			}
+			arrIt := node.Children()
+			firstElem := true
+			for {
+				elem, err := arrIt.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				if !firstElem {
+					if _, err := io.WriteString(w, ","); err != nil {
+						return err
+					}
+				}
+				firstElem = false
+				if err := writeCanonicalFilteredObject(ctx, w, elem, itemDrop, nil); err != nil {
+					return err
+				}
+			}
+			if _, err := io.WriteString(w, "]"); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := node.Canonical(ctx, w); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "}")
+	return err
 }
 
 // Result 的 write 必须在返回前关闭数据库快照。check 在真实网络交付前再次核对权限与来源。
@@ -271,7 +466,14 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 		return nil, errors.New("调用已经关闭")
 	}
 	if c.output != nil {
-		return nil, errors.New("调用已经产生结果")
+		if c.releaseOutput != nil {
+			_ = c.releaseOutput()
+		} else {
+			_ = c.output.Close()
+		}
+		c.releaseOutput = nil
+		c.output = nil
+		c.check = nil
 	}
 	// Register before any copied bytes exist. Invalidation cancels construction
 	// and waits for its cleanup, so forgetting cannot complete between Build
@@ -378,8 +580,25 @@ func (c *Call) ReplaceResult(ctx context.Context, write func(io.Writer) error) (
 	return &mcp.CallToolResult{StructuredContent: map[string]string{outputField: c.token}, Content: []mcp.Content{&mcp.TextContent{Text: c.token}}}, nil
 }
 
+func (c *Call) verifyOutputLocked(ctx context.Context) error {
+	if c.check != nil {
+		if err := c.check(); err != nil {
+			return err
+		}
+	}
+	if c.deliveryToken != "" && c.Scope != nil && c.Scope.VerifyDelivery != nil {
+		if err := c.Scope.VerifyDelivery(ctx, c.Tool, c.deliveryToken); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Expand 仅展开本调用产生的结果；文本与结构化结果分别编码，不复制完整正文。
 func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
+	if c.Scope != nil && c.Scope.BeforeExpandHook != nil {
+		c.Scope.BeforeExpandHook(c.Tool)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -418,8 +637,45 @@ func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
 	if json.Unmarshal(result.Content[0], &first) != nil || first.Text != c.token {
 		return errors.New("正文投影顺序不匹配")
 	}
-	if c.check != nil {
-		if err := c.check(); err != nil {
+	if err := c.verifyOutputLocked(ctx); err != nil {
+		if c.Scope != nil && c.Scope.RetryCall != nil && RepeatableReadTool(c.Tool) {
+			stabilized := false
+			for attempt := 0; attempt < 3; attempt++ {
+				c.mu.Unlock()
+				rErr := c.Scope.RetryCall(ctx, c)
+				if rErr == nil && c.Scope.BeforeExpandHook != nil {
+					c.Scope.BeforeExpandHook(c.Tool)
+				}
+				c.mu.Lock()
+				if c.closed {
+					return errors.New("调用已经关闭")
+				}
+				if rErr == nil && c.output != nil && c.verifyOutputLocked(ctx) == nil {
+					stabilized = true
+					break
+				}
+			}
+			if !stabilized {
+				errPayload, _ := json.Marshal(map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "资料在交付前连续变化，请重试检索"}},
+					"isError": true,
+				})
+				if _, wErr := io.WriteString(w, `{"jsonrpc":"2.0","id":`); wErr != nil {
+					return wErr
+				}
+				if _, wErr := w.Write(c.ID); wErr != nil {
+					return wErr
+				}
+				if _, wErr := io.WriteString(w, `,"result":`); wErr != nil {
+					return wErr
+				}
+				if _, wErr := w.Write(errPayload); wErr != nil {
+					return wErr
+				}
+				_, wErr := io.WriteString(w, `}`)
+				return wErr
+			}
+		} else {
 			return err
 		}
 	}

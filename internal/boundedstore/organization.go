@@ -631,15 +631,7 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 			if _, err = tx.ExecContext(ctx, "UPDATE derived_state SET epoch=epoch+1 WHERE singleton=1"); err != nil {
 				return err
 			}
-			complete := !header.HasPendingSemanticWork()
-			if complete && header.Status == "pending" {
-				// 旧队列仅承接语义工作；延后任务还须保留未完成的本地向量工作。
-				var deferred bool
-				if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM organization_execution WHERE asset=?)", asset).Scan(&deferred); err != nil {
-					return err
-				}
-				complete = !deferred
-			}
+			complete := !header.HasPendingSemanticWork() && header.Status != "pending"
 			if complete {
 				if _, err = tx.ExecContext(ctx, "DELETE FROM semantic_jobs WHERE asset=? AND revision=?", asset, revision); err != nil {
 					return err
@@ -681,7 +673,33 @@ func organizationInputsCurrent(ctx context.Context, q queryer, id int64) (bool, 
 ) SELECT EXISTS(SELECT 1 FROM closure x JOIN organizations o ON o.id=x.id LEFT JOIN live_assets owner ON owner.id=o.asset AND owner.deleted=0 WHERE owner.id IS NULL OR owner.revision<>o.revision OR coalesce((SELECT revision FROM source_epochs WHERE id=o.asset),0)<>o.source_epoch
  UNION ALL SELECT 1 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations owner ON owner.id=x.id LEFT JOIN live_assets a ON a.id=d.asset AND a.deleted=0 LEFT JOIN organizations target ON target.gen_id=owner.gen_id AND target.asset=d.asset AND target.state='active'
  WHERE a.id IS NULL OR (d.revision<>0 AND a.revision<>d.revision) OR coalesce((SELECT revision FROM source_epochs WHERE id=d.asset),0)<>d.source_epoch OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision)))`, id).Scan(&invalid)
+	valid := invalid == 0 && err == nil
+	if valid {
+		recordDeliveryOrg(ctx, id)
+	}
 	return invalid == 0, err
+}
+
+func (s *Store) AbandonStagedOrganization(ctx context.Context, v OrganizationVersion) error {
+	orgID, err := parseIntID(v.ID)
+	if err != nil {
+		return nil
+	}
+	err = s.write(withBookkeepingSeq(context.WithoutCancel(ctx)), func(tx *sql.Tx) error {
+		var state string
+		e := tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT state FROM organizations WHERE id=?", orgID).Scan(&state)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && state != "ready") {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		return s.retireOrganization(context.WithoutCancel(ctx), tx, orgID)
+	})
+	if err == nil {
+		s.wakeMaintenance()
+	}
+	return err
 }
 
 func (s *Store) CurrentOrganization(ctx context.Context, generation, asset string) (OrganizationVersion, error) {

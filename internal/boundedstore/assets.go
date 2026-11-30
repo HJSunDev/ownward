@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,13 +65,6 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				if err = before(tx); err != nil {
 					return err
 				}
-			}
-			var count int
-			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM operation_receipts").Scan(&count); err != nil {
-				return err
-			}
-			if count >= 4096 {
-				return contract.ErrOperationExpired
 			}
 			seen := map[string]bool{}
 			position := 0
@@ -229,7 +223,8 @@ func lookupReceipt(ctx context.Context, q querier, op contract.OperationIdentity
 	var data []byte
 	err := q.QueryRowContext(ctx, "SELECT generation,kind,digest,results FROM operation_receipts WHERE system=? AND principal=? AND id=?", op.System, op.Principal, op.ID).Scan(&r.Operation.Generation, &r.Operation.Kind, &r.Operation.Digest, &data)
 	if err == nil {
-		if r.Operation != op {
+		digestOK := r.Operation.Digest == op.Digest || slices.Contains(op.LegacyDigests, r.Operation.Digest)
+		if r.Operation.Kind != op.Kind || !digestOK {
 			return r, false, errors.New("同一操作不能更换内容")
 		}
 		err = json.Unmarshal(data, &r.Results)
@@ -242,7 +237,7 @@ func lookupReceipt(ctx context.Context, q querier, op contract.OperationIdentity
 	if err = q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='operation_generation'").Scan(&generation); err != nil {
 		return r, false, err
 	}
-	if generation != op.Generation {
+	if op.Generation != 0 && generation != op.Generation {
 		return r, false, contract.ErrOperationExpired
 	}
 	return r, false, nil
@@ -284,6 +279,9 @@ func (s *Store) ReadAssetMeta(ctx context.Context, id string, revision uint64) (
 	err = s.view(ctx, func(q queryer) error {
 		var e error
 		out, e = scanMeta(q.QueryRowContext(ctx, "SELECT "+assetColumns+" FROM live_assets a JOIN payloads p ON p.id=a.payload WHERE a.id=? AND a.deleted=0 AND (?=0 OR a.revision=?)", id, revision, revision))
+		if e == nil {
+			e = recordDeliveryAssetQueryer(ctx, q, out.ID)
+		}
 		return e
 	})
 	if err != nil {

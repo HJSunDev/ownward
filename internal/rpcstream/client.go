@@ -157,8 +157,17 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, err
 			}
 		} else {
+			if call.output != nil {
+				if call.releaseOutput != nil {
+					_ = call.releaseOutput()
+					call.releaseOutput = nil
+				} else {
+					_ = call.output.Close()
+				}
+			}
 			call.output = result
 			call.outputNode = structured
+			call.deliveryToken = response.Header.Get(DeliveryBasisHeader)
 			keep = true
 			err = result.Root().Object(&compact, map[string]func(io.Writer) error{"result": func(out io.Writer) error {
 				return value.Object(out, map[string]func(io.Writer) error{"structuredContent": literal(map[string]string{outputField: call.token}), "content": literal([]map[string]string{{"type": "text", "text": call.token}})})

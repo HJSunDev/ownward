@@ -23,9 +23,10 @@ type StreamRequest struct {
 
 // StreamResult 的正文已经脱离数据库事务，Close 回收本次交付材料。
 type StreamResult struct {
-	Value ContentSource
-	Check func(context.Context) error
-	Close func() error
+	Value         ContentSource
+	Check         func(context.Context) error
+	Close         func() error
+	DeliveryToken string
 	// Retain binds a transport copy to the same delivery authority. The returned
 	// release closes that copy; invalidation closes all retained copies.
 	Retain func(func() error) (func() error, error)

@@ -5,13 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
-	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
-	"github.com/HJSunDev/ownward/internal/streamjson"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -35,6 +32,11 @@ func (h *hostConnector) localOrganizationCall(ctx context.Context, session **mcp
 		return nil, err
 	}
 	if *session == used {
+		if h.dataDir != "" && h.compositionIdentity != "" {
+			if nextDesc, dErr := ensureSharedMCPService(ctx, h.dataDir, h.binaryVersion, h.compositionIdentity, h.stderr); dErr == nil && nextDesc != nil {
+				h.descriptor = nextDesc
+			}
+		}
 		err = h.reconnectLocal(ctx, session)
 	} else {
 		err = nil
@@ -125,114 +127,4 @@ func organizationToolCall(ctx context.Context, scope *rpcstream.Scope, session *
 		return nil, errors.New("组织工具未返回结果")
 	}
 	return out.Result, nil
-}
-
-func (h *hostConnector) deferOrganization(ctx context.Context, request *mcp.CallToolRequest, enabled bool) (func(), error) {
-	if !enabled || !isAssetMutation(request.Params.Name) {
-		return func() {}, nil
-	}
-	var args streamjson.Node
-	scope := rpcstream.FromContext(ctx)
-	var call *rpcstream.Call
-	if scope != nil {
-		var e error
-		call, e = scope.Resolve(request.Params.Name, request.Params.Arguments)
-		if e != nil {
-			return nil, e
-		}
-		args = call.Arguments
-	} else {
-		return func() {}, nil
-	}
-	doc, e := streamjson.Build(ctx, scope.Dir, scope.Budget, scope.DiskBytes, func(w io.Writer) error {
-		if request.Params.Name != "ownward_create_batch" {
-			return deferredObject(args, w)
-		}
-		return args.Object(w, map[string]func(io.Writer) error{"items": func(w io.Writer) error {
-			n, ok, e := args.Field("items")
-			if e != nil {
-				return e
-			}
-			if !ok || n.Kind != '[' {
-				return errors.New("批量资料必须为数组")
-			}
-			if _, e = io.WriteString(w, "["); e != nil {
-				return e
-			}
-			children := n.Children()
-			first := true
-			for {
-				item, e := children.Next()
-				if e == io.EOF {
-					break
-				}
-				if e != nil {
-					return e
-				}
-				if !first {
-					if _, e = io.WriteString(w, ","); e != nil {
-						return e
-					}
-				}
-				first = false
-				if e = deferredObject(item, w); e != nil {
-					return e
-				}
-			}
-			_, e = io.WriteString(w, "]")
-			return e
-		}})
-	})
-	if e != nil {
-		return nil, e
-	}
-	old := call.Arguments
-	call.Arguments = doc.Root()
-	return func() {
-		call.Arguments = old
-		doc.Close()
-		if h.organization != nil {
-			select {
-			case h.organization.wake <- struct{}{}:
-			default:
-			}
-		}
-	}, nil
-}
-
-func deferredObject(n streamjson.Node, w io.Writer) error {
-	if n.Kind != '{' {
-		return errors.New("资料须为对象")
-	}
-	if _, ok, e := n.Field("organization_mode"); e != nil {
-		return e
-	} else if ok {
-		return n.Copy(w)
-	}
-	if _, e := io.WriteString(w, `{"organization_mode":"`+contract.DeferredOrganizationV1+`"`); e != nil {
-		return e
-	}
-	c := n.Children()
-	for {
-		field, e := c.Next()
-		if e == io.EOF {
-			break
-		}
-		if e != nil {
-			return e
-		}
-		key, e := field.Key()
-		if e != nil {
-			return e
-		}
-		b, _ := json.Marshal(key)
-		if _, e = w.Write(append(append([]byte(","), b...), ':')); e != nil {
-			return e
-		}
-		if e = field.Copy(w); e != nil {
-			return e
-		}
-	}
-	_, e := io.WriteString(w, "}")
-	return e
 }

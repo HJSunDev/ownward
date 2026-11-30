@@ -135,6 +135,9 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	if err != nil {
 		return err
 	}
+	host.binaryVersion = binaryVersion
+	host.compositionIdentity = compositionIdentity
+	host.stderr = stderr
 	transport := &connectorTransport{base: bearerTransport{token: descriptor.BearerToken, base: http.DefaultTransport}}
 	httpClient := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-connect-or-start", Version: binaryVersion}, nil)
@@ -142,7 +145,12 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	if err != nil {
 		return fmt.Errorf("连接共享 Ownward 内核失败: %w", err)
 	}
-	defer session.Close()
+	host.session = session
+	defer func() {
+		if cur := host.currentSession(session); cur != nil {
+			_ = cur.Close()
+		}
+	}()
 	initialize := session.InitializeResult()
 	streamScope, err := configureStreamingConnector(transport, initialize, dataDir)
 	if err != nil {
@@ -152,6 +160,7 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 		defer streamScope.Close()
 	}
 	host.streaming = streamScope
+	host.bindStreamDelivery(streamScope)
 	var organizationTools []*mcp.Tool
 	for tool, toolErr := range session.Tools(ctx, nil) {
 		if toolErr != nil {
@@ -161,12 +170,18 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 		organizationTools = append(organizationTools, &copyOfTool)
 	}
 	stopOrganization := host.attachOrganization(ctx, initialize, organizationTools, func(ctx context.Context, name string, args any) (*mcp.CallToolResult, error) {
-		return organizationToolCall(ctx, streamScope, session, name, args)
+		return organizationToolCall(ctx, streamScope, host.currentSession(session), name, args)
 	})
 	defer stopOrganization()
 	proxy := newConnectorServer(binaryVersion, initialize, host.organizationExecutor)
 	host.addMaterialTool(proxy, func(ctx context.Context, refs []string) ([]contract.InformationCheck, error) {
-		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_check", Arguments: map[string]any{"bases": refs}})
+		active := host.currentSession(session)
+		result, err := active.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_check", Arguments: map[string]any{"bases": refs}})
+		if err != nil && ctx.Err() == nil {
+			if next, rErr := host.reconnectSession(ctx, active); rErr == nil {
+				result, err = next.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_check", Arguments: map[string]any{"bases": refs}})
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -182,11 +197,18 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	for _, tool := range organizationTools {
 		copyOfTool := *tool
 		proxy.AddTool(&copyOfTool, func(callContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return host.call(callContext, request, session)
+			return host.call(callContext, request, host.currentSession(session))
 		})
 	}
 	host.addOrganizationDemand(proxy, func(ctx context.Context, request *mcp.CallToolRequest, name string, args any) (*mcp.CallToolResult, error) {
-		return organizationToolCall(ctx, streamScope, session, name, args)
+		active := host.currentSession(session)
+		res, err := organizationToolCall(ctx, streamScope, active, name, args)
+		if err != nil && ctx.Err() == nil {
+			if next, rErr := host.reconnectSession(ctx, active); rErr == nil {
+				res, err = organizationToolCall(ctx, streamScope, next, name, args)
+			}
+		}
+		return res, err
 	})
 	if err := runConnectorIO(ctx, proxy, streamScope, os.Stdin, os.Stdout, stopOrganization); err != nil {
 		return fmt.Errorf("共享 Ownward stdio 连接器结束: %w", err)

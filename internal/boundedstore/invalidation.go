@@ -53,6 +53,9 @@ func (s *Store) invalidateBatch(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if _, e = tx.ExecContext(ctx, "INSERT INTO semantic_jobs SELECT id,revision,'dependency_changed' FROM live_assets WHERE id=? ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason", owner); e != nil {
 		return false, e
 	}
+	if _, e = tx.ExecContext(ctx, "INSERT INTO organization_execution(asset) SELECT id FROM live_assets WHERE id=? ON CONFLICT(asset) DO UPDATE SET token='',expires=0", owner); e != nil {
+		return false, e
+	}
 	if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,?,0,0)", owner, "retired:"+oldSnapshot); e != nil {
 		return false, e
 	}

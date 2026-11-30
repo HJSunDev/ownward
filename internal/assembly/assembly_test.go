@@ -193,8 +193,14 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 	defer degraded.Close()
 	ctx := context.Background()
 	res, err := degraded.Product().Create(ctx, core.CreateInput{Kind: domain.KindGeneral, Content: "明确保留既有退化语义"})
-	if err != nil || res.Organization.Status != "pending" || !strings.Contains(res.Organization.Error, "vector unavailable") {
-		t.Fatalf("unexpected vector degradation state: %#v err=%v", res, err)
+	if err != nil || res.Organization.Status != "pending" || res.Organization.RequiredAction != "ownward_semantic_jobs" {
+		t.Fatalf("unexpected foreground pending state under vector unavailability: %#v err=%v", res, err)
+	}
+	if hits, sErr := degraded.Product().Search(ctx, contract.SearchInput{Query: "退化语义", Limit: 5}); sErr != nil || len(hits) != 1 || hits[0].ID != res.Information.ID {
+		t.Fatalf("expected immediate lexical search under vector unavailability, got hits=%#v err=%v", hits, sErr)
+	}
+	if _, mErr := degraded.Streaming().Maintain(ctx, false); mErr == nil || !strings.Contains(mErr.Error(), "vector unavailable") {
+		t.Fatalf("expected background/maintain short-vector drain to surface vector unavailable, got %v", mErr)
 	}
 }
 

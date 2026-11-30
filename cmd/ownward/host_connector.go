@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -17,11 +18,6 @@ import (
 
 var errUpstreamUnavailable = errors.New("共享内核连接暂不可用")
 
-type connectorRecord struct {
-	Mutations map[string]contract.OperationIdentity `json:"mutations,omitempty"`
-	Deferred  map[string]bool                       `json:"deferred,omitempty"`
-}
-
 // hostConnector bridges stdio MCP to the local loopback `mcp-http` daemon.
 // It strictly holds ONLY `mcp-service.json` (`bearer_token`), never loading `mcp-control.json`.
 type hostConnector struct {
@@ -29,15 +25,22 @@ type hostConnector struct {
 	organizationExecutor contract.OrganizationExecutor
 	routeMu              sync.RWMutex
 	mu                   sync.Mutex
-	operationMu          sync.Mutex
 	descriptor           *sharedMCPDescriptor
+	session              *mcp.ClientSession
+	dataDir              string
+	binaryVersion        string
+	compositionIdentity  string
+	stderr               io.Writer
 	system               string
-	record               connectorRecord
 	streaming            *rpcstream.Scope
 }
 
-func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, _ string) (*hostConnector, error) {
-	h := &hostConnector{descriptor: descriptor}
+func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, dataDir string) (*hostConnector, error) {
+	h := &hostConnector{
+		descriptor:    descriptor,
+		dataDir:       dataDir,
+		binaryVersion: version,
+	}
 	var identity struct {
 		System string `json:"system_id"`
 	}
@@ -48,17 +51,106 @@ func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, _ st
 	return h, nil
 }
 
+func (h *hostConnector) currentSession(fallback *mcp.ClientSession) *mcp.ClientSession {
+	h.routeMu.RLock()
+	s := h.session
+	h.routeMu.RUnlock()
+	if s != nil {
+		return s
+	}
+	return fallback
+}
+
+func (h *hostConnector) currentDescriptor() *sharedMCPDescriptor {
+	h.routeMu.RLock()
+	defer h.routeMu.RUnlock()
+	return h.descriptor
+}
+
+func (h *hostConnector) reconnectSession(ctx context.Context, failed *mcp.ClientSession) (*mcp.ClientSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	h.routeMu.Lock()
+	defer h.routeMu.Unlock()
+	if h.session != nil && failed != nil && h.session != failed {
+		return h.session, nil
+	}
+	if h.dataDir != "" && h.compositionIdentity != "" {
+		if nextDesc, err := ensureSharedMCPService(ctx, h.dataDir, h.binaryVersion, h.compositionIdentity, h.stderr); err == nil && nextDesc != nil {
+			h.descriptor = nextDesc
+		}
+	}
+	target := h.session
+	if err := h.reconnectLocal(ctx, &target); err != nil {
+		return nil, err
+	}
+	h.session = target
+	return target, nil
+}
+
+func (h *hostConnector) bindStreamDelivery(scope *rpcstream.Scope) {
+	if scope == nil {
+		return
+	}
+	scope.VerifyDelivery = func(ctx context.Context, _ string, deliveryToken string) error {
+		if deliveryToken == "" {
+			return nil
+		}
+		err := h.controlCall(ctx, "verify-delivery", map[string]string{"token": deliveryToken}, nil)
+		if err != nil && ctx.Err() == nil {
+			var ce *controlError
+			if !errors.As(err, &ce) {
+				if _, rErr := h.reconnectSession(ctx, h.currentSession(nil)); rErr == nil {
+					err = h.controlCall(ctx, "verify-delivery", map[string]string{"token": deliveryToken}, nil)
+				}
+			}
+		}
+		return err
+	}
+	scope.RetryCall = func(ctx context.Context, call *rpcstream.Call) error {
+		sess := h.currentSession(nil)
+		if sess == nil {
+			return errUpstreamUnavailable
+		}
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: call.Tool, Arguments: call.InputReference()})
+		if err != nil && ctx.Err() == nil {
+			if next, rErr := h.reconnectSession(ctx, sess); rErr == nil {
+				res, err = next.CallTool(ctx, &mcp.CallToolParams{Name: call.Tool, Arguments: call.InputReference()})
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if res != nil && res.IsError {
+			return errors.New("权威端重试返回错误")
+		}
+		return nil
+	}
+}
+
 func (h *hostConnector) call(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
+	active := h.currentSession(session)
 	if request.Params.Name == "ownward_rules" {
-		return session.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
+		res, err := active.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
+		if err != nil && ctx.Err() == nil {
+			if next, rErr := h.reconnectSession(ctx, active); rErr == nil {
+				return next.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
+			}
+		}
+		return res, err
 	}
 	if request.Params.Name == "ownward_status" && h.organization != nil {
-		return h.organization.statusRequest(ctx, request, session)
+		return h.organization.statusRequest(ctx, request, active)
 	}
-	return h.callProduct(ctx, request, session)
+	return h.callProduct(ctx, request, active)
 }
 
 func (h *hostConnector) controlCall(ctx context.Context, path string, input, output any) error {
+	desc := h.currentDescriptor()
+	if desc == nil || desc.Endpoint == "" {
+		return errUpstreamUnavailable
+	}
 	method := http.MethodGet
 	var data []byte
 	var err error
@@ -69,12 +161,12 @@ func (h *hostConnector) controlCall(ctx context.Context, path string, input, out
 			return err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, h.descriptor.Endpoint+controlPrefix+path, bytes.NewReader(data))
+	request, err := http.NewRequestWithContext(ctx, method, desc.Endpoint+controlPrefix+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	if h.descriptor.BearerToken != "" {
-		request.Header.Set("Authorization", "Bearer "+h.descriptor.BearerToken)
+	if desc.BearerToken != "" {
+		request.Header.Set("Authorization", "Bearer "+desc.BearerToken)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	client := http.Client{Timeout: 30 * time.Second}
@@ -84,7 +176,8 @@ func (h *hostConnector) controlCall(ctx context.Context, path string, input, out
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return &controlError{Status: response.StatusCode}
+		rawMsg, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return &controlError{Status: response.StatusCode, Message: string(bytes.TrimSpace(rawMsg))}
 	}
 	if output != nil {
 		if err := json.NewDecoder(response.Body).Decode(output); err != nil {

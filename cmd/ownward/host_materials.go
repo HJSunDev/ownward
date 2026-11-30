@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HJSunDev/ownward/internal/adapter/mcpserver"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/hostmaterials"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -44,7 +45,11 @@ func (h *hostConnector) addMaterialTool(proxy *mcp.Server, call func(context.Con
 	if value := os.Getenv("OWNWARD_HOST_STATE"); value != "" && filepath.IsAbs(value) {
 		root = value
 	}
-	mcp.AddTool(proxy, &mcp.Tool{Name: "ownward_host_event", Description: "接入包专用：处理宿主材料生命周期事件。普通任务使用 ownward_read、ownward_check。"}, func(ctx context.Context, _ *mcp.CallToolRequest, input hostMaterialEvent) (*mcp.CallToolResult, hostHookOutput, error) {
+	mcp.AddTool(proxy, &mcp.Tool{
+		Name:        "ownward_host_event",
+		Description: "宿主集成插件专用生命周期钩子：登记当前会话材料状态并通知可选语义执行器感知前台与空闲切换；会更新本机宿主会话缓存文件，常规智能体记忆查询、核对与沉淀请使用 ownward_search、ownward_read、ownward_check 或 ownward_create。",
+		Annotations: mcpserver.ClosedWorldAnnotations(false, false, false),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input hostMaterialEvent) (*mcp.CallToolResult, hostHookOutput, error) {
 		if input.Session == "" || len(input.Session) > 128 || len(input.Turn) > 128 {
 			return nil, hostHookOutput{}, errors.New("宿主会话身份无效")
 		}

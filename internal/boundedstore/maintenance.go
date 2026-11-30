@@ -55,11 +55,31 @@ func (s *Store) startMaintenance() {
 // Maintain executes one bounded batch. Durable jobs remain authoritative across
 // cancellation; callers can drain the same queue without starting another worker.
 func (s *Store) Maintain(ctx context.Context) (bool, error) {
-	if ctx.Value(foregroundKey{}) != s {
+	foregroundOwned := ctx.Value(foregroundKey{}) == s
+	budget := resourcebudget.FromContext(ctx, s.budget)
+	var release func()
+	var e error
+	if foregroundOwned {
+		release, e = budget.Acquire(ctx, 256*1024, false)
+	} else {
+		// Acquire background budget BEFORE entering exclusive workAdmission so
+		// background maintenance never holds the admission gate while yielding
+		// to foreground budget waiters.
+		release, e = budget.AcquireBackground(ctx, 256*1024)
+	}
+	if e != nil {
+		return false, e
+	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	if !foregroundOwned {
 		if e := s.workAdmission.acquire(ctx, maintenanceWork); e != nil {
 			return false, e
 		}
-		defer s.workAdmission.Unlock()
+		defer s.workAdmission.release(maintenanceWork)
 	}
 	if e := s.maintenanceBatch.acquire(ctx, maintenanceWork); e != nil {
 		return false, e
@@ -69,11 +89,6 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	if e := s.maintainWAL(ctx); e != nil {
 		return false, e
 	}
-	release, e := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 256*1024, false)
-	if e != nil {
-		return false, e
-	}
-	defer release()
 	more := false
 	// Derived cache invalidation advances write_seq (audit) without fabricating a
 	// new business write: the underlying asset/organization mutation already bumped

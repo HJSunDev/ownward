@@ -25,13 +25,22 @@ func (s *StreamingAssets) prepareShortEmbeddings(ctx context.Context, ids []stri
 	}
 	var keys, texts []string
 	var revisions []uint64
+	prepared := map[string]preparedEmbedding{}
 	for _, id := range ids {
-		if v, e := s.Store.CurrentOrganization(ctx, generation, id); e == nil && v.WorkID != "" {
+		m, mErr := s.Store.ReadAssetMeta(ctx, id, 0)
+		if mErr != nil || m.ContentBytes > semanticEmbeddingChunkBytes {
 			continue
 		}
-		m, e := s.Store.ReadAssetMeta(ctx, id, 0)
-		if e != nil || m.ContentBytes > semanticEmbeddingChunkBytes {
-			continue
+		if v, e := s.Store.CurrentOrganization(ctx, generation, id); e == nil {
+			if v.WorkID != "" {
+				continue
+			}
+			if hdr, hErr := s.Store.RecordHeader(ctx, v); hErr == nil && !hdr.HasSemanticResult() {
+				if existingVec, vErr := s.Store.RawEmbedding(ctx, v); vErr == nil && len(existingVec) > 0 {
+					prepared[id] = preparedEmbedding{revision: m.Revision, vector: existingVec}
+					continue
+				}
+			}
 		}
 		r, e := s.Store.OpenContent(ctx, id, m.Revision)
 		if e != nil {
@@ -46,7 +55,6 @@ func (s *StreamingAssets) prepareShortEmbeddings(ctx context.Context, ids []stri
 		revisions = append(revisions, m.Revision)
 		texts = append(texts, string(data))
 	}
-	prepared := map[string]preparedEmbedding{}
 	for i := 0; i < len(texts); {
 		end := boundedEmbeddingBatchEnd(texts, i)
 		vectors, e := s.Embedder.EmbedDocuments(ctx, texts[i:end])

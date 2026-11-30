@@ -59,20 +59,21 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	if pendingAsset.ID != id || pendingAsset.Status != "pending" || pendingAsset.RequiredAction != "ownward_semantic_jobs" || !strings.Contains(pendingAsset.Excerpt, "星河") || pendingAsset.Revision != 1 {
 		t.Fatalf("pending signal fields wrong: %+v", pendingAsset)
 	}
-	var legacy SemanticWorkOutput
-	f.decode(f.call("ownward_semantic_work", "", map[string]any{}), &legacy)
-	if len(legacy.Work) != 0 {
-		t.Fatal("legacy executor mixed with deferred work")
-	}
-	if !f.call("ownward_semantic_work", "", map[string]any{"asset_ids": []string{id}}).IsError {
-		t.Fatal("unclaimed work disclosed")
-	}
 	var claimed, retry, busy contract.OrganizationJobResult
 	args := map[string]any{"action": "claim", "request_id": "first", "asset_id": id}
 	f.decode(f.call("ownward_semantic_jobs", "", args), &claimed)
 	f.decode(f.call("ownward_semantic_jobs", "", args), &retry)
 	if claimed.Claim == nil || retry.Claim == nil || claimed.Claim.Lease != retry.Claim.Lease {
 		t.Fatal("claim retry lost execution identity")
+	}
+	// Once an executor holds an active lease, unleased legacy/on-demand calls are excluded and rejected.
+	var legacy SemanticWorkOutput
+	f.decode(f.call("ownward_semantic_work", "", map[string]any{}), &legacy)
+	if len(legacy.Work) != 0 {
+		t.Fatal("active leased work leaked to unleased queue")
+	}
+	if !f.call("ownward_semantic_work", "", map[string]any{"asset_ids": []string{id}}).IsError {
+		t.Fatal("actively leased work disclosed to unleased caller")
 	}
 	f.decode(f.call("ownward_semantic_jobs", "", map[string]any{"action": "claim", "request_id": "second", "asset_id": id}), &busy)
 	if busy.Claim != nil {
@@ -185,7 +186,7 @@ func TestPendingOrganizationPagingIsBounded(t *testing.T) {
 	}
 }
 
-func TestDeferredBatchKeepsDefaultPreparation(t *testing.T) {
+func TestUnifiedInstantWriteIgnoresHistoricalModeAndSupportsOnDemandOrLeasedContinuation(t *testing.T) {
 	v := &countedDeferredVector{}
 	f := newStreamReplayFixture(t, v)
 	var out CreateBatchOutput
@@ -193,24 +194,24 @@ func TestDeferredBatchKeepsDefaultPreparation(t *testing.T) {
 		map[string]any{"content": "延后材料。", "organization_mode": contract.DeferredOrganizationV1},
 		map[string]any{"content": "默认材料。"},
 	}}), &out)
-	if len(out.Results) != 2 || v.calls.Load() != 1 {
-		t.Fatalf("mixed batch preparation: %+v calls=%d", out, v.calls.Load())
+	if len(out.Results) != 2 || v.calls.Load() != 0 {
+		t.Fatalf("foreground batch write must perform zero synchronous embeddings: %+v calls=%d", out, v.calls.Load())
 	}
-	if out.Results[0].Result.Organization.RequiredAction != "ownward_semantic_jobs" || out.Results[1].Result.Organization.RequiredAction != "ownward_semantic_work" {
-		t.Fatal("batch modes lost", out)
+	if out.Results[0].Result.Organization.RequiredAction != "ownward_semantic_jobs" || out.Results[1].Result.Organization.RequiredAction != "ownward_semantic_jobs" {
+		t.Fatal("unified required_action wrong", out)
 	}
+	// Unclaimed items remain available for on-demand semantic_work AND leased semantic_jobs.
 	var pending SemanticWorkOutput
 	f.decode(f.call("ownward_semantic_work", "", map[string]any{"limit": 20}), &pending)
-	if len(pending.Work) != 1 || pending.Work[0].Asset.ID != out.Results[1].Result.Information.ID {
-		t.Fatal("default work changed")
+	if len(pending.Work) != 2 {
+		t.Fatalf("expected both unclaimed items available on demand, got %d", len(pending.Work))
 	}
-	// 非 deferred 的未组织资产同样出现在待组织信号中，且 required_action 指向原协议。
 	var pendingSignal SearchOutput
 	f.decode(f.call("ownward_search", "", map[string]any{"query": "默认"}), &pendingSignal)
 	if pendingSignal.PendingOrganization == nil || pendingSignal.PendingOrganization.Total != 1 {
 		t.Fatalf("pending signal missing for default work: %+v", pendingSignal.PendingOrganization)
 	}
-	if entry := pendingSignal.PendingOrganization.Assets[0]; entry.RequiredAction != "ownward_semantic_work" || entry.ID != out.Results[1].Result.Information.ID {
+	if entry := pendingSignal.PendingOrganization.Assets[0]; entry.RequiredAction != "ownward_semantic_jobs" || entry.ID != out.Results[1].Result.Information.ID {
 		t.Fatalf("default pending entry wrong: %+v", entry)
 	}
 }

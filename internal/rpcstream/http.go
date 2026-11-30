@@ -74,7 +74,19 @@ func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskByte
 			return
 		}
 		if call != nil && call.check != nil {
-			if err = call.check(); err != nil {
+			for attempt := 0; attempt < 3; attempt++ {
+				err = call.check()
+				if err == nil {
+					break
+				}
+				if call.serverRetry == nil || !RepeatableReadTool(call.Tool) {
+					break
+				}
+				if rErr := call.serverRetry(projected.Context()); rErr != nil {
+					break
+				}
+			}
+			if err != nil {
 				http.Error(w, "交付前权限或来源已变化", http.StatusConflict)
 				return
 			}
@@ -85,6 +97,11 @@ func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskByte
 			}
 			for _, v := range values {
 				w.Header().Add(k, v)
+			}
+		}
+		if call != nil {
+			if tok := call.DeliveryToken(); tok != "" {
+				w.Header().Set(DeliveryBasisHeader, tok)
 			}
 		}
 		if call == nil || capture.status != 200 {

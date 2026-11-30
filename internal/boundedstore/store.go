@@ -68,7 +68,7 @@ type Store struct {
 	draining               bool
 	maintenanceMu          sync.Mutex
 	maintenanceBatch       writeGate
-	workAdmission          writeGate
+	workAdmission          workGate
 	copyMu                 sync.Mutex
 	copyFrozen             bool
 	rebuildPauseOwner      string

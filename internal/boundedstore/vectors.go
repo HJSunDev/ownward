@@ -113,7 +113,14 @@ func (s *Store) boundDelta(ctx context.Context) error {
 func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int, error) {
 	s.vectorMu.Lock()
 	defer s.vectorMu.Unlock()
-	release, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 3*resourcebudget.MiB, false)
+	budget := resourcebudget.FromContext(ctx, s.budget)
+	var release func()
+	var err error
+	if classOf(ctx) == maintenanceWork && ctx.Value(foregroundKey{}) != s {
+		release, err = budget.AcquireBackground(ctx, 3*resourcebudget.MiB)
+	} else {
+		release, err = budget.Acquire(ctx, 3*resourcebudget.MiB, false)
+	}
 	if err != nil {
 		return 0, err
 	}

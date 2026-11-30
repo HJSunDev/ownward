@@ -62,8 +62,15 @@ func rebuildWriteOwnerOf(ctx context.Context) string {
 	return ""
 }
 
+func (s *Store) InRebuildBarrier(ctx context.Context) bool {
+	return rebuildWriteOwnerOf(ctx) != ""
+}
+
+const maxParallelOrdinaryWork = 4
+
 // BeginForeground orders whole workspaces before their memory reservations.
-// A pending maintenance batch gets a turn when the active product call ends.
+// Up to maxParallelOrdinaryWork foreground calls execute concurrently while
+// yielding cleanly to control operations and exclusive maintenance barriers.
 func (s *Store) BeginForeground(ctx context.Context) (context.Context, func(), error) {
 	if ctx.Value(foregroundKey{}) == s {
 		return ctx, func() {}, nil
@@ -72,11 +79,11 @@ func (s *Store) BeginForeground(ctx context.Context) (context.Context, func(), e
 		return nil, nil, e
 	}
 	var once sync.Once
-	return context.WithValue(ctx, foregroundKey{}, s), func() { once.Do(s.workAdmission.Unlock) }, nil
+	return context.WithValue(ctx, foregroundKey{}, s), func() { once.Do(func() { s.workAdmission.release(ordinaryWork) }) }, nil
 }
 
 // BeginRebuildBarrier acquires the outermost workAdmission gate FIRST (letting
-// any in-flight foreground operation finish cleanly), then pauses ordinary
+// any in-flight foreground operations finish cleanly), then pauses ordinary
 // direct store writes while admitting controlWork unconditionally and allowing
 // the barrier owner's tagged catch-up writes without self-deadlock.
 func (s *Store) BeginRebuildBarrier(ctx context.Context, ownerID string) (context.Context, func(), error) {
@@ -108,7 +115,7 @@ func (s *Store) BeginRebuildBarrier(ctx context.Context, ownerID string) (contex
 			}
 			s.readerMu.Unlock()
 			cancel()
-			s.workAdmission.Unlock()
+			s.workAdmission.release(maintenanceWork)
 		})
 	}
 	return barrierCtx, release, nil
@@ -132,6 +139,87 @@ func classOf(ctx context.Context) workClass {
 	}
 	return ordinaryWork
 }
+
+// workGate admits up to maxParallelOrdinaryWork concurrent ordinary workspaces
+// while keeping controlWork and maintenanceWork exclusive and starvation-free.
+type workGate struct {
+	mu              sync.Mutex
+	activeOrdinary  int
+	activeExclusive bool
+	waiting         [3]int
+	last            workClass
+	changed         chan struct{}
+}
+
+func (g *workGate) acquire(ctx context.Context, class workClass) error {
+	g.mu.Lock()
+	if g.changed == nil {
+		g.changed = make(chan struct{})
+	}
+	g.waiting[class]++
+	defer func() { g.waiting[class]--; g.mu.Unlock() }()
+	for {
+		if err := ctx.Err(); err != nil {
+			g.signal()
+			return err
+		}
+		var allowed bool
+		switch class {
+		case controlWork:
+			allowed = !g.activeExclusive && g.activeOrdinary == 0
+		case maintenanceWork:
+			allowed = !g.activeExclusive && g.activeOrdinary == 0 && g.waiting[controlWork] == 0 && !(g.waiting[ordinaryWork] > 0 && g.last == maintenanceWork)
+		default:
+			allowed = !g.activeExclusive && g.activeOrdinary < maxParallelOrdinaryWork && g.waiting[controlWork] == 0
+			if allowed && g.waiting[maintenanceWork] > 0 && g.last != maintenanceWork {
+				// Yield once to waiting maintenance rather than letting an infinite stream of
+				// overlapping ordinary calls starve maintenance or rebuild barriers.
+				allowed = false
+			}
+		}
+		if allowed {
+			if class == ordinaryWork {
+				g.activeOrdinary++
+				g.last = ordinaryWork
+			} else {
+				g.activeExclusive = true
+				if class == maintenanceWork {
+					g.last = maintenanceWork
+				}
+			}
+			return nil
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		g.mu.Lock()
+	}
+}
+
+func (g *workGate) signal() {
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = make(chan struct{})
+	}
+}
+
+func (g *workGate) release(class workClass) {
+	g.mu.Lock()
+	if class == ordinaryWork {
+		if g.activeOrdinary > 0 {
+			g.activeOrdinary--
+		}
+	} else {
+		g.activeExclusive = false
+	}
+	g.signal()
+	g.mu.Unlock()
+}
+
+func (g *workGate) Unlock() { g.release(controlWork) }
 
 // Controls take the next transaction; maintenance and ordinary writers alternate
 // when both are waiting. No waiter holds a database transaction.

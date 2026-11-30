@@ -28,12 +28,13 @@ type RulesOutput struct {
 }
 
 type CreateInput struct {
-	OrganizationMode string                    `json:"organization_mode,omitempty" jsonschema:"协商支持 deferred-v1 的宿主可延后组织准备；省略保持原行为"`
-	Relations        []domain.ExplicitRelation `json:"explicit_relations,omitempty" jsonschema:"明确说明以 qualifies 绑定原资料，selector 以唯一原文定位说明。"`
-	Content          string                    `json:"content" jsonschema:"属于用户且可长期复用的完整信息"`
-	Kind             string                    `json:"kind,omitempty" jsonschema:"兼容既有资产的可选字段；通常省略，不参与自主语义组织"`
-	Contexts         []domain.Context          `json:"contexts,omitempty" jsonschema:"仅在信息含义或适用性依赖场景时提供"`
-	Source           domain.Source             `json:"source,omitempty" jsonschema:"信息来源"`
+	ClientOperationID string                    `json:"client_operation_id,omitempty" jsonschema:"可选显式跨进程写幂等标识；重发同一标识与相同参数将精确重放原回执，同键异参将被拒绝"`
+	OrganizationMode  string                    `json:"organization_mode,omitempty" jsonschema:"兼容保留的历史可选字段；当前写入统一执行瞬时确定性落盘并异步处理向量与语义组织"`
+	Relations         []domain.ExplicitRelation `json:"explicit_relations,omitempty" jsonschema:"明确说明以 qualifies 绑定原资料，selector 以唯一原文定位说明。"`
+	Content           string                    `json:"content" jsonschema:"属于用户且可长期复用的完整信息"`
+	Kind              string                    `json:"kind,omitempty" jsonschema:"兼容既有资产的可选字段；通常省略，不参与自主语义组织"`
+	Contexts          []domain.Context          `json:"contexts,omitempty" jsonschema:"仅在信息含义或适用性依赖场景时提供"`
+	Source            domain.Source             `json:"source,omitempty" jsonschema:"信息来源"`
 }
 
 type CreateOutput struct {
@@ -41,7 +42,8 @@ type CreateOutput struct {
 }
 
 type CreateBatchInput struct {
-	Items []CreateInput `json:"items" jsonschema:"一到二十条彼此独立的完整信息"`
+	ClientOperationID string        `json:"client_operation_id,omitempty" jsonschema:"可选显式跨进程批量写幂等标识；重发同一标识与相同参数将精确重放原回执，同键异参将被拒绝"`
+	Items             []CreateInput `json:"items" jsonschema:"一到二十条彼此独立的完整信息"`
 }
 
 type CreateBatchOutput struct {
@@ -87,15 +89,16 @@ type StatusOutput struct {
 }
 
 type UpdateInput struct {
-	OrganizationMode string                     `json:"organization_mode,omitempty" jsonschema:"协商支持 deferred-v1 的宿主可延后组织准备；省略保持原行为"`
-	Relations        *[]domain.ExplicitRelation `json:"explicit_relations,omitempty" jsonschema:"完整明确关系列表；同资料附加说明以 qualifies 指向自身并提供 selector。"`
-	ID               string                     `json:"id" jsonschema:"稳定的信息标识"`
-	ExpectedRevision uint64                     `json:"expected_revision" jsonschema:"调用方最后读取到的版本，用于避免覆盖并发更新"`
-	KeepOriginal     bool                       `json:"keep_original,omitempty" jsonschema:"设为 true 时将更新前版本留存至原件表供追溯；默认 false"`
-	Content          *string                    `json:"content,omitempty" jsonschema:"更新后的完整信息内容"`
-	Kind             *string                    `json:"kind,omitempty" jsonschema:"兼容既有资产的可选字段；通常省略，不参与自主语义组织"`
-	Contexts         *[]domain.Context          `json:"contexts,omitempty" jsonschema:"更新后的完整场景集合；空数组表示清除场景"`
-	Source           *domain.Source             `json:"source,omitempty" jsonschema:"更新后的来源"`
+	ClientOperationID string                     `json:"client_operation_id,omitempty" jsonschema:"可选显式跨进程写幂等标识；重发同一标识与相同参数将精确重放原回执，同键异参将被拒绝"`
+	OrganizationMode  string                     `json:"organization_mode,omitempty" jsonschema:"兼容保留的历史可选字段；当前写入统一执行瞬时确定性落盘并异步处理向量与语义组织"`
+	Relations         *[]domain.ExplicitRelation `json:"explicit_relations,omitempty" jsonschema:"完整明确关系列表；同资料附加说明以 qualifies 指向自身并提供 selector。"`
+	ID                string                     `json:"id" jsonschema:"稳定的信息标识"`
+	ExpectedRevision  uint64                     `json:"expected_revision" jsonschema:"调用方最后读取到的版本，用于避免覆盖并发更新"`
+	KeepOriginal      bool                       `json:"keep_original,omitempty" jsonschema:"设为 true 时将更新前版本留存至原件表供追溯；默认 false"`
+	Content           *string                    `json:"content,omitempty" jsonschema:"更新后的完整信息内容"`
+	Kind              *string                    `json:"kind,omitempty" jsonschema:"兼容既有资产的可选字段；通常省略，不参与自主语义组织"`
+	Contexts          *[]domain.Context          `json:"contexts,omitempty" jsonschema:"更新后的完整场景集合；空数组表示清除场景"`
+	Source            *domain.Source             `json:"source,omitempty" jsonschema:"更新后的来源"`
 }
 
 type ForgetRequestInput struct {
@@ -119,27 +122,13 @@ type SearchInput struct {
 	Query              string           `json:"query" jsonschema:"当前检索目标；复杂问题应随累计证据调整查询"`
 	Contexts           []domain.Context `json:"contexts,omitempty" jsonschema:"当前目的要求满足的场景约束"`
 	Limit              int              `json:"limit,omitempty" jsonschema:"返回数量，一到一百；默认十"`
+	Cursor             string           `json:"cursor,omitempty" jsonschema:"上一页返回的 next_cursor 快照与排序模式绑定游标；若快照或向量模式已变化则报错，须从首包重新检索"`
 	OrganizationOffset int              `json:"organization_offset,omitempty" jsonschema:"待组织资产枚举的偏移；结果附带查询相关的未组织资产，按确定性相关性排序，可用于分页"`
 }
 
-type PendingOrganizationAsset struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind,omitempty"`
-	Revision       uint64 `json:"revision"`
-	Excerpt        string `json:"excerpt,omitempty"`
-	Status         string `json:"status"`
-	RequiredAction string `json:"required_action"`
-}
-
-type PendingOrganization struct {
-	Total  int                        `json:"total"`
-	Assets []PendingOrganizationAsset `json:"assets"`
-}
-
-type SearchOutput struct {
-	Results             []contract.SearchResult `json:"results"`
-	PendingOrganization *PendingOrganization    `json:"pending_organization,omitempty"`
-}
+type PendingOrganizationAsset = contract.PendingOrganizationAsset
+type PendingOrganization = contract.PendingOrganization
+type SearchOutput = contract.SearchPage
 
 type NavigateInput struct {
 	StartIDs      []string `json:"start_ids" jsonschema:"检索取得的稳定资产标识；有 continuation 时将其单独放入数组接续导航，组织变化后从资产重新开始"`
@@ -178,6 +167,26 @@ type SemanticSubmitBatchOutput struct {
 	Results []contract.SemanticSubmissionResult `json:"results"`
 }
 
+const (
+	DescRules               = "只读获取 Ownward 当前协作规则（ownward.product-rules/v5），说明信息沉淀范围、单轮可核验直取与多步主动探索规范、跨来源 qualifies 更正核验、按需语义组织及不可逆遗忘提议流程。首次接入或不确定操作边界时调用。"
+	DescStatus              = "按稳定信息标识只读查询当前派生组织与本地向量处理状态（pending、ready、uncertain 或 not_enabled）及建议接续动作（如 ownward_semantic_jobs），用于核对长信息语义抽取与向量索引是否已完成，全程零数据库写入。"
+	DescCheck               = "在跨轮次接续或重新引用旧材料前，批量只读核对此前从 ownward_read、ownward_evidence_read 或 ownward_search（usable_directly=true）取得的 basis 是否仍然当前有效；变化须重读来源与更正说明。"
+	DescCreate              = "创建属于用户且可长期复用的完整信息并立即确定性落盘（词法检索 0ms 立即可查，向量与语义组织异步接续）。附加更正说明时用 explicit_relations(qualifies)；需要跨进程重试幂等时传入唯一 client_operation_id。"
+	DescCreateBatch         = "一次确定性提交一到二十条彼此独立的长期信息并立即完成词法倒排落盘（0ms 词法立即可查，本地向量与长文语义组织在后台或按需接续）。每条结果在回执中独立返回，调用方须检查并处理单条失败项；跨进程重试幂等可传入顶层 client_operation_id。"
+	DescRead                = "按稳定标识只读获取当前权威信息全文、关联更正说明（clarifications）及可经 ownward_check 复核的 basis；original 字段提示是否存在留存历史原件，设 include_original=true 可一并读取历史原件全文与来源证据。"
+	DescSearch              = "混合词法、本地向量与关系图只读检索相关信息（整包严格受 48000 字符上限约束，incomplete=true 时传 cursor=next_cursor 续页）。仅 usable_directly=true 的短小无外部更正命中可单轮直接作为原文依据使用；usable_directly=false 须进步读取核验。"
+	DescNavigate            = "从已知稳定资产标识出发沿显式与有据语义关系只读遍历关联节点与证据边（全路径零 SQLite 写入）；incomplete=true 时将返回的无状态签名游标 nav3: continuation 单独放入 start_ids 接续翻页，库纪元变化失效后请从原资产重新导航。"
+	DescEvidenceSearch      = "在已命中的单条长信息内部，按当前具体问题只读定位最相关的原文区间证据引用（每次返回一到八条细粒度引用，不拆分子资产、全程零数据库写入）。返回的证据标识仅作区间定位线索，实际采信内容前须调用 ownward_evidence_read 读取原文并核对更正说明。"
+	DescEvidenceRead        = "按证据引用标识只读读取经哈希与区间校验的长信息原文片段、前置上下文、关联更正说明及区间 basis；original 字段提示留存原件版本，需核对历史原件全文时用 source_id 调用 ownward_read(include_original=true)。"
+	DescSemanticJobs        = "供可选语义执行器管理长资料组织待办租约：支持 claim 按序或定向领取唯一 300 秒执行凭据、renew 活跃续期、release 主动释放及 wait 有界等待新待办；执行凭据仅协调并发组织归属与幂等重放，绝不授予删除或额外控制权限。"
+	DescSemanticWork        = "以独立语义组织角色取得待分析的目标资产全文与有界候选上下文（已有有效工作快照且候选未变时走免写锁快路径，缺快照时幂等准备落盘；同时支持持执行租约调用与未领取按需调用）。分析仅能依据所给原文，外部补充引用须在 input_assets 携带读取 basis。"
+	DescSemanticSubmit      = "提交单条带能力来源、原文证据与不确定性的语义分析候选（支持持执行凭据或未领取按需提交）。内核严格复核资产修订、来源更正纪元（source_epoch）与证据锚点后决定发布；能可靠概括资产但无可靠跨资产关系时，须提交 complete 与空关系数组。"
+	DescSemanticSubmitBatch = "一次提交一到二十条语义分析候选以降低批量沉淀与恢复开销。每条提交均由内核独立复核修订号、来源更正纪元（source_epoch）与证据锚点并返回状态；单条失败不阻断有效项，调用方仅针对失败项修正重提，无可靠跨资产关系时提交 complete 与空关系。"
+	DescUpdate              = "按稳定标识与 expected_revision 条件更新既有信息（保留稳定 ID，防止覆盖并发修改；设 keep_original=true 可留存更新前原件）。局部纠错或内容修订一律使用本工具，不要误用遗忘提议；支持可选 client_operation_id。"
+	DescForgetRequest       = "登记一到六十四项整条资产的永久遗忘提议（纯提议零删除权，局部改写须用 ownward_update）。首次或未决提议返回服务端权威原文预览与终端指令，仅人类在真实终端运行 ownward forget --approve 输入核验码后才执行擦除。"
+	DescForgetStatus        = "按遗忘提议操作标识只读查询服务端真实进展与回执状态（awaiting_owner_confirmation 待终端确认、declined 已拒绝、stopping/cleaning 后台擦除中、completed 已彻底擦除），全程零数据库写入。"
+)
+
 func New(service contract.ProductCapability, version string) *Server {
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: "ownward", Version: version},
@@ -186,80 +195,84 @@ func New(service contract.ProductCapability, version string) *Server {
 	value := &Server{service: service, server: server}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_forget_request",
-		Description: "登记整项资产永久遗忘提议（不执行任何删除，局部改写须用 ownward_update）。返回服务端权威原文预览与终端确认指引；仅人类在真实终端运行 ownward forget --approve 输入核验码后才会执行擦除。",
-		Annotations: closedWorldAnnotations(false, false, true),
+		Description: DescForgetRequest,
+		Annotations: ClosedWorldAnnotations(false, false, true),
 	}, value.forgetRequest)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_forget_status",
-		Description: "按遗忘操作标识只读查询当前状态（awaiting_owner_confirmation、declined、cleaning 或 completed）。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescForgetStatus,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.forgetStatus)
-	mcp.AddTool(server, &mcp.Tool{Name: "ownward_check", Description: "重新使用旧材料前批量核对实际取得的 basis。变化则重新读取来源及相关说明；未变仅证明来源状态，不能证明当前适用性或信息完整。", Annotations: closedWorldAnnotations(true, false, true)}, value.check)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ownward_check",
+		Description: DescCheck,
+		Annotations: ClosedWorldAnnotations(true, false, true),
+	}, value.check)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_rules",
-		Description: "读取 Ownward 的信息范围、使用、维护和主动补充规则。首次使用或不确定是否应保存、如何检索时调用。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescRules,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.rules)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_create",
-		Description: "创建属于用户且可长期复用的信息。体系负责组织结构，调用方不得为了保存信息而自行设计目录或关系图；保存成功后可继续其他工作；organization.required_action 由宿主在可用工作时机接续。",
-		Annotations: closedWorldAnnotations(false, false, false),
+		Description: DescCreate,
+		Annotations: ClosedWorldAnnotations(false, false, false),
 	}, value.create)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_create_batch",
-		Description: "一次创建一批彼此独立的信息，复用同一向量处理批次以降低批量沉淀成本。每条结果独立返回，失败项不得被静默忽略。",
-		Annotations: closedWorldAnnotations(false, false, false),
+		Description: DescCreateBatch,
+		Annotations: ClosedWorldAnnotations(false, false, false),
 	}, value.createBatch)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_read",
-		Description: "按稳定标识读取当前信息；original 提示留存原件，include_original 可按需取得原件正文与来源。basis 仅代表当前信息，原件是历史证据。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescRead,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.read)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_evidence_search",
-		Description: "在已经命中的一项长信息内按当前问题即时定位可追溯原文区间；不创建子资产或持久化分段。返回引用须用 ownward_evidence_read 读取。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescEvidenceSearch,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.evidenceSearch)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_evidence_read",
-		Description: "按证据引用读取当前原文区间，来源、版本、区间及内容均经校验。original 提示留存原件；核对原件时用 source_id 调 ownward_read 并设 include_original=true。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescEvidenceRead,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.evidenceRead)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_status",
-		Description: "读取一项信息当前的组织状态，判断语义或向量处理是否仍待完成、已完成或明确不确定。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescStatus,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.status)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_update",
-		Description: "更新现有个人信息并保留稳定标识；必须提供最后读取到的版本，避免覆盖并发变化；保存成功后可继续其他工作；organization.required_action 由宿主在可用工作时机接续。",
-		Annotations: closedWorldAnnotations(false, true, false),
+		Description: DescUpdate,
+		Annotations: ClosedWorldAnnotations(false, true, false),
 	}, value.update)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_search",
-		Description: "检索与当前目的相关的低成本线索。简单检索可以一次完成；复杂检索应依据累计证据继续调整查询或沿关系扩展，再按需读取完整内容。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescSearch,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.search)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_navigate",
-		Description: "从已有信息沿有据关系取得原文入口与条件；未穷尽时将 continuation 作为唯一导航起点接续。来源变化时从资产重新开始。",
-		Annotations: closedWorldAnnotations(true, false, true),
+		Description: DescNavigate,
+		Annotations: ClosedWorldAnnotations(true, false, true),
 	}, value.navigate)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_semantic_work",
-		Description: "以独立的语义能力角色取得待理解的有界工作。只分析工作中的资产和各自候选上下文，不使用当前任务意图，也不直接修改资产或关系图；关系涉及本项资产；引用工作候选之外另行读取的补充资料时，用 input_assets 一并携带身份、版本与读取取得的 basis。",
-		Annotations: closedWorldAnnotations(false, false, true),
+		Description: DescSemanticWork,
+		Annotations: ClosedWorldAnnotations(false, false, true),
 	}, value.semanticWork)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_semantic_submit",
-		Description: "提交带能力来源、依据、置信度和不确定性的语义候选。Ownward 内核校验工作版本、证据与结构后决定如何进入派生组织状态；能可靠概括资产但没有可靠关系时提交 complete 和空关系，只有无法可靠理解资产基本含义时才提交 uncertain。",
-		Annotations: closedWorldAnnotations(false, false, true),
+		Description: DescSemanticSubmit,
+		Annotations: ClosedWorldAnnotations(false, false, true),
 		InputSchema: semanticInputSchema[SemanticSubmitInput](),
 	}, value.semanticSubmit)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ownward_semantic_submit_batch",
-		Description: "一次提交一批彼此独立的语义候选，减少批量沉淀和重建中的交互成本。每条结果独立校验并返回；失败项不会阻断有效项，调用方必须仅纠正并重试失败项，不得静默忽略。没有可靠关系不代表资产含义不确定，应提交 complete 和空关系。",
-		Annotations: closedWorldAnnotations(false, false, true),
+		Description: DescSemanticSubmitBatch,
+		Annotations: ClosedWorldAnnotations(false, false, true),
 		InputSchema: semanticInputSchema[SemanticSubmitBatchInput](),
 	}, value.semanticSubmitBatch)
 	return value
@@ -329,7 +342,7 @@ func stringEnum(values []string) []any {
 	return result
 }
 
-func closedWorldAnnotations(readOnly, destructive, idempotent bool) *mcp.ToolAnnotations {
+func ClosedWorldAnnotations(readOnly, destructive, idempotent bool) *mcp.ToolAnnotations {
 	openWorld := false
 	return &mcp.ToolAnnotations{
 		ReadOnlyHint:    readOnly,
@@ -378,6 +391,14 @@ func (s *Server) createBatch(ctx context.Context, _ *mcp.CallToolRequest, input 
 		}
 		items[index] = value
 	}
+	if input.ClientOperationID != "" {
+		if op, ok := contract.Operation(ctx); ok && op.ID != "" && op.ID != input.ClientOperationID {
+			return nil, CreateBatchOutput{}, fmt.Errorf("client_operation_id 与传输操作身份不一致")
+		} else if !ok || op.ID == "" {
+			op.ID = input.ClientOperationID
+			ctx = contract.WithOperation(ctx, op)
+		}
+	}
 	results, err := s.service.CreateBatch(ctx, items)
 	if err != nil {
 		return nil, CreateBatchOutput{}, err
@@ -394,7 +415,7 @@ func coreCreateInput(input CreateInput) (contract.CreateInput, error) {
 		}
 		kind = parsed
 	}
-	return contract.CreateInput{OrganizationMode: input.OrganizationMode, Kind: kind, Content: input.Content, Contexts: input.Contexts, Relations: input.Relations, Source: input.Source}, nil
+	return contract.CreateInput{ClientOperationID: input.ClientOperationID, OrganizationMode: input.OrganizationMode, Kind: kind, Content: input.Content, Contexts: input.Contexts, Relations: input.Relations, Source: input.Source}, nil
 }
 
 func (s *Server) read(ctx context.Context, _ *mcp.CallToolRequest, input ReadInput) (*mcp.CallToolResult, ReadOutput, error) {
@@ -446,14 +467,15 @@ func (s *Server) status(ctx context.Context, _ *mcp.CallToolRequest, input Statu
 
 func (s *Server) update(ctx context.Context, _ *mcp.CallToolRequest, input UpdateInput) (*mcp.CallToolResult, UpdateOutput, error) {
 	update := contract.UpdateInput{
-		OrganizationMode: input.OrganizationMode,
-		Relations:        input.Relations,
-		ID:               input.ID,
-		ExpectedRevision: input.ExpectedRevision,
-		KeepOriginal:     input.KeepOriginal,
-		Content:          input.Content,
-		Contexts:         input.Contexts,
-		Source:           input.Source,
+		ClientOperationID: input.ClientOperationID,
+		OrganizationMode:  input.OrganizationMode,
+		Relations:         input.Relations,
+		ID:                input.ID,
+		ExpectedRevision:  input.ExpectedRevision,
+		KeepOriginal:      input.KeepOriginal,
+		Content:           input.Content,
+		Contexts:          input.Contexts,
+		Source:            input.Source,
 	}
 	if input.Kind != nil {
 		kind, err := domain.ParseKind(*input.Kind)
@@ -494,7 +516,21 @@ func (s *Server) forgetStatus(ctx context.Context, _ *mcp.CallToolRequest, input
 }
 
 func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest, input SearchInput) (*mcp.CallToolResult, SearchOutput, error) {
-	values, err := s.service.Search(ctx, contract.SearchInput{Query: input.Query, Contexts: input.Contexts, Limit: input.Limit})
+	in := contract.SearchInput{
+		Query:              input.Query,
+		Contexts:           input.Contexts,
+		Limit:              input.Limit,
+		Cursor:             input.Cursor,
+		OrganizationOffset: input.OrganizationOffset,
+	}
+	if paged, ok := s.service.(contract.SearchPageCapability); ok {
+		page, err := paged.SearchPage(ctx, in)
+		if err != nil {
+			return nil, SearchOutput{}, err
+		}
+		return nil, page, nil
+	}
+	values, err := s.service.Search(ctx, in)
 	if err != nil {
 		return nil, SearchOutput{}, err
 	}

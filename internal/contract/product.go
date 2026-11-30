@@ -2,11 +2,14 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
+
+var ErrSearchSnapshotChanged = errors.New("检索快照或排序模式已变化，请从首包重新检索")
 
 // OrganizationState is the stable product-level view of derived organization.
 // It deliberately exposes neither the derived store nor a kernel implementation.
@@ -30,42 +33,79 @@ type MutationBatchResult struct {
 }
 
 type CreateInput struct {
-	OrganizationMode string
-	Kind             domain.InformationKind
-	Content          string
-	Contexts         []domain.Context
-	Relations        []domain.ExplicitRelation
-	Source           domain.Source
+	ClientOperationID string
+	OrganizationMode  string
+	Kind              domain.InformationKind
+	Content           string
+	Contexts          []domain.Context
+	Relations         []domain.ExplicitRelation
+	Source            domain.Source
 }
 
 type UpdateInput struct {
-	OrganizationMode string
-	ID               string
-	ExpectedRevision uint64
-	KeepOriginal     bool
-	Kind             *domain.InformationKind
-	Content          *string
-	Contexts         *[]domain.Context
-	Relations        *[]domain.ExplicitRelation
-	Source           *domain.Source
+	ClientOperationID string
+	OrganizationMode  string
+	ID                string
+	ExpectedRevision  uint64
+	KeepOriginal      bool
+	Kind              *domain.InformationKind
+	Content           *string
+	Contexts          *[]domain.Context
+	Relations         *[]domain.ExplicitRelation
+	Source            *domain.Source
 }
 
 type SearchInput struct {
 	Query                    string
 	Contexts                 []domain.Context
 	Limit                    int
+	Cursor                   string
+	OrganizationOffset       int
 	DisableRelationExpansion bool
 }
 
 type SearchResult struct {
-	Relations []RelationEvidence         `json:"relations,omitempty"`
-	ID        string                     `json:"id"`
-	Kind      domain.InformationKind     `json:"kind"`
-	Summary   string                     `json:"summary"`
-	Evidence  []domain.EvidenceReference `json:"evidence,omitempty"`
-	Contexts  []domain.Context           `json:"contexts,omitempty"`
-	Score     float64                    `json:"score"`
-	Signals   []string                   `json:"signals"`
+	Relations                []RelationEvidence         `json:"relations,omitempty"`
+	ID                       string                     `json:"id"`
+	Kind                     domain.InformationKind     `json:"kind,omitempty"`
+	Revision                 uint64                     `json:"revision,omitempty"`
+	UsableDirectly           bool                       `json:"usable_directly"`
+	Content                  string                     `json:"content,omitempty"`
+	Basis                    string                     `json:"basis,omitempty"`
+	Clarifications           []Clarification            `json:"clarifications,omitempty"`
+	HasUnshownClarifications bool                       `json:"has_unshown_clarifications,omitempty"`
+	Summary                  string                     `json:"summary,omitempty"`
+	Evidence                 []domain.EvidenceReference `json:"evidence,omitempty"`
+	Contexts                 []domain.Context           `json:"contexts,omitempty"`
+	Score                    float64                    `json:"score"`
+	Signals                  []string                   `json:"signals"`
+}
+
+type PendingOrganizationAsset struct {
+	ID             string `json:"id"`
+	Kind           string `json:"kind,omitempty"`
+	Revision       uint64 `json:"revision"`
+	Excerpt        string `json:"excerpt,omitempty"`
+	Status         string `json:"status"`
+	RequiredAction string `json:"required_action"`
+}
+
+type PendingOrganization struct {
+	Total  int                        `json:"total"`
+	Assets []PendingOrganizationAsset `json:"assets"`
+}
+
+type SearchPage struct {
+	Results             []SearchResult       `json:"results"`
+	VectorDegraded      bool                 `json:"vector_degraded"`
+	Incomplete          bool                 `json:"incomplete,omitempty"`
+	ReturnedCount       int                  `json:"returned_count,omitempty"`
+	NextCursor          string               `json:"next_cursor,omitempty"`
+	PendingOrganization *PendingOrganization `json:"pending_organization,omitempty"`
+}
+
+type SearchPageCapability interface {
+	SearchPage(context.Context, SearchInput) (SearchPage, error)
 }
 
 type EvidenceSearchInput struct {

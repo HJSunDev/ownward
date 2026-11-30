@@ -69,26 +69,35 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 	if prepared, ok := shortEmbedding(ctx, id); ok && prepared.revision == m.Revision {
 		vector = prepared.vector
 		embeddingError = prepared.failure
-	} else if m.ContentBytes <= semanticEmbeddingChunkBytes {
-		r, e := s.Store.OpenContent(ctx, id, m.Revision)
-		if e != nil {
-			return current, e
+	} else if e == nil && current.WorkID == "" && m.ContentBytes <= semanticEmbeddingChunkBytes {
+		if hdr, hErr := s.Store.RecordHeader(ctx, current); hErr == nil && !hdr.HasSemanticResult() {
+			if existingVec, vErr := s.Store.RawEmbedding(ctx, current); vErr == nil && len(existingVec) > 0 {
+				vector = existingVec
+			}
 		}
-		data, e := io.ReadAll(r)
-		r.Close()
-		if e != nil {
-			return current, e
-		}
-		values, e := s.Embedder.EmbedDocuments(ctx, []string{string(data)})
-		if e != nil {
-			embeddingError = e.Error()
-		} else if len(values) == 1 {
-			vector = values[0]
+	}
+	if len(vector) == 0 && embeddingError == "" {
+		if m.ContentBytes <= semanticEmbeddingChunkBytes {
+			r, e := s.Store.OpenContent(ctx, id, m.Revision)
+			if e != nil {
+				return current, e
+			}
+			data, e := io.ReadAll(r)
+			r.Close()
+			if e != nil {
+				return current, e
+			}
+			values, e := s.Embedder.EmbedDocuments(ctx, []string{string(data)})
+			if e != nil {
+				embeddingError = e.Error()
+			} else if len(values) == 1 {
+				vector = values[0]
+			} else {
+				embeddingError = "本地向量能力返回数量无效"
+			}
 		} else {
-			embeddingError = "本地向量能力返回数量无效"
+			embeddingError = "长信息等待语义结果生成检索表示"
 		}
-	} else {
-		embeddingError = "长信息等待语义结果生成检索表示"
 	}
 	refs := make([]semantics.CandidateReference, 0, 12)
 	var targetSourceEpoch uint64
@@ -263,20 +272,62 @@ func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.
 			return nil, e
 		}
 	}
-	ctx = s.prepareShortEmbeddings(ctx, ids)
+	// Fast read-only path: when an asset already has a current organization
+	// snapshot (either pending SemanticWorkReference or completed semantic result),
+	// inspect via Store.view without taking write locks unless missing work or
+	// missing post-submission vectors need preparation.
+	generation, _, genErr := s.Store.Generation(ctx)
+	var needShortEmbed []string
+	if genErr == nil {
+		for _, id := range ids {
+			cur, cErr := s.Store.CurrentOrganization(ctx, generation, id)
+			if cErr != nil || cur.WorkID == "" {
+				needShortEmbed = append(needShortEmbed, id)
+			}
+		}
+	} else {
+		needShortEmbed = ids
+	}
+	if len(needShortEmbed) > 0 {
+		ctx = s.prepareShortEmbeddings(ctx, needShortEmbed)
+	}
 	var works []boundedstore.OrganizationVersion
 	for _, id := range ids {
-		v, e := s.prepareStreamingWork(ctx, id)
-		if e != nil {
-			return nil, e
+		var v boundedstore.OrganizationVersion
+		var record derived.Record
+		fastOK := false
+		if genErr == nil {
+			if cur, cErr := s.Store.CurrentOrganization(ctx, generation, id); cErr == nil && cur.WorkID != "" {
+				if rec, rErr := s.Store.RecordHeader(ctx, cur); rErr == nil {
+					if rec.SemanticWorkReference == nil || s.Store.ReferencesCurrent(ctx, cur.Generation, rec.SemanticWorkReference.Candidates) == nil {
+						v = cur
+						record = rec
+						fastOK = true
+					}
+				}
+			}
 		}
-		record, e := s.Store.RecordHeader(ctx, v)
-		if e != nil {
-			return nil, e
-		}
-		if input.Lease != "" && record.HasSemanticResult() && record.Status == "pending" {
-			if e = s.resumeOrganizationVector(ctx, v, record); e != nil {
+		if !fastOK {
+			var e error
+			v, e = s.prepareStreamingWork(ctx, id)
+			if e != nil {
 				return nil, e
+			}
+			record, e = s.Store.RecordHeader(ctx, v)
+			if e != nil {
+				return nil, e
+			}
+		}
+		if record.HasSemanticResult() && record.Status == "pending" {
+			execCtx := boundedstore.EnsureOrganizationExecution(ctx, id)
+			if input.Lease != "" {
+				if e := s.resumeOrganizationVector(execCtx, v, record); e != nil {
+					return nil, e
+				}
+			} else if len(input.AssetIDs) > 0 {
+				// On-demand targeted call attempts vector completion without re-dispatching
+				// AI work; if local vectors are still temporarily unavailable, keep pending.
+				_ = s.resumeOrganizationVector(execCtx, v, record)
 			}
 			continue
 		}

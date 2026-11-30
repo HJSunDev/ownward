@@ -40,6 +40,9 @@ func (s *StreamingAssets) organizationJobsTool(ctx context.Context, request cont
 		out.Available = out.Claim != nil
 	case "renew", "release":
 		out.Claim, err = s.Store.ChangeOrganizationLease(ctx, input.AssetID, input.Lease, input.LeaseSeconds, input.Action == "release")
+		if err == nil && input.Action == "release" {
+			s.wakeShortVectors()
+		}
 	case "wait":
 		out.Available, err = s.Store.WaitOrganization(ctx, input.AssetID, input.WaitSeconds)
 	default:

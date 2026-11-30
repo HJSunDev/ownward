@@ -1,17 +1,59 @@
 package boundedstore
 
 import (
+	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 )
+
+const (
+	nav3Domain             = "nav-v3"
+	maxNav3CompressedBytes = 40 * 1024
+	maxNavStateJSONBytes   = 64 * 1024
+)
+
+func packNav3Payload(generation string, assetEpoch, derivedEpoch uint64, expiresUnix int64, compressed []byte) []byte {
+	genBytes := []byte(generation)
+	buf := make([]byte, 2+len(genBytes)+24+len(compressed))
+	binary.BigEndian.PutUint16(buf[0:2], uint16(len(genBytes)))
+	copy(buf[2:2+len(genBytes)], genBytes)
+	off := 2 + len(genBytes)
+	binary.BigEndian.PutUint64(buf[off:off+8], assetEpoch)
+	binary.BigEndian.PutUint64(buf[off+8:off+16], derivedEpoch)
+	binary.BigEndian.PutUint64(buf[off+16:off+24], uint64(expiresUnix))
+	copy(buf[off+24:], compressed)
+	return buf
+}
+
+func unpackNav3Payload(buf []byte) (generation string, assetEpoch, derivedEpoch uint64, expiresUnix int64, compressed []byte, ok bool) {
+	if len(buf) < 26 {
+		return "", 0, 0, 0, nil, false
+	}
+	genLen := int(binary.BigEndian.Uint16(buf[0:2]))
+	if genLen > 256 || len(buf) < 2+genLen+24 {
+		return "", 0, 0, 0, nil, false
+	}
+	generation = string(buf[2 : 2+genLen])
+	off := 2 + genLen
+	assetEpoch = binary.BigEndian.Uint64(buf[off : off+8])
+	derivedEpoch = binary.BigEndian.Uint64(buf[off+8 : off+16])
+	expiresUnix = int64(binary.BigEndian.Uint64(buf[off+16 : off+24]))
+	compressed = buf[off+24:]
+	return generation, assetEpoch, derivedEpoch, expiresUnix, compressed, len(compressed) > 0 && len(compressed) <= maxNav3CompressedBytes
+}
 
 type adjacencyPosition struct {
 	Direction int
@@ -87,7 +129,44 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 		if err = q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if len(start) == 1 && strings.HasPrefix(start[0], "nav2:") {
+		if len(start) == 1 && strings.HasPrefix(start[0], "nav3:") {
+			rawToken := strings.TrimPrefix(start[0], "nav3:")
+			if len(rawToken) == 0 || len(rawToken) > 60*1024 {
+				return errors.New("导航接续无效")
+			}
+			decoded, dErr := base64.RawURLEncoding.DecodeString(rawToken)
+			if dErr != nil || len(decoded) <= 32 {
+				return errors.New("导航接续无效")
+			}
+			payload, sig := decoded[:len(decoded)-32], decoded[len(decoded)-32:]
+			sysID, secret, _, sErr := readCursorSigningIdentity(ctx, q)
+			if sErr != nil {
+				return sErr
+			}
+			expectedSig, hErr := computeCursorHMAC(secret, nav3Domain, sysID, payload)
+			if hErr != nil {
+				return hErr
+			}
+			if subtle.ConstantTimeCompare(expectedSig[:], sig) != 1 {
+				return errors.New("导航接续无效")
+			}
+			tokGen, tokAssetEpoch, tokDerivedEpoch, tokExpires, compressed, ok := unpackNav3Payload(payload)
+			if !ok {
+				return errors.New("导航接续无效")
+			}
+			if tokGen != generation || tokAssetEpoch != assetEpoch || tokDerivedEpoch != derivedEpoch || tokExpires <= time.Now().Unix() {
+				return ErrNavigationExpired
+			}
+			fr := flate.NewReader(bytes.NewReader(compressed))
+			inflated, rErr := io.ReadAll(io.LimitReader(fr, maxNavStateJSONBytes+1))
+			_ = fr.Close()
+			if rErr != nil || len(inflated) == 0 || len(inflated) > maxNavStateJSONBytes {
+				return errors.New("导航接续无效")
+			}
+			if json.Unmarshal(inflated, &state) != nil || state.Depth < 1 || state.Depth > 5 || len(state.Queue) > 105 {
+				return errors.New("导航接续无效")
+			}
+		} else if len(start) == 1 && strings.HasPrefix(start[0], "nav2:") {
 			var data []byte
 			err = q.QueryRowContext(ctx, "SELECT state FROM navigation_cursors WHERE id=? AND principal=? AND generation=? AND asset_epoch=? AND derived_epoch=? AND expires>?", strings.TrimPrefix(start[0], "nav2:"), contract.AuthenticationDigest(ctx), generation, assetEpoch, derivedEpoch, time.Now().Unix()).Scan(&data)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -168,20 +247,37 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 			if e != nil {
 				return e
 			}
-			if len(data) > 65536 {
+			if len(data) > maxNavStateJSONBytes {
 				return errors.New("导航接续超过工作预算")
 			}
-			id, e := newID()
+			var compBuf bytes.Buffer
+			fw, e := flate.NewWriter(&compBuf, flate.DefaultCompression)
 			if e != nil {
 				return e
 			}
-			if e = s.write(context.WithValue(ctx, snapshotWriteKey{}, true), func(tx *sql.Tx) error {
-				_, e := tx.ExecContext(ctx, "INSERT INTO navigation_cursors VALUES(?,?,?,?,?,?,?)", id, contract.AuthenticationDigest(ctx), generation, assetEpoch, derivedEpoch, time.Now().Add(30*time.Minute).Unix(), data)
-				return e
-			}); e != nil {
+			if _, e = fw.Write(data); e != nil {
+				_ = fw.Close()
 				return e
 			}
-			page.Continuation = "nav2:" + id
+			if e = fw.Close(); e != nil {
+				return e
+			}
+			if compBuf.Len() > maxNav3CompressedBytes {
+				return errors.New("导航接续超过工作预算")
+			}
+			sysID, secret, _, e := readCursorSigningIdentity(ctx, q)
+			if e != nil {
+				return e
+			}
+			payload := packNav3Payload(generation, assetEpoch, derivedEpoch, time.Now().Add(30*time.Minute).Unix(), compBuf.Bytes())
+			sig, e := computeCursorHMAC(secret, nav3Domain, sysID, payload)
+			if e != nil {
+				return e
+			}
+			combined := make([]byte, len(payload)+32)
+			copy(combined, payload)
+			copy(combined[len(payload):], sig[:])
+			page.Continuation = "nav3:" + base64.RawURLEncoding.EncodeToString(combined)
 			page.Incomplete = true
 		}
 		return nil

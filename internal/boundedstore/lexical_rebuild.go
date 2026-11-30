@@ -1010,8 +1010,16 @@ func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.
 	return length, contexts, terms, spilled, nil
 }
 
+func (s *Store) acquireLexicalRebuildBudget(ctx context.Context, bytes int64) (func(), error) {
+	b := resourcebudget.FromContext(ctx, s.budget)
+	if rebuildWriteOwnerOf(ctx) != "" || ctx.Value(foregroundKey{}) == s {
+		return b.Acquire(ctx, bytes, false)
+	}
+	return b.AcquireBackground(ctx, bytes)
+}
+
 func (s *Store) computePayloadExpectedDigest(ctx context.Context, scratchDB *sql.DB, assetID, payloadID string) (lexicalExpectedDigest, error) {
-	release, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 512*1024, false)
+	release, err := s.acquireLexicalRebuildBudget(ctx, 512*1024)
 	if err != nil {
 		return lexicalExpectedDigest{}, err
 	}
@@ -1077,7 +1085,7 @@ func (s *Store) repairPayloadLexicalAtomic(ctx context.Context, scratchDB *sql.D
 	if err := s.CheckAccess(ctx); err != nil {
 		return err
 	}
-	release, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 512*1024, false)
+	release, err := s.acquireLexicalRebuildBudget(ctx, 512*1024)
 	if err != nil {
 		return err
 	}
@@ -1505,7 +1513,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 			if len(smallGroup) == 0 {
 				return nil
 			}
-			rel, aErr := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 1024*1024, false)
+			rel, aErr := s.acquireLexicalRebuildBudget(ctx, 1024*1024)
 			if aErr != nil {
 				return aErr
 			}
@@ -1787,7 +1795,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 	// Sequential scan of postings in primary key (term, payload) order — keeps up to
 	// 4,096 INTEGER PRIMARY KEY accumulators (~320 KiB within 512 KiB budget) in memory
 	// before spilling to pid_accum, eliminating per-batch secondary index updates.
-	postRelease, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 512*1024, false)
+	postRelease, err := s.acquireLexicalRebuildBudget(ctx, 512*1024)
 	if err != nil {
 		return err
 	}

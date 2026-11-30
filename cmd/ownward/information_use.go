@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/HJSunDev/ownward/internal/adapter/mcpserver"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -17,7 +18,11 @@ func organizeRequestID(principal, asset string) string {
 }
 
 func (h *hostConnector) addOrganizationDemand(proxy *mcp.Server, call func(ctx context.Context, request *mcp.CallToolRequest, name string, args any) (*mcp.CallToolResult, error)) {
-	mcp.AddTool(proxy, &mcp.Tool{Name: "ownward_organize", Description: "仅当当前需求依赖某份资料的完整组织时使用：领取该待办并把组织材料交回调用者，完成后用 ownward_semantic_submit 提交（凭据填入 execution_lease）。不唤醒后台、不等待模型完成；原文读取不需要此调用。"}, func(ctx context.Context, request *mcp.CallToolRequest, in struct {
+	mcp.AddTool(proxy, &mcp.Tool{
+		Name:        "ownward_organize",
+		Description: "仅当当前需求确需某份待办长资料的完整语义组织与图关系时使用：为该资产领取执行凭据并返回组织工作材料，分析完成后须用 ownward_semantic_submit 携带 execution_lease 提交结果；普通原文读取或词法检索无需调用本工具。",
+		Annotations: mcpserver.ClosedWorldAnnotations(false, false, false),
+	}, func(ctx context.Context, request *mcp.CallToolRequest, in struct {
 		ID string `json:"id"`
 	}) (*mcp.CallToolResult, map[string]any, error) {
 		if in.ID == "" || len(in.ID) > 256 {

@@ -16,21 +16,34 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const WarmQueryTimeout = 450 * time.Millisecond
+
+type embedTicket struct {
+	ready     chan struct{}
+	cancelled bool
+}
 
 type Managed struct {
 	bundle Bundle
 	client *http.Client
 
-	mu        sync.Mutex
-	requestMu sync.Mutex
-	command   *exec.Cmd
-	done      chan error
-	lifetime  io.Closer
-	port      int
-	closed    bool
-	logs      bytes.Buffer
+	mu               sync.Mutex
+	schedMu          sync.Mutex
+	busy             bool
+	fgWaiters        []*embedTicket
+	bgWaiters        []*embedTicket
+	warm             atomic.Bool
+	warmQueryTimeout time.Duration
+	command          *exec.Cmd
+	done             chan error
+	lifetime         io.Closer
+	port             int
+	closed           bool
+	logs             bytes.Buffer
 }
 
 func OpenManaged(root string) (*Managed, error) {
@@ -48,8 +61,9 @@ func OpenManagedBundle(bundle Bundle) (*Managed, error) {
 		return nil, errors.New("本地向量能力包尚未完成完整性校验")
 	}
 	return &Managed{
-		bundle: bundle,
-		client: &http.Client{Transport: &http.Transport{Proxy: nil}},
+		bundle:           bundle,
+		client:           &http.Client{Transport: &http.Transport{Proxy: nil}},
+		warmQueryTimeout: WarmQueryTimeout,
 	}, nil
 }
 
@@ -58,16 +72,132 @@ func (m *Managed) Space() Space {
 	return Space{ID: m.bundle.Manifest.Space.ID, Dimensions: m.bundle.Manifest.Space.Dimensions}
 }
 
+func (m *Managed) IsWarm() bool {
+	m.mu.Lock()
+	if m.closed || m.command == nil {
+		m.warm.Store(false)
+		m.mu.Unlock()
+		return false
+	}
+	select {
+	case exitErr := <-m.done:
+		m.warm.Store(false)
+		m.closeLifetimeLocked()
+		m.command = nil
+		m.done = nil
+		if exitErr != nil {
+			m.logs.WriteString("; previous exit: " + exitErr.Error())
+		}
+		m.mu.Unlock()
+		return false
+	default:
+	}
+	m.mu.Unlock()
+	return m.warm.Load()
+}
+
+func (m *Managed) withQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !m.IsWarm() {
+		return ctx, func() {}
+	}
+	timeout := m.warmQueryTimeout
+	if timeout <= 0 {
+		timeout = WarmQueryTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (m *Managed) acquireSlot(ctx context.Context, background bool) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.schedMu.Lock()
+	if !m.busy && (!background || len(m.fgWaiters) == 0) {
+		m.busy = true
+		m.schedMu.Unlock()
+		return m.releaseSlotFunc(), nil
+	}
+	ticket := &embedTicket{ready: make(chan struct{})}
+	if background {
+		m.bgWaiters = append(m.bgWaiters, ticket)
+	} else {
+		m.fgWaiters = append(m.fgWaiters, ticket)
+	}
+	m.schedMu.Unlock()
+
+	select {
+	case <-ticket.ready:
+		if err := ctx.Err(); err != nil {
+			m.releaseSlot()
+			return nil, err
+		}
+		return m.releaseSlotFunc(), nil
+	case <-ctx.Done():
+		m.schedMu.Lock()
+		if !ticket.cancelled {
+			select {
+			case <-ticket.ready:
+				m.schedMu.Unlock()
+				m.releaseSlot()
+				return nil, ctx.Err()
+			default:
+				ticket.cancelled = true
+			}
+		}
+		m.schedMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (m *Managed) releaseSlotFunc() func() {
+	var once sync.Once
+	return func() { once.Do(m.releaseSlot) }
+}
+
+func (m *Managed) releaseSlot() {
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+	for len(m.fgWaiters) > 0 {
+		next := m.fgWaiters[0]
+		m.fgWaiters[0] = nil
+		m.fgWaiters = m.fgWaiters[1:]
+		if !next.cancelled {
+			close(next.ready)
+			return
+		}
+	}
+	for len(m.bgWaiters) > 0 {
+		next := m.bgWaiters[0]
+		m.bgWaiters[0] = nil
+		m.bgWaiters = m.bgWaiters[1:]
+		if !next.cancelled {
+			close(next.ready)
+			return
+		}
+	}
+	m.busy = false
+}
+
 func (m *Managed) EmbedDocuments(ctx context.Context, values []string) ([][]float32, error) {
+	return m.embedDocuments(ctx, values, false)
+}
+
+func (m *Managed) EmbedDocumentsBackground(ctx context.Context, values []string) ([][]float32, error) {
+	return m.embedDocuments(ctx, values, true)
+}
+
+func (m *Managed) embedDocuments(ctx context.Context, values []string, background bool) ([][]float32, error) {
 	inputs := make([]string, len(values))
 	for index, value := range values {
 		inputs[index] = m.bundle.Manifest.Space.DocumentPrefix + value
 	}
-	return m.embed(ctx, inputs)
+	return m.embed(ctx, inputs, background)
 }
 
 func (m *Managed) EmbedQuery(ctx context.Context, value string) ([]float32, error) {
-	vectors, err := m.embed(ctx, []string{m.bundle.Manifest.Space.QueryPrefix + value})
+	queryCtx, cancel := m.withQueryTimeout(ctx)
+	defer cancel()
+	vectors, err := m.embed(queryCtx, []string{m.bundle.Manifest.Space.QueryPrefix + value}, false)
 	if err != nil {
 		return nil, err
 	}
@@ -77,15 +207,18 @@ func (m *Managed) EmbedQuery(ctx context.Context, value string) ([]float32, erro
 	return vectors[0], nil
 }
 
-func (m *Managed) embed(ctx context.Context, inputs []string) ([][]float32, error) {
+func (m *Managed) embed(ctx context.Context, inputs []string, background bool) ([][]float32, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
 	if len(inputs) > 32 {
 		return nil, errors.New("单次向量请求超过三十二条")
 	}
-	m.requestMu.Lock()
-	defer m.requestMu.Unlock()
+	release, err := m.acquireSlot(ctx, background)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if err := m.ensureRunning(ctx); err != nil {
 		return nil, err
 	}
@@ -105,6 +238,9 @@ func (m *Managed) embedRequest(ctx context.Context, body io.Reader, count int) (
 	request.Header.Set("Content-Type", "application/json")
 	response, err := m.client.Do(request)
 	if err != nil {
+		if ctx.Err() == nil {
+			m.warm.Store(false)
+		}
 		return nil, fmt.Errorf("调用本地向量运行时: %w", err)
 	}
 	defer response.Body.Close()
@@ -154,6 +290,7 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 	if m.command != nil {
 		select {
 		case exitErr := <-m.done:
+			m.warm.Store(false)
 			m.closeLifetimeLocked()
 			m.command = nil
 			m.done = nil
@@ -161,9 +298,11 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 				m.logs.WriteString("; previous exit: " + exitErr.Error())
 			}
 		default:
+			m.warm.Store(true)
 			return nil
 		}
 	}
+	m.warm.Store(false)
 	port, err := availablePort()
 	if err != nil {
 		return err
@@ -222,6 +361,7 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 			decodeErr := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&health)
 			_ = response.Body.Close()
 			if response.StatusCode == http.StatusOK && decodeErr == nil && health.Status == "ok" {
+				m.warm.Store(true)
 				return nil
 			}
 		}
@@ -232,18 +372,22 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 }
 
 func (m *Managed) Close() error {
-	m.requestMu.Lock()
-	defer m.requestMu.Unlock()
+	release, err := m.acquireSlot(context.Background(), false)
+	if err == nil {
+		defer release()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil
 	}
 	m.closed = true
+	m.warm.Store(false)
 	return m.stopLocked()
 }
 
 func (m *Managed) stopLocked() error {
+	m.warm.Store(false)
 	if m.command == nil {
 		return nil
 	}

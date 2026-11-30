@@ -98,6 +98,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	keepOriginal := flags.Bool("keep-original", false, "update 时保留被替换版本的原件")
 	includeOriginal := flags.Bool("include-original", false, "read 时一并返回已保存的原件")
 	operationID := flags.String("operation-id", "", "可选显式跨进程写幂等操作标识")
+	searchPageMode := flags.Bool("page", false, "search 时输出含续页游标与降级状态的完整页对象")
+	searchCursor := flags.String("cursor", "", "search 续页游标（提供时自动使用完整页对象输出）")
 	rebuildStatus := flags.Bool("status", false, "查看当前可续接重建状态")
 	rebuildCancel := flags.Bool("cancel", false, "取消已中断的重建候选世代并清理")
 	migrateAbort := flags.Bool("abort", false, "在切换提交前安全回退未完成的 v1->v2 迁移")
@@ -213,8 +215,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	wholeCallOpID := strings.TrimSpace(*operationID)
+	if (command == "create" || command == "update") && wholeCallOpID == "" {
+		wholeCallOpID = connectionID()
+	}
+	var uncertainSentGen uint64
+	var uncertainSent bool
+
 	if command != "mcp-http" && command != "restore" {
-		if delegated, dErr := tryDelegateCLICommand(ctx, command, loaded.DataDir, cliCommandArgs{
+		if delegated, sentGen, dErr := tryDelegateCLICommand(ctx, command, loaded.DataDir, cliCommandArgs{
 			content:         *content,
 			contentSet:      flagsWasSet(flags, "content"),
 			kindValue:       *kindValue,
@@ -228,7 +237,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			bases:           *bases,
 			keepOriginal:    *keepOriginal,
 			includeOriginal: *includeOriginal,
-			operationID:     *operationID,
+			operationID:     wholeCallOpID,
+			page:            *searchPageMode,
+			cursor:          *searchCursor,
 			rebuildStatus:   *rebuildStatus,
 			rebuildCancel:   *rebuildCancel,
 			contexts:        parsedContexts,
@@ -238,6 +249,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			qualifiedSet:    flagsWasSet(flags, "explicit-relations"),
 		}, stdout); delegated {
 			return dErr
+		} else if sentGen > 0 {
+			uncertainSent = true
+			uncertainSentGen = sentGen
 		}
 	}
 
@@ -273,6 +287,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 	switch command {
 	case "mcp-http":
+		if st := runtime.Streaming(); st != nil {
+			st.StartShortVectorWorker()
+		}
 		debug.FreeOSMemory()
 		resolvedBearer := strings.TrimSpace(*token)
 		if resolvedBearer == "" {
@@ -334,32 +351,40 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		})
 
 	case "create":
+		if uncertainSent && uncertainSentGen == 0 {
+			return errors.New("无法确认已发送变更的操作代次")
+		}
 		kind, err := domain.ParseKind(*kindValue)
 		if err != nil {
 			return err
 		}
 		in := contract.CreateInput{
-			Kind:      kind,
-			Content:   *content,
-			Contexts:  parsedContexts,
-			Relations: qualified,
-			Source:    domain.Source{Actor: "cli"},
+			ClientOperationID: wholeCallOpID,
+			Kind:              kind,
+			Content:           *content,
+			Contexts:          parsedContexts,
+			Relations:         qualified,
+			Source:            domain.Source{Actor: "cli"},
 		}
-		opCtx := attachInProcessOperation(ctx, runtime, "ownward_create", *operationID, in)
-		value, err := service.Create(opCtx, in)
+		callCtx := attachCLIMutationIdentity(ctx, wholeCallOpID, uncertainSentGen)
+		value, err := service.Create(callCtx, in)
 		if err != nil {
 			return err
 		}
 		return writeJSON(stdout, value)
 
 	case "update":
+		if uncertainSent && uncertainSentGen == 0 {
+			return errors.New("无法确认已发送变更的操作代次")
+		}
 		if *revision == 0 {
 			return errors.New("update 必须提供 --revision")
 		}
 		input := contract.UpdateInput{
-			ID:               *id,
-			ExpectedRevision: *revision,
-			KeepOriginal:     *keepOriginal,
+			ClientOperationID: wholeCallOpID,
+			ID:                *id,
+			ExpectedRevision:  *revision,
+			KeepOriginal:      *keepOriginal,
 		}
 		if flagsWasSet(flags, "explicit-relations") {
 			input.Relations = &qualified
@@ -377,8 +402,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if len(contexts) > 0 {
 			input.Contexts = &parsedContexts
 		}
-		opCtx := attachInProcessOperation(ctx, runtime, "ownward_update", *operationID, input)
-		value, err := service.Update(opCtx, input)
+		callCtx := attachCLIMutationIdentity(ctx, wholeCallOpID, uncertainSentGen)
+		value, err := service.Update(callCtx, input)
 		if err != nil {
 			return err
 		}
@@ -415,7 +440,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return writeJSON(stdout, map[string]any{"results": results})
 
 	case "search":
-		values, err := service.Search(ctx, contract.SearchInput{Query: *query, Contexts: parsedContexts, Limit: *limit})
+		trimmedCursor := strings.TrimSpace(*searchCursor)
+		if trimmedCursor == "" {
+			if st := runtime.Streaming(); st != nil {
+				st.CatchUpShortVectors(ctx, 8, 400*time.Millisecond)
+			}
+		}
+		in := contract.SearchInput{
+			Query:    *query,
+			Contexts: parsedContexts,
+			Limit:    *limit,
+			Cursor:   trimmedCursor,
+		}
+		if *searchPageMode || trimmedCursor != "" {
+			pageOut, err := runtime.Management().SearchPage(ctx, in)
+			if err != nil {
+				return err
+			}
+			return writeJSON(stdout, pageOut)
+		}
+		values, err := service.Search(ctx, in)
 		if err != nil {
 			return err
 		}
@@ -494,17 +538,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-func attachInProcessOperation(ctx context.Context, rt *assembly.Runtime, kind, opID string, payload any) context.Context {
+func attachCLIMutationIdentity(ctx context.Context, opID string, generation uint64) context.Context {
 	opID = strings.TrimSpace(opID)
-	if opID == "" || rt == nil {
+	if opID == "" {
 		return ctx
 	}
-	encoded, _ := json.Marshal(payload)
 	return contract.WithOperation(ctx, contract.OperationIdentity{
 		ID:         opID,
-		Generation: rt.OperationGeneration(),
-		Kind:       kind,
-		Digest:     mutationDigest(kind, encoded),
+		Generation: generation,
 	})
 }
 
@@ -523,6 +564,8 @@ type cliCommandArgs struct {
 	keepOriginal    bool
 	includeOriginal bool
 	operationID     string
+	page            bool
+	cursor          string
 	rebuildStatus   bool
 	rebuildCancel   bool
 	contexts        []domain.Context
@@ -632,41 +675,141 @@ func callLiveDaemonJSON(ctx context.Context, endpoint, bearerToken, controlToken
 	return nil
 }
 
-func tryDelegateCLICommand(ctx context.Context, command, dataDir string, a cliCommandArgs, stdout io.Writer) (bool, error) {
+func waitDaemonProcessDead(ctx context.Context, pid int) {
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDeadline) && ctx.Err() == nil {
+		if checkProcessLiveness(pid) == processLivenessDead {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+func fetchDaemonOperationGeneration(ctx context.Context, desc *sharedMCPDescriptor) (uint64, error) {
+	if desc == nil {
+		return 0, errors.New("服务描述缺失")
+	}
+	var genOut struct {
+		Generation uint64 `json:"generation"`
+	}
+	if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "generation", nil, &genOut); err != nil {
+		return 0, err
+	}
+	if genOut.Generation == 0 {
+		return 0, errors.New("服务未提供有效操作代次")
+	}
+	return genOut.Generation, nil
+}
+
+// prepareDaemonMutationGeneration obtains and validates a non-zero operation
+// generation BEFORE sending any mutation request. If the generation fetch fails
+// before the mutation is sent:
+//   - if no live daemon remains, waits for the old process to exit and signals
+//     canDirect=true so CLI safely opens the store directly as an unsent call;
+//   - if a live daemon exists, retries GET /generation once and fails closed if
+//     still unavailable (never sending Generation=0 or crossing a barrier).
+func prepareDaemonMutationGeneration(ctx context.Context, dataDir string, initial *sharedMCPDescriptor) (*sharedMCPDescriptor, uint64, bool, error) {
+	gen, err := fetchDaemonOperationGeneration(ctx, initial)
+	if err == nil {
+		return initial, gen, false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, 0, false, ctx.Err()
+	}
+	nextDesc, ok := discoverMatchingLiveService(ctx, dataDir)
+	if !ok {
+		if initial != nil {
+			waitDaemonProcessDead(ctx, initial.PID)
+		}
+		return nil, 0, true, nil
+	}
+	gen2, err2 := fetchDaemonOperationGeneration(ctx, nextDesc)
+	if err2 == nil {
+		return nextDesc, gen2, false, nil
+	}
+	return nil, 0, false, fmt.Errorf("获取服务操作代次失败: %w", err2)
+}
+
+func callLiveDaemonMutationJSON(ctx context.Context, dataDir string, initial *sharedMCPDescriptor, subPath string, reqBody any, out any) (bool, error) {
+	err := callLiveDaemonJSON(ctx, initial.Endpoint, initial.BearerToken, "", subPath, reqBody, out)
+	if err == nil || ctx.Err() != nil {
+		return true, err
+	}
+	var netErr net.Error
+	isTransportDrop := errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "connection") || strings.Contains(err.Error(), "EOF")
+	if !isTransportDrop {
+		return true, err
+	}
+	nextDesc, ok := discoverMatchingLiveService(ctx, dataDir)
+	if !ok {
+		if initial != nil {
+			waitDaemonProcessDead(ctx, initial.PID)
+		}
+		return false, nil
+	}
+	return true, callLiveDaemonJSON(ctx, nextDesc.Endpoint, nextDesc.BearerToken, "", subPath, reqBody, out)
+}
+
+func tryDelegateCLICommand(ctx context.Context, command, dataDir string, a cliCommandArgs, stdout io.Writer) (bool, uint64, error) {
 	desc, ok := discoverMatchingLiveService(ctx, dataDir)
 	if !ok {
-		return false, nil
+		return false, 0, nil
 	}
 	switch command {
 	case "create":
 		kind, err := domain.ParseKind(a.kindValue)
 		if err != nil {
-			return true, err
+			return true, 0, err
+		}
+		opID := strings.TrimSpace(a.operationID)
+		if opID == "" {
+			opID = connectionID()
+		}
+		activeDesc, sentGen, canDirect, genErr := prepareDaemonMutationGeneration(ctx, dataDir, desc)
+		if canDirect {
+			return false, 0, nil
+		}
+		if genErr != nil {
+			return true, 0, genErr
 		}
 		in := cliCreateRequest{
 			Input: contract.CreateInput{
-				Kind:      kind,
-				Content:   a.content,
-				Contexts:  a.contexts,
-				Relations: a.qualified,
-				Source:    domain.Source{Actor: "cli"},
+				ClientOperationID: opID,
+				Kind:              kind,
+				Content:           a.content,
+				Contexts:          a.contexts,
+				Relations:         a.qualified,
+				Source:            domain.Source{Actor: "cli"},
 			},
-			OperationID: a.operationID,
+			OperationID: opID,
+			Generation:  sentGen,
 		}
 		var out contract.MutationResult
-		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/create", in, &out); err != nil {
-			return true, err
+		handled, dErr := callLiveDaemonMutationJSON(ctx, dataDir, activeDesc, "product/create", in, &out)
+		if !handled {
+			return false, sentGen, nil
 		}
-		return true, writeJSON(stdout, out)
+		if dErr != nil {
+			return true, sentGen, dErr
+		}
+		return true, sentGen, writeJSON(stdout, out)
 
 	case "update":
 		if a.revision == 0 {
-			return true, errors.New("update 必须提供 --revision")
+			return true, 0, errors.New("update 必须提供 --revision")
+		}
+		opID := strings.TrimSpace(a.operationID)
+		if opID == "" {
+			opID = connectionID()
 		}
 		input := contract.UpdateInput{
-			ID:               a.id,
-			ExpectedRevision: a.revision,
-			KeepOriginal:     a.keepOriginal,
+			ClientOperationID: opID,
+			ID:                a.id,
+			ExpectedRevision:  a.revision,
+			KeepOriginal:      a.keepOriginal,
 		}
 		if a.qualifiedSet {
 			qualifiedCopy := a.qualified
@@ -679,7 +822,7 @@ func tryDelegateCLICommand(ctx context.Context, command, dataDir string, a cliCo
 		if a.kindSet {
 			kind, err := domain.ParseKind(a.kindValue)
 			if err != nil {
-				return true, err
+				return true, 0, err
 			}
 			input.Kind = &kind
 		}
@@ -687,101 +830,126 @@ func tryDelegateCLICommand(ctx context.Context, command, dataDir string, a cliCo
 			ctxCopy := a.contexts
 			input.Contexts = &ctxCopy
 		}
-		var out contract.MutationResult
-		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/update", cliUpdateRequest{Input: input, OperationID: a.operationID}, &out); err != nil {
-			return true, err
+		activeDesc, sentGen, canDirect, genErr := prepareDaemonMutationGeneration(ctx, dataDir, desc)
+		if canDirect {
+			return false, 0, nil
 		}
-		return true, writeJSON(stdout, out)
+		if genErr != nil {
+			return true, 0, genErr
+		}
+		var out contract.MutationResult
+		handled, dErr := callLiveDaemonMutationJSON(ctx, dataDir, activeDesc, "product/update", cliUpdateRequest{Input: input, OperationID: opID, Generation: sentGen}, &out)
+		if !handled {
+			return false, sentGen, nil
+		}
+		if dErr != nil {
+			return true, sentGen, dErr
+		}
+		return true, sentGen, writeJSON(stdout, out)
 
 	case "read":
 		var out cliReadResponse
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/read", cliReadRequest{ID: a.id, IncludeOriginal: a.includeOriginal}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	case "evidence-read":
 		var out contract.EvidenceRead
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/evidence-read", map[string]string{"id": a.id}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	case "check":
 		var refs []string
 		if err := json.Unmarshal([]byte(a.bases), &refs); err != nil {
-			return true, err
+			return true, 0, err
 		}
 		var out map[string]any
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/check", map[string]any{"bases": refs}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	case "search":
-		var out []contract.SearchResult
-		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/search", contract.SearchInput{Query: a.query, Contexts: a.contexts, Limit: a.limit}, &out); err != nil {
-			return true, err
+		trimmedCursor := strings.TrimSpace(a.cursor)
+		in := contract.SearchInput{
+			Query:    a.query,
+			Contexts: a.contexts,
+			Limit:    a.limit,
+			Cursor:   trimmedCursor,
 		}
-		return true, writeJSON(stdout, out)
+		if a.page || trimmedCursor != "" {
+			var out contract.SearchPage
+			if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/search-page", in, &out); err != nil {
+				return true, 0, err
+			}
+			return true, 0, writeJSON(stdout, out)
+		}
+		var out []contract.SearchResult
+		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/search", in, &out); err != nil {
+			return true, 0, err
+		}
+		return true, 0, writeJSON(stdout, out)
 
 	case "navigate":
 		var out contract.NavigationResult
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/navigate", cliNavigateRequest{IDs: []string{a.id}, Relations: a.relations, Depth: a.depth, Limit: a.limit}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	case "rules":
 		var out struct {
 			Rules string `json:"rules"`
 		}
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/rules", map[string]string{}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
 		_, wErr := fmt.Fprint(stdout, out.Rules)
-		return true, wErr
+		return true, 0, wErr
 
 	case "status":
 		var out contract.OrganizationState
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, "", "product/status", map[string]string{"id": strings.TrimSpace(a.id)}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	case "backup":
 		if strings.TrimSpace(a.output) == "" {
-			return true, errors.New("backup 必须提供 --output")
+			return true, 0, errors.New("backup 必须提供 --output")
 		}
 		absOut, err := filepath.Abs(a.output)
 		if err != nil {
-			return true, err
+			return true, 0, err
 		}
 		ctrl, err := readMatchingControlDescriptor(dataDir, desc)
 		if err != nil {
-			return true, err
+			return true, 0, err
 		}
 		var out map[string]string
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, ctrl.ControlToken, "backup", map[string]string{"output": absOut}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, map[string]string{"backup": a.output})
+		return true, 0, writeJSON(stdout, map[string]string{"backup": a.output})
 
 	case "maintain":
 		ctrl, err := readMatchingControlDescriptor(dataDir, desc)
 		if err != nil {
-			return true, err
+			return true, 0, err
 		}
 		var out any
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, ctrl.ControlToken, "maintain", map[string]string{}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	case "rebuild":
 		ctrl, err := readMatchingControlDescriptor(dataDir, desc)
 		if err != nil {
-			return true, err
+			return true, 0, err
 		}
 		action := "run"
 		if a.rebuildCancel {
@@ -791,12 +959,12 @@ func tryDelegateCLICommand(ctx context.Context, command, dataDir string, a cliCo
 		}
 		var out any
 		if err := callLiveDaemonJSON(ctx, desc.Endpoint, desc.BearerToken, ctrl.ControlToken, "rebuild", map[string]string{"action": action}, &out); err != nil {
-			return true, err
+			return true, 0, err
 		}
-		return true, writeJSON(stdout, out)
+		return true, 0, writeJSON(stdout, out)
 
 	default:
-		return false, nil
+		return false, 0, nil
 	}
 }
 

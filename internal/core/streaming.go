@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,10 +16,16 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
+
+func marshalDerivedRecordBytes(rec derived.Record) ([]byte, error) {
+	return json.Marshal(rec)
+}
 
 // StreamingAssets 是新存储格式的资产执行端口；存储格式交付前不切换旧用户资料。
 type StreamingAssets struct {
@@ -30,6 +39,11 @@ type StreamingAssets struct {
 	rebuildMu        sync.Mutex
 	materialMu       sync.Mutex
 	materials        map[*deliveryMaterials]struct{}
+	shortVecMu       sync.Mutex
+	shortVecCancel   context.CancelFunc
+	shortVecWake     chan struct{}
+	shortVecDone     chan struct{}
+	shortVecStopped  bool
 }
 
 var _ contract.StreamingProduct = (*StreamingAssets)(nil)
@@ -134,27 +148,75 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if request.Operation != "ownward_create" && request.Operation != "ownward_create_batch" && request.Operation != "ownward_update" {
 		return nil, errors.New("该流式端口不承担此操作")
 	}
-	op, ok := contract.Operation(ctx)
-	if !ok {
-		return nil, errors.New("写入缺少连接器操作身份")
-	}
-	h := sha256.New()
-	io.WriteString(h, request.Operation+":")
-	if err = args.Root().Canonical(ctx, h); err != nil {
+	fieldOpID, hasFieldOpID, err := extractClientOperationID(args.Root())
+	if err != nil {
 		return nil, err
 	}
-	if op.Kind != request.Operation || op.Digest != hex.EncodeToString(h.Sum(nil)) {
+	op, hasOp := contract.Operation(ctx)
+	if hasFieldOpID {
+		if hasOp && op.ID != "" && op.ID != fieldOpID {
+			return nil, errors.New("client_operation_id 与传输操作身份不一致")
+		}
+		op.ID = fieldOpID
+	} else if !hasOp || strings.TrimSpace(op.ID) == "" {
+		var randomOp [24]byte
+		if _, err = rand.Read(randomOp[:]); err != nil {
+			return nil, err
+		}
+		op.ID = hex.EncodeToString(randomOp[:])
+	}
+	if op.System == "" {
+		op.System = contract.InformationSystem(ctx)
+	}
+	if op.Principal == "" {
+		op.Principal = contract.LocalPrincipalV2
+	}
+	if op.Generation == 0 {
+		op.Generation, err = s.Store.OperationGeneration(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	canonicalDigest, err := rpcstream.CanonicalCallDigest(ctx, request.Operation, args.Root())
+	if err != nil {
+		return nil, err
+	}
+	legacyDigests, err := rpcstream.LegacyCanonicalCallDigests(ctx, request.Operation, args.Root())
+	if err != nil {
+		return nil, err
+	}
+	if hasOp && op.Kind != "" && op.Kind != request.Operation {
 		return nil, errors.New("操作身份与真实参数不一致")
 	}
+	if hasOp && op.Digest != "" && op.Digest != canonicalDigest {
+		matchedLegacy := false
+		for _, ld := range legacyDigests {
+			if op.Digest == ld {
+				matchedLegacy = true
+				break
+			}
+		}
+		if !matchedLegacy {
+			return nil, errors.New("操作身份与真实参数不一致")
+		}
+	}
+	op.Kind = request.Operation
+	op.Digest = canonicalDigest
+	op.LegacyDigests = legacyDigests
+	ctx = contract.WithOperation(ctx, op)
 	if s.Embedder != nil {
-		if _, err = s.Store.InitializeGeneration(ctx, s.Embedder.Space().ID); err != nil {
-			return nil, err
+		if _, _, gErr := s.Store.Generation(ctx); errors.Is(gErr, sql.ErrNoRows) {
+			if _, err = s.Store.InitializeGeneration(ctx, s.Embedder.Space().ID); err != nil {
+				return nil, err
+			}
+		} else if gErr != nil {
+			return nil, gErr
 		}
 	}
 	if receipt, found, err := s.Store.MutationReceipt(ctx, op); err != nil {
 		return nil, err
 	} else if found {
-		s.prepareStoredWork(ctx, receipt.Results)
+		s.wakeShortVectors()
 		return s.deliver(ctx, receipt.Results, false, request.Operation == "ownward_create_batch")
 	}
 	var inputs []streamjson.Node
@@ -207,30 +269,57 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if !found {
 		return nil, errors.New("提交后缺少操作回执")
 	}
-	s.prepareStoredWork(ctx, actual.Results)
+	s.wakeShortVectors()
 	return s.deliver(ctx, actual.Results, false, request.Operation == "ownward_create_batch")
 }
 
-func (s *StreamingAssets) prepareStoredWork(ctx context.Context, outcomes []contract.MutationOutcome) {
-	if s.Embedder == nil {
-		return
+func extractClientOperationID(root streamjson.Node) (string, bool, error) {
+	v, ok, err := root.Field("client_operation_id")
+	if err != nil || !ok {
+		return "", false, err
 	}
-	var ids []string
-	for _, v := range outcomes {
-		if v.Error == "" {
-			managed, err := s.Store.DeferredOrganization(ctx, v.Asset.ID)
-			if err != nil || managed {
-				continue
-			}
-			ids = append(ids, v.Asset.ID)
-		}
+	if v.Kind == 'n' {
+		return "", false, errors.New("client_operation_id 不能为空")
 	}
-	ctx = s.prepareShortEmbeddings(ctx, ids)
-	for _, id := range ids {
-		_, _ = s.prepareStreamingWork(ctx, id)
+	if v.Kind != '"' {
+		return "", false, errors.New("client_operation_id 必须为字符串")
 	}
-	// Failed organization remains in semantic_jobs. The raw save receipt is
-	// authoritative and must not be reported as a failed save after commit.
+	raw, err := v.String(256)
+	if err != nil {
+		return "", false, errors.New("client_operation_id 长度无效")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, errors.New("client_operation_id 不能为空")
+	}
+	return trimmed, true, nil
+}
+
+func encodeDeliveryBasisToken(basis boundedstore.DeliveryBasis) string {
+	raw, err := json.Marshal(basis)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func (s *StreamingAssets) AuthorizeDeliveryToken(ctx context.Context, token string) error {
+	if s == nil || s.Store == nil {
+		return errors.New("存储不可用")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
+	if err != nil || len(raw) == 0 || len(raw) > 256*1024 {
+		return errors.New("交付核验凭据无效")
+	}
+	var basis boundedstore.DeliveryBasis
+	if err := json.Unmarshal(raw, &basis); err != nil {
+		return errors.New("交付核验凭据格式无效")
+	}
+	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), contract.ReadPermission)
+	if err != nil {
+		return err
+	}
+	return s.Store.AuthorizeDeliveryBasis(ctx, basis)
 }
 
 func fieldString(n streamjson.Node, key string, maximum int64) (string, error) {
@@ -260,17 +349,14 @@ func (p currentPart) Open(ctx context.Context) (io.ReadCloser, error) {
 
 func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIdentity, input streamjson.Node, update bool) (boundedstore.AssetWrite, error) {
 	var out boundedstore.AssetWrite
-	var mode string
-	if e := semanticOptional(input, "organization_mode", &mode, 128); e != nil {
+	// Historical organization_mode is compatibly ignored; foreground writes
+	// always commit deterministically and defer model/vector work off the hot path.
+	if modeNode, ok, e := input.Field("organization_mode"); e != nil {
 		return out, e
+	} else if ok && modeNode.Kind != 'n' && modeNode.Kind != '"' {
+		return out, errors.New("organization_mode 必须为字符串")
 	}
-	if mode != "" && mode != contract.DeferredOrganizationV1 {
-		return out, errors.New("不支持的组织协议")
-	}
-	if mode != "" && s.Embedder == nil {
-		return out, errors.New("延后组织要求已配置组织能力")
-	}
-	out.DeferOrganization = mode == contract.DeferredOrganizationV1
+	out.DeferOrganization = true
 	now := time.Now().UTC()
 	id, err := newID(now)
 	if err != nil {
@@ -427,12 +513,15 @@ func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.Mutat
 			}
 			meta, err := s.Store.ReadAssetMeta(ctx, outcome.Asset.ID, outcome.Asset.Revision)
 			if err != nil {
-				if batch && !read && errors.Is(err, boundedstore.ErrNotFound) {
-					b, _ := json.Marshal(map[string]string{"error": "操作已提交，原结果已更新或遗忘"})
-					if _, err := w.Write(b); err != nil {
-						return err
+				if !read && errors.Is(err, boundedstore.ErrNotFound) {
+					if batch {
+						b, _ := json.Marshal(map[string]string{"error": "操作已提交，原结果已更新或遗忘"})
+						if _, err := w.Write(b); err != nil {
+							return err
+						}
+						continue
 					}
-					continue
+					return errors.New("操作已提交，原结果已更新或遗忘")
 				}
 				return err
 			}
@@ -462,20 +551,23 @@ func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.Mutat
 					return err
 				}
 			} else {
-				state := OrganizationState{Status: "pending", Provider: "external-semantic-capability", RequiredAction: semanticWorkRequiredAction}
-				if generation, _, e := s.Store.Generation(ctx); e == nil {
-					if v, e := s.Store.CurrentOrganization(ctx, generation, meta.ID); e == nil {
-						record, e := s.Store.RecordHeader(ctx, v)
-						if e != nil {
-							return e
+				state := OrganizationState{Status: "not_enabled"}
+				if s.Embedder != nil {
+					state = OrganizationState{Status: "pending", Provider: "external-semantic-capability", RequiredAction: "ownward_semantic_jobs"}
+					if generation, _, e := s.Store.Generation(ctx); e == nil {
+						if v, e := s.Store.CurrentOrganization(ctx, generation, meta.ID); e == nil {
+							record, e := s.Store.RecordHeader(ctx, v)
+							if e != nil {
+								return e
+							}
+							state = organizationState(record)
 						}
-						state = organizationState(record)
 					}
-				}
-				if managed, e := s.Store.DeferredOrganization(ctx, meta.ID); e != nil {
-					return e
-				} else if managed && state.Status == "pending" {
-					state.RequiredAction = "ownward_semantic_jobs"
+					if managed, e := s.Store.DeferredOrganization(ctx, meta.ID); e != nil {
+						return e
+					} else if managed && state.Status == "pending" {
+						state.RequiredAction = "ownward_semantic_jobs"
+					}
 				}
 				if _, err = io.WriteString(w, `,"organization":`); err != nil {
 					return err
@@ -508,5 +600,9 @@ func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.Mutat
 		}
 		return s.Store.AuthorizeDelivery(checking, epochs)
 	}
-	return &contract.StreamResult{Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))}, Check: check, Close: doc.Close}, nil
+	basisToken := ""
+	if read {
+		basisToken = encodeDeliveryBasisToken(boundedstore.DeliveryBasis{Epochs: epochs})
+	}
+	return &contract.StreamResult{Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))}, Check: check, Close: doc.Close, DeliveryToken: basisToken}, nil
 }

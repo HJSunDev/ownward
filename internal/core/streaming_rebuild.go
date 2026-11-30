@@ -18,12 +18,19 @@ import (
 )
 
 const (
-	rebuildMaxCatchUpRounds  = 8
-	rebuildMaxBarrierRetries = 2
-	rebuildBarrierTimeout    = 10 * time.Second
+	rebuildMaxCatchUpRounds   = 8
+	rebuildMaxBarrierRetries  = 2
+	rebuildBarrierTimeout     = 10 * time.Second
+	rebuildAssetWorkspaceSize = 3584 * 1024 // 3.500 MiB <= 3.750 MiB backgroundMax
 )
 
-// RebuildStatus reports any active resumable rebuild checkpoint.
+type backgroundEmbedderAdapter struct {
+	contract.VectorCapability
+}
+
+func (b backgroundEmbedderAdapter) EmbedDocuments(ctx context.Context, values []string) ([][]float32, error) {
+	return embedDocumentsPriority(ctx, b.VectorCapability, values, true)
+}
 func (s *StreamingAssets) RebuildStatus(ctx context.Context) (*boundedstore.RebuildState, error) {
 	return s.Store.RebuildStatus(ctx)
 }
@@ -130,6 +137,13 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			for _, m := range page.Items {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if s.Budget != nil && s.Budget.ForegroundWaiting() {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(10 * time.Millisecond):
+					}
 				}
 				if err := s.rebuildStreamingAsset(ctx, oldGen, candGen, m); err != nil {
 					// If an asset disappeared concurrently during Phase 1, Phase 2 catch-up handles it.
@@ -326,17 +340,19 @@ func (s *StreamingAssets) executeRebuildBarrierSwitch(barrierCtx context.Context
 func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next string, m contract.AssetMeta) error {
 	s.deliveryMu.RLock()
 	defer s.deliveryMu.RUnlock()
-	ctx, leave, e := s.Store.BeginForeground(ctx)
-	if e != nil {
-		return e
+	inBarrier := s.Store.InRebuildBarrier(ctx)
+	var release func()
+	var e error
+	if inBarrier {
+		release, e = s.Budget.Acquire(ctx, rebuildAssetWorkspaceSize, false)
+	} else {
+		release, e = s.Budget.AcquireBackground(ctx, rebuildAssetWorkspaceSize)
 	}
-	defer leave()
-	release, e := s.Budget.Acquire(ctx, 4*resourcebudget.MiB, false)
 	if e != nil {
 		return e
 	}
 	defer release()
-	work, _ := resourcebudget.New(4*resourcebudget.MiB, 0)
+	work, _ := resourcebudget.New(rebuildAssetWorkspaceSize, 0)
 	ctx = resourcebudget.WithContext(ctx, work)
 
 	targetSpace := s.Embedder.Space().ID
@@ -395,7 +411,11 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 				rawShort = string(data)
 			}
 		}
-		vec, ok, e := EmbedCanonicalRepresentation(ctx, s.Embedder, r.HasSemanticResult(), r.Analysis, rawShort, m.ContentBytes)
+		embedCap := s.Embedder
+		if !inBarrier {
+			embedCap = backgroundEmbedderAdapter{VectorCapability: s.Embedder}
+		}
+		vec, ok, e := EmbedCanonicalRepresentation(ctx, embedCap, r.HasSemanticResult(), r.Analysis, rawShort, m.ContentBytes)
 		if e != nil {
 			return e
 		}

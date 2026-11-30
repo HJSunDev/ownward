@@ -3,22 +3,24 @@ package core
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
 var _ contract.ProductCapability = (*StreamingAssets)(nil)
+var _ contract.SearchPageCapability = (*StreamingAssets)(nil)
 var _ contract.KernelLifecycle = (*StreamingAssets)(nil)
 
 // The typed port is retained for small in-process callers. Protocol adapters
@@ -33,23 +35,27 @@ func streamValue[T any](ctx context.Context, s *StreamingAssets, operation strin
 	if operation == "ownward_create" || operation == "ownward_create_batch" || operation == "ownward_update" {
 		op, ok := contract.Operation(ctx)
 		if !ok {
-			var id [24]byte
-			if _, e = rand.Read(id[:]); e != nil {
-				return out, e
+			if fieldID, hasID, fErr := extractClientOperationID(doc.Root()); fErr != nil {
+				return out, fErr
+			} else if hasID {
+				op.ID = fieldID
+			} else {
+				var id [24]byte
+				if _, e = rand.Read(id[:]); e != nil {
+					return out, e
+				}
+				op.ID = hex.EncodeToString(id[:])
 			}
-			op.ID = hex.EncodeToString(id[:])
 			op.Generation, e = s.Store.OperationGeneration(ctx)
 			if e != nil {
 				return out, e
 			}
 		}
-		h := sha256.New()
-		io.WriteString(h, operation+":")
-		if e = doc.Root().Canonical(ctx, h); e != nil {
+		op.Kind = operation
+		op.Digest, e = rpcstream.CanonicalCallDigest(ctx, operation, doc.Root())
+		if e != nil {
 			return out, e
 		}
-		op.Kind = operation
-		op.Digest = hex.EncodeToString(h.Sum(nil))
 		ctx = contract.WithOperation(ctx, op)
 	}
 	result, e := s.ExecuteStream(ctx, contract.StreamRequest{Operation: operation, Arguments: streamjson.RawSource{Node: doc.Root()}})
@@ -74,6 +80,9 @@ func streamValue[T any](ctx context.Context, s *StreamingAssets, operation strin
 func (s *StreamingAssets) Rules(context.Context) string { return CollaborationRules }
 func createValue(v contract.CreateInput) map[string]any {
 	out := map[string]any{"kind": v.Kind, "content": v.Content, "contexts": v.Contexts, "explicit_relations": v.Relations, "source": v.Source}
+	if strings.TrimSpace(v.ClientOperationID) != "" {
+		out["client_operation_id"] = strings.TrimSpace(v.ClientOperationID)
+	}
 	if v.OrganizationMode != "" {
 		out["organization_mode"] = v.OrganizationMode
 	}
@@ -88,6 +97,7 @@ func (s *StreamingAssets) Create(ctx context.Context, v contract.CreateInput) (c
 func (s *StreamingAssets) CreateBatch(ctx context.Context, v []contract.CreateInput) ([]contract.MutationBatchResult, error) {
 	items := make([]map[string]any, len(v))
 	for i, x := range v {
+		x.ClientOperationID = ""
 		items[i] = createValue(x)
 	}
 	out, e := streamValue[struct {
@@ -97,6 +107,9 @@ func (s *StreamingAssets) CreateBatch(ctx context.Context, v []contract.CreateIn
 }
 func (s *StreamingAssets) Update(ctx context.Context, v contract.UpdateInput) (contract.MutationResult, error) {
 	input := map[string]any{"id": v.ID, "expected_revision": v.ExpectedRevision}
+	if strings.TrimSpace(v.ClientOperationID) != "" {
+		input["client_operation_id"] = strings.TrimSpace(v.ClientOperationID)
+	}
 	if v.KeepOriginal {
 		input["keep_original"] = true
 	}
@@ -138,11 +151,51 @@ func (s *StreamingAssets) ReadEvidence(ctx context.Context, id string) (domain.E
 	out, e := s.ReadEvidenceWithBasis(ctx, id)
 	return out.Evidence, e
 }
+func (s *StreamingAssets) SearchPage(ctx context.Context, v contract.SearchInput) (contract.SearchPage, error) {
+	req := map[string]any{"query": v.Query, "contexts": v.Contexts, "limit": v.Limit}
+	if v.OrganizationOffset != 0 {
+		req["organization_offset"] = v.OrganizationOffset
+	}
+	if strings.TrimSpace(v.Cursor) != "" {
+		req["cursor"] = strings.TrimSpace(v.Cursor)
+	}
+	return streamValue[contract.SearchPage](ctx, s, "ownward_search", req)
+}
+
 func (s *StreamingAssets) Search(ctx context.Context, v contract.SearchInput) ([]contract.SearchResult, error) {
-	out, e := streamValue[struct {
-		Results []contract.SearchResult `json:"results"`
-	}](ctx, s, "ownward_search", map[string]any{"query": v.Query, "contexts": v.Contexts, "limit": v.Limit})
-	return out.Results, e
+	page, err := s.SearchPage(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(v.Cursor) != "" || !page.Incomplete || page.NextCursor == "" {
+		return page.Results, nil
+	}
+	targetLimit := v.Limit
+	if targetLimit == 0 {
+		targetLimit = 10
+	}
+	collected := append([]contract.SearchResult(nil), page.Results...)
+	nextCursor := page.NextCursor
+	for len(collected) < targetLimit && nextCursor != "" {
+		nextIn := v
+		nextIn.Cursor = nextCursor
+		nextPage, nErr := s.SearchPage(ctx, nextIn)
+		if nErr != nil {
+			return nil, nErr
+		}
+		if len(nextPage.Results) == 0 {
+			break
+		}
+		collected = append(collected, nextPage.Results...)
+		if !nextPage.Incomplete {
+			break
+		}
+		nextCursor = nextPage.NextCursor
+	}
+	if len(collected) > targetLimit {
+		collected = collected[:targetLimit]
+	}
+	return collected, nil
 }
 func (s *StreamingAssets) SearchEvidence(ctx context.Context, v contract.EvidenceSearchInput) ([]domain.EvidenceReference, error) {
 	out, e := streamValue[struct {
@@ -249,6 +302,9 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 			return nil, e
 		}
 	} else {
+		if e := s.DrainShortVectors(ctx); e != nil {
+			return nil, e
+		}
 		if e := s.Store.PackAllVectors(ctx); e != nil {
 			return nil, e
 		}
@@ -259,6 +315,7 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 	return s.Store.SemanticCounts(ctx)
 }
 func (s *StreamingAssets) Close() error {
+	s.StopShortVectorWorker()
 	return errors.Join(s.cleanDeliveryMaterials(true), s.Store.Close())
 }
 

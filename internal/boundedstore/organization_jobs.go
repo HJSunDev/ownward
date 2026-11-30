@@ -45,46 +45,57 @@ func checkOrganizationCredential(ctx context.Context, q querier, asset string, c
 	guard, guarded := ctx.Value(organizationExecutionKey{}).(organizationExecution)
 	if !guarded {
 		return nil
-	} // Internal rebuilds are not external execution attempts.
+	} // Internal rebuilds and background short-vector fills are not external execution attempts.
 	if guard.asset != asset {
 		return ErrOrganizationLease
 	}
+	var currentRev uint64
+	var currentGeneration string
+	var pending, hasRow, headerValid bool
 	var token, system, principal, generation string
 	var rev, principalRev, epoch uint64
 	var expires int64
-	e := q.QueryRowContext(ctx, `SELECT token,system,principal,principal_revision,deletion_epoch,revision,generation,expires FROM organization_execution WHERE asset=?`, asset).Scan(&token, &system, &principal, &principalRev, &epoch, &rev, &generation, &expires)
-	if errors.Is(e, sql.ErrNoRows) {
-		if guard.token != "" {
+	e := q.QueryRowContext(ctx, `SELECT a.revision, coalesce(d.generation,''),
+ EXISTS(SELECT 1 FROM semantic_jobs j WHERE j.asset=a.id AND j.revision=a.revision),
+ x.asset IS NOT NULL,
+ coalesce(x.token,''), coalesce(x.system,''), coalesce(x.principal,''),
+ coalesce(x.principal_revision,0), coalesce(x.deletion_epoch,0),
+ coalesce(x.revision,0), coalesce(x.generation,''), coalesce(x.expires,0),
+ EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0)
+ FROM live_assets a
+ LEFT JOIN derived_state d ON d.singleton=1
+ LEFT JOIN organization_execution x ON x.asset=a.id
+ WHERE a.id=? AND a.deleted=0`, asset).Scan(
+		&currentRev, &currentGeneration, &pending, &hasRow,
+		&token, &system, &principal, &principalRev, &epoch, &rev, &generation, &expires, &headerValid)
+	if err := e; err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	now := time.Now().UnixMilli()
+	leaseContextCurrent := hasRow && token != "" && rev == currentRev && generation == currentGeneration && headerValid
+	activeValidLease := leaseContextCurrent && expires > now
+	completedValidLease := leaseContextCurrent && expires == 0 && !pending
+
+	if guard.token == "" {
+		// Unleased on-demand work/submit is permitted ONLY when no active valid
+		// lease is held and the asset was not already completed under a lease.
+		if activeValidLease || completedValidLease {
 			return ErrOrganizationLease
 		}
-		return nil
+		return checkAccess(ctx, q)
 	}
-	if e != nil {
-		return e
-	}
+
 	a, ok := ctx.Value(accessKey{}).(accessLease)
-	if !ok || guard.token == "" || token != guard.token || system != a.system || principal != a.principal || principalRev != a.revision || epoch != a.epoch {
+	if !ok || !leaseContextCurrent || token != guard.token || system != a.system || principal != a.principal || principalRev != a.revision || epoch != a.epoch {
 		return ErrOrganizationLease
 	}
-	if expires <= time.Now().UnixMilli() {
-		if !completedReplay || expires != 0 {
+	if expires <= now {
+		if !completedReplay || expires != 0 || pending {
 			return ErrOrganizationLease
 		}
-		var pending bool
-		if e = q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM semantic_jobs WHERE asset=?)", asset).Scan(&pending); e != nil {
-			return e
-		}
-		if pending {
-			return ErrOrganizationLease
-		}
-	}
-	var currentRev uint64
-	var currentGeneration string
-	if e = q.QueryRowContext(ctx, `SELECT a.revision,d.generation FROM live_assets a CROSS JOIN derived_state d WHERE a.id=? AND a.deleted=0 AND d.singleton=1`, asset).Scan(&currentRev, &currentGeneration); e != nil {
-		return ErrOrganizationLease
-	}
-	if rev != currentRev || generation != currentGeneration {
-		return ErrOrganizationLease
 	}
 	return checkAccess(ctx, q)
 }
@@ -108,9 +119,9 @@ func (s *Store) DeferredOrganization(ctx context.Context, asset string) (bool, e
 }
 
 const availableOrganization = ` FROM semantic_jobs j JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
- JOIN organization_execution x ON x.asset=j.asset CROSS JOIN derived_state d
+ CROSS JOIN derived_state d LEFT JOIN organization_execution x ON x.asset=j.asset
  WHERE d.singleton=1 AND (?='' OR j.asset=?) AND
- (x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>d.generation
+ (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>d.generation
  OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0))`
 
 func (s *Store) ClaimOrganization(ctx context.Context, asset, requestID string, seconds int) (*contract.OrganizationLease, error) {
@@ -169,7 +180,10 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 			return e
 		}
 		v.ExpiresAt = time.Now().UTC().Add(time.Duration(seconds) * time.Second)
-		_, e = tx.ExecContext(ctx, `UPDATE organization_execution SET request_id=?,token=?,system=?,principal=?,principal_revision=?,deletion_epoch=?,revision=?,generation=?,expires=?,background=? WHERE asset=?`, requestID, v.Lease, a.system, a.principal, a.revision, a.epoch, v.Revision, v.Generation, v.ExpiresAt.UnixMilli(), background, v.AssetID)
+		_, e = tx.ExecContext(ctx, `INSERT INTO organization_execution(asset,request_id,token,system,principal,principal_revision,deletion_epoch,revision,generation,expires,background)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(asset) DO UPDATE SET request_id=excluded.request_id,token=excluded.token,system=excluded.system,principal=excluded.principal,principal_revision=excluded.principal_revision,deletion_epoch=excluded.deletion_epoch,revision=excluded.revision,generation=excluded.generation,expires=excluded.expires,background=excluded.background`,
+			v.AssetID, requestID, v.Lease, a.system, a.principal, a.revision, a.epoch, v.Revision, v.Generation, v.ExpiresAt.UnixMilli(), background)
 		if e == nil {
 			out = v
 		}
