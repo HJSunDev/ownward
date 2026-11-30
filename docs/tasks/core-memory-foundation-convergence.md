@@ -490,10 +490,10 @@
   - **当前状态：** 已完成
   - **完成依据：** 核心与验收适配提交 `15c4dd3`、`d13f4c1`（组合身份 `e3538210ef50e21417e13438157a5489ee1fe4529a4a7c8b530d7f41051b60c4`）；隔离构建正式控制台候选包 `0.2.0-unit1-r10`（`366.74 MiB <= 384 MiB`，EXE SHA-256 `f18f212bffeab39f6fdf880e6f975368ade6242be2f936188e65e1a6fe0c0340`，PE CUI = `3`，冻结交接件已留存供单元二实库直开与备份恢复交接核验）；Windows `amd64` 本机全套离线门禁、真实向量单测非跳过、ConPTY `F1–F4`、`D1–D3`、`M0-a～M4` 及 `codex-ownward-worker` R10 独立代码审查与正式包冷验全部通过（`collab/threads/20261129-core-memory-convergence-a1f4/codex-unit1-r10-review.md`，`external_api_calls = 0`；Linux/macOS 远端跨平台 CI 矩阵与 Ubuntu 专属 `go test -race ./...` 在零推送离线边界下未在本机执行）。
 
-- [ ] **7. 执行单元二：落地唯一确定性前台写主链、`20,480 KiB` 配额与本地向量抢占调度、交付点递归组织重验及单轮直取/无状态导航闭环。**
-  - [ ] **门禁 A（开工实现前）：** 待执行
-  - [ ] **门禁 B（代码落定、转入构建与实测前）：** 待执行
-  - [ ] **门禁 C（反例返修前持续生效、达标收口时勾选）：** 待执行
+- [x] **7. 执行单元二：落地唯一确定性前台写主链、`20,480 KiB` 配额与本地向量抢占调度、交付点递归组织重验及单轮直取/无状态导航闭环。**
+  - [x] **门禁 A（开工实现前）：** 已重读《高效工作方法》，一次性核清唯一前台写主链与 `organization_execution` 未领取按需/已领取租约共存状态表、`client_operation_id` 跨纪元重放与单调用闪断重连边界、`20,480 KiB` 四分块配额与 `llama.go` 抢占队列、`AuthorizeDeliveryWithOrganizations` 递归闭包重验及 `ownward_search`（`48,000` 字符预算 + `srch1:`）/`nav3:` 零写游标契约，并在成批改码前与搭档对齐关键边界。
+  - [x] **门禁 B（代码落定、转入构建与实测前）：** 已重读《高效工作方法》，完成单元二全量契约重封（`ec3049774db3f4f850fc730322712e8fbe96ba4995b2474aebf14aaffc1e84db`）、`gofmt`、`go mod verify`、`go vet ./...`、全仓 `go test ./...`（含真实向量包 `TestManagedSelectedBundle` 非跳过通过及 R2/R3/R4 全部反例回归）、`go build ./...`、5 个 Python `unittest` 目录（585 项）与 `run.py check / self-check`，并在隔离临时目录构建候选发布包 `0.2.0-unit2-r4`（EXE SHA-256 `f34a75fe8c45abe83459bc6d0c39039add457d2ffa82803185d72273d79a70d2`，`external_api_calls = 0`）。
+  - [x] **门禁 C（反例返修前持续生效、达标收口时勾选）：** 已按《高效工作方法》从底层共享机制收敛 R1～R4 全部复核发现（含 CLI 委托首发前校验非零代次与断响应回退同键同代次对账、裸 HTTP 直连补身份与单元一 `deferred-v1` 回执摘要兼容、同时间边界租约到期自动唤醒与前台预算让渡后断点续接、当前页前 8 名直取与 `<= 256 KiB` 原位分块序列化缓冲及单条/多条续页 `<= 48,000` UTF-16 码元终检），获 `codex-ownward-worker` R4 独立代码审查与正式发布包冷验放行。
   - **交付成果与包含范围：**
     1. **唯一确定性前台写主链、有界写重试与无守护/无执行器接续（承接 `3.2 §2.3 & §3.1–3.2`）：** 彻底移除 `OWNWARD_DEFERRED_WRITE` 分支，使 `ownward_create / create_batch / update` 前台仅执行分块、显式关系与词法倒排提交并即刻返回 `MutationResult`（`0 ms` 词法立即可查）；实现可选显式 `client_operation_id`（CLI `--operation-id` / MCP 字段与 `_meta`）跨进程精确重放，及未传时单次调用内存 `op_id` 的 `mcp-http` 闪断重连（并发/先后同文新建互不碰撞）；落地守护内建 `<= 2` 条微批 `<= 320B` 本地向量工作器及无守护 CLI 直写后的三条确定性接续路径（下次守护启动扫描、`ownward maintain` 同步消费、无守护 CLI `ownward search` `<= 400 ms / 8 条` 有界追平），确保无外部语义执行器时原文读取、词法检索、显式更正、短文本本地向量与待办可见性完整闭环。
     2. **`20,480 KiB` 四分块配额与 `embedding/llama.go` 前台抢占/优雅退化（承接 `3.2 §3.2`）：** 改造 `internal/resourcebudget/budget.go` 实现 `AcquireBackground`（控制池 `4,096 KiB` + 开库常驻缓存 `4,224 KiB` + 后台硬子上限 `backgroundMax = 3,840 KiB`［含将 `streaming_rebuild.go` 工作区收敛为 `3,584 KiB`、`foregroundWaiters > 0` 即让渡］，恒留 `>= 8,320 KiB` 保障至少 2 个 `4,096 KiB` 前台 `ExecuteStream` 免竞争获批）；改造 `internal/embedding/llama.go` 用前台高优队列抢占后台 `<= 2` 条微批，并为热态查询向量设置 `450 ms` 子超时自动降级至确定性词法 + 显式/既有图检索（标记 `vector_degraded: true`）。
@@ -501,11 +501,11 @@
     4. **`ownward_search` 单轮可核验直取、`srch1:` 排序模式游标、零写库 `nav3:` 游标与知行契约对齐（承接 `3.2 §2.3 & §4.1–4.2`）：** 实现 `ownward_search` 四重门单轮直取（`<= 512` 字符且 `<= 1,536` 字节、无外联更正、复用 `writeInformation + writeReadBasisRange` 生成与 `ownward_read / check` 逐字符相等的 `basis`）、覆盖整份序列化输出的 `MaxSearchResponseChars = 48,000` 统一计量、最小 `<= 4,096` 字符定位卡（`has_unshown_clarifications: true`）及绑定库纪元与 `(retrieval_mode, vector_space_id, query_vector_sha256)` 的 `srch1:` 续页游标（纪元变化或向量可用性双向切换均返回 `ErrSearchSnapshotChanged`）；将 `ownward_navigate` 改为无状态签名压缩游标 `nav3:` 实现全部分支零 SQLite 写入；拆分 `ownward_semantic_work` 已有快照免写锁快路径并诚实标 `readOnlyHint: false`（仅 9 个零写工具标 `readOnlyHint: true`，全部单工具 `description` 控在 `120～420` 字符 `<= 2,048`）；升级 `internal/productrules` 为 `ownward.product-rules/v5`，重封 `current-collaborative.json` 并同步对齐受影响套件断言。
   - **依赖与隔离边界：** 承接单元一已提交基线，复用非受保护 `dist/isolated-vector-bundle/`；全程隔离目录 + 离线夹具，`external_api_calls = 0`。
   - **可判定完成条件：** ① 全部新增/变更契约完成重封（`ownward-composition verify`），本机 Windows `amd64` 离线执行项（`gofmt`、`go mod verify`、`go vet ./...`、`go test ./...`、`go build ./...`、隔离 `ownward-release --build`、5 个 Python `unittest` 目录及 `run.py check / self-check`，含真实向量样本测试非跳过）全部通过，并如实记录未在本机执行的跨平台 CI 矩阵项；② **跨单元 `v2` 原库直开与普通备份恢复双路径交接用例通过**（先用单元一发布产物新建 `v2` 库、写入有效独立组织与 `A` 依赖 `B` 的组织、再写入 `C qualifies B` 后导出普通 `.zip` 备份，随后用单元二发布产物分别核验：ⓐ **直接打开单元一原库**——不受更正影响的活动组织仍可用、失效摘要不可见、全部权威原文 100% 保全；ⓑ **在另一隔离目录 `restore` 普通备份**——组织重建前全部权威原文保全、词法立即可查、无继承的语义组织与依赖、存活资产正确登记 `semantic_jobs(reason='restored')`，且后续重新发布的组织遵守 `v2` 纪元合同），且第 `6.2` 节样本 `A / B / C` 与反例 `S1`、`S2`、双并发 `4 MiB` 流预算、200 条后台微批抢占、有界写重试与知行投影规则校验全部实测通过；③ 经 `codex-ownward-worker` 独立代码审查与真实 CLI/MCP 冷执行验收通过，并在工作分支完成本单元功能拆分提交。
-  - **当前状态：** 待开始
-  - **完成依据：** 待验收通过后填写
+  - **当前状态：** 已完成
+  - **完成依据：** 核心功能与回归测试提交 `116da95`（组合身份 `ec3049774db3f4f850fc730322712e8fbe96ba4995b2474aebf14aaffc1e84db`）；隔离构建正式控制台候选包 `0.2.0-unit2-r4`（`366.99 MiB <= 384 MiB`，EXE SHA-256 `f34a75fe8c45abe83459bc6d0c39039add457d2ffa82803185d72273d79a70d2`）；Windows `amd64` 本机全套离线门禁、真实向量单测非跳过、单元一冻结产物 `f18f212b...` 原库直开 `ⓐ` 与普通 `.zip` 备份恢复 `ⓑ` 双路径交接、第 `6.2` 节样本 `A / B / C` 与反例 `S1 / S2`、双并发 `4 MiB` 流预算及 `codex-ownward-worker` R4 独立代码审查与正式发布包冷验全部通过（`external_api_calls = 0`；Linux/macOS 远端跨平台 CI 矩阵与 Ubuntu 专属 `go test -race ./...` 在零推送离线边界下未在本机执行）。
 
 - [ ] **8. 执行单元三：冻结候选发布包构建、`20,000` 条生产存储与资源门禁实测、两组离线预期对照全量取证、分层文档收敛与双盲终验合入本地 `develop`。**
-  - [ ] **门禁 A（开工实现前）：** 待执行
+  - [x] **门禁 A（开工实现前）：** 已重读《高效工作方法》、`maintain-project-docs` 与 `write-for-readers` 技能，一次性核清 `product_resource/verify.py` 冷启预置向量/混合检索断言与热态短文嵌入吞吐计量口径、最终候选 40 位提交 SHA 绑定要求、102 篇基线文档保留/改写精确清单（含从 Git 对象 `070a2ef` 取回进场前 `engineering-backlog.md` 四事项）及现行 `HEAD` / 历史 `e8b5af3` 双层链接静态核验规则，在稳定成批改完后再一次性执行重型构建与 `20,000` 条门禁。
   - [ ] **门禁 B（代码落定、转入构建与实测前）：** 待执行
   - [ ] **门禁 C（反例返修前持续生效、达标收口时勾选）：** 待执行
   - **交付成果与包含范围：**
