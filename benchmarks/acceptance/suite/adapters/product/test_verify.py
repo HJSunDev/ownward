@@ -1411,7 +1411,7 @@ class ProductAdapterTests(unittest.TestCase):
                     CREATE TABLE payloads(id TEXT PRIMARY KEY, content_bytes INTEGER NOT NULL, details_bytes INTEGER NOT NULL, digest TEXT NOT NULL);
                     CREATE TABLE content_chunks(payload TEXT NOT NULL, part INTEGER NOT NULL, ordinal INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(payload,part,ordinal));
                     CREATE TABLE assets(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, deleted INTEGER NOT NULL);
-                    CREATE TABLE access_principals(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, credential TEXT NOT NULL, permissions INTEGER NOT NULL);
+                    CREATE TABLE authority_header(singleton INTEGER PRIMARY KEY, data BLOB NOT NULL);
                     CREATE TABLE generations(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, space TEXT NOT NULL, state TEXT NOT NULL);
                     CREATE TABLE derived_state(singleton INTEGER PRIMARY KEY, generation TEXT NOT NULL, epoch INTEGER NOT NULL);
                     CREATE TABLE organizations(id INTEGER PRIMARY KEY AUTOINCREMENT, gen_id INTEGER NOT NULL, asset TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, state TEXT NOT NULL, status TEXT NOT NULL, work_id TEXT NOT NULL, expected INTEGER NOT NULL DEFAULT 0);
@@ -1420,7 +1420,7 @@ class ProductAdapterTests(unittest.TestCase):
                     INSERT INTO payloads VALUES('p1', 5, 2, 'fixed_digest');
                     INSERT INTO content_chunks VALUES('p1', 0, 0, X'68656c6c6f'), ('p1', 1, 0, X'7b7d');
                     INSERT INTO assets VALUES('a1', 1, 't0', 't0', 'general', 'p1', 0);
-                    INSERT INTO access_principals VALUES('owner', 1, 'cred1', 7);
+                    INSERT INTO authority_header VALUES(1, X'7b2273797374656d223a227331227d');
                     INSERT INTO generations(id, space, state) VALUES('g1', 'sp1', 'active');
                     INSERT INTO derived_state VALUES(1, 'g1', 1);
                     INSERT INTO organizations(id, gen_id, asset, revision, snapshot, state, status, work_id, expected) VALUES(1, 1, 'a1', 1, 'sn1', 'active', 'ready', 'w1', 0);
@@ -1451,12 +1451,12 @@ class ProductAdapterTests(unittest.TestCase):
                 tampered_graph = verify._tree_sha256(data)
                 self.assertNotEqual(before, tampered_graph)
                 conn2.execute("UPDATE graph_links SET type = 'supports' WHERE organization=1")
-                # Tamper access_principals permissions -> MUST change digest!
-                conn2.execute("UPDATE access_principals SET permissions = 0 WHERE id='owner'")
+                # Tamper authority_header data -> MUST change digest!
+                conn2.execute("UPDATE authority_header SET data = X'7b2273797374656d223a227332227d' WHERE singleton=1")
                 conn2.commit()
                 tampered_auth = verify._tree_sha256(data)
                 self.assertNotEqual(before, tampered_auth)
-                conn2.execute("UPDATE access_principals SET permissions = 7 WHERE id='owner'")
+                conn2.execute("UPDATE authority_header SET data = X'7b2273797374656d223a227331227d' WHERE singleton=1")
                 # Add lexical postings and verify deleting postings changes logical digest!
                 conn2.execute("CREATE TABLE postings(term BLOB NOT NULL, payload INTEGER NOT NULL, frequency INTEGER NOT NULL, PRIMARY KEY(term,payload))")
                 conn2.execute("INSERT INTO postings VALUES(X'6162', 1, 2)")
@@ -1486,9 +1486,9 @@ class ProductAdapterTests(unittest.TestCase):
             data_dir = deployment_parent / "data"
             rt = verify.support.OwnwardRuntime(root / "missing-ownward.exe", data_dir, inherited_env, startup_seconds=1)
             eff_env = rt._prepare_runtime_environment()
-            vault_roots = verify.support._candidate_vault_roots(eff_env)
-            self.assertTrue(all(v.resolve().is_relative_to(deployment_parent.resolve()) for v in vault_roots))
-            self.assertTrue(all(not v.resolve().is_relative_to(synthetic_host.resolve()) for v in vault_roots))
+            isolated_roots = verify.support._isolated_account_roots(eff_env)
+            self.assertTrue(all(v.resolve().is_relative_to(deployment_parent.resolve()) for v in isolated_roots))
+            self.assertTrue(all(not v.resolve().is_relative_to(synthetic_host.resolve()) for v in isolated_roots))
             rt.close()
             leftover = [p for p in deployment_parent.glob(".ownward-runtime-account-*")]
             self.assertEqual([], leftover)

@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
-import hashlib
 import http.client
 import json
 import os
@@ -51,6 +48,15 @@ def isolated_account_environment(base_environment: Mapping[str, str], account_ro
     return env
 
 
+def _isolated_account_roots(environment: Mapping[str, str]) -> list[Path]:
+    roots: list[Path] = []
+    for key in _ISOLATED_ACCOUNT_KEYS:
+        raw = str(environment.get(key, "")).strip()
+        if raw:
+            roots.append(Path(raw))
+    return roots
+
+
 def _has_explicit_isolated_account_root(environment: Mapping[str, str]) -> bool:
     raw = str(environment.get(ISOLATED_ACCOUNT_ENV_VAR, "")).strip()
     if not raw:
@@ -59,101 +65,10 @@ def _has_explicit_isolated_account_root(environment: Mapping[str, str]) -> bool:
         isolated_root = Path(raw).resolve()
     except OSError:
         return False
-    roots = _candidate_vault_roots(environment)
-    return bool(roots) and all(candidate.resolve().is_relative_to(isolated_root) for candidate in roots)
-
-
-def _unprotect_secret(data: bytes) -> str:
-    if os.name != "nt":
-        return data.decode("utf-8")
-
-    class _DataBlob(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
-    crypt32.CryptUnprotectData.argtypes = [
-        ctypes.POINTER(_DataBlob),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(_DataBlob),
-    ]
-    crypt32.CryptUnprotectData.restype = wintypes.BOOL
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.LocalFree.restype = ctypes.c_void_p
-
-    buf = ctypes.create_string_buffer(data, len(data))
-    in_blob = _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)) if data else None)
-    out_blob = _DataBlob()
-    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x1, ctypes.byref(out_blob)):
-        raise MCPError("Unable to unprotect local owner credential via DPAPI")
-    try:
-        raw = ctypes.string_at(out_blob.pbData, out_blob.cbData) if out_blob.cbData else b""
-    finally:
-        if out_blob.pbData:
-            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
-    return raw.decode("utf-8")
-
-
-def _vault_key_path(vault_root: Path, system: str, connection: str, scope: str) -> Path:
-    key = f"{system}\x00{connection}"
-    if scope:
-        key += f"\x00instance\x00{scope}"
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    return vault_root / f"{digest}.key"
-
-
-def _vault_load(vault_root: Path, system: str, connection: str, scope: str) -> str | None:
-    path = _vault_key_path(vault_root, system, connection, scope)
-    if not path.is_file() and scope:
-        path = _vault_key_path(vault_root, system, connection, "")
-    if not path.is_file():
-        return None
-    return _unprotect_secret(path.read_bytes())
-
-
-def _candidate_vault_roots(environment: Mapping[str, str]) -> list[Path]:
-    roots: list[Path] = []
-    if os.name == "nt":
-        home = environment.get("USERPROFILE") or os.path.expanduser("~")
-        appdata = environment.get("APPDATA") or str(Path(home) / "AppData" / "Roaming")
-        home_clean = os.path.normpath(home)
-        appdata_clean = os.path.normpath(appdata)
-        expected_roaming = os.path.normpath(os.path.join(home_clean, "AppData", "Roaming"))
-        if appdata_clean.lower() == expected_roaming.lower():
-            roots.append(Path(home_clean) / ".ownward" / "connections")
-        roots.append(Path(appdata_clean) / "Ownward" / "connections")
-        roots.append(Path(home_clean) / ".ownward" / "connections")
-    else:
-        xdg = environment.get("XDG_CONFIG_HOME")
-        home = environment.get("HOME") or os.path.expanduser("~")
-        if xdg:
-            roots.append(Path(xdg) / "Ownward" / "connections")
-        roots.append(Path(home) / "Library" / "Application Support" / "Ownward" / "connections")
-        roots.append(Path(home) / ".config" / "Ownward" / "connections")
-    deduped: list[Path] = []
-    seen: set[str] = set()
-    for candidate in roots:
-        norm = os.path.normcase(os.path.normpath(str(candidate)))
-        if norm not in seen:
-            seen.add(norm)
-            deduped.append(candidate)
-    return deduped
-
-
-def _candidate_data_scopes(data_directory: Path) -> list[str]:
-    candidates: list[str] = []
-    for raw in (str(data_directory.resolve()), os.path.abspath(str(data_directory))):
-        cleaned = os.path.normpath(raw.removeprefix("\\\\?\\"))
-        if os.name == "nt":
-            cleaned = cleaned.lower()
-        scope = "local-recovery:" + hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-        if scope not in candidates:
-            candidates.append(scope)
-    return candidates
+    roots = _isolated_account_roots(environment)
+    return len(roots) == len(_ISOLATED_ACCOUNT_KEYS) and all(
+        candidate.resolve().is_relative_to(isolated_root) for candidate in roots
+    )
 
 
 def _control_json_request(
@@ -164,14 +79,11 @@ def _control_json_request(
     bearer_token: str,
     timeout_seconds: float,
     *,
-    principal: str = "",
     body: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     headers = {"Accept": "application/json"}
     if bearer_token:
         headers["Authorization"] = "Bearer " + bearer_token
-    if principal:
-        headers["X-Ownward-Principal"] = principal
     payload: bytes | None = None
     if body is not None:
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -189,92 +101,25 @@ def _control_json_request(
         conn.close()
 
 
-def _bootstrap_local_owner(
+def _fetch_operation_generation(
     endpoint: str,
     bearer_token: str,
-    data_directory: Path,
-    environment: Mapping[str, str],
     timeout_seconds: float,
-) -> tuple[str, int]:
+) -> int:
     parsed = urlsplit(endpoint)
     if parsed.hostname is None or parsed.port is None:
-        return "", 0
-    status, identity = _control_json_request(
+        return 0
+    gen_status, gen_body = _control_json_request(
         parsed.hostname,
         parsed.port,
         "GET",
-        "/__ownward/control/identity",
+        "/__ownward/control/generation",
         bearer_token,
         timeout_seconds,
     )
-    if status != 200 or identity is None:
-        return "", 0
-    system_id = str(identity.get("system_id", "")).strip()
-    roots = _candidate_vault_roots(environment)
-    scopes = _candidate_data_scopes(data_directory)
-
-    matched_root: Path | None = None
-    matched_scope: str = scopes[0]
-    for root in roots:
-        for scope in scopes:
-            if _vault_key_path(root, scope, "owner-recovery", scope).is_file():
-                matched_root = root
-                matched_scope = scope
-                break
-        if matched_root is not None:
-            break
-    if matched_root is None:
-        matched_root = roots[0]
-
-    def _fetch_generation(cred: str) -> int:
-        gen_status, gen_body = _control_json_request(
-            parsed.hostname,
-            parsed.port,
-            "GET",
-            "/__ownward/control/generation",
-            bearer_token,
-            timeout_seconds,
-            principal=cred,
-        )
-        if gen_status == 200 and gen_body is not None:
-            return int(gen_body.get("generation", 0) or 0)
-        return 0
-
-    if system_id:
-        existing = _vault_load(matched_root, system_id, "owner", matched_scope)
-        if existing:
-            self_status, _ = _control_json_request(
-                parsed.hostname,
-                parsed.port,
-                "GET",
-                "/__ownward/control/self",
-                bearer_token,
-                timeout_seconds,
-                principal=existing,
-            )
-            if self_status == 200:
-                return existing, _fetch_generation(existing)
-
-    recovery = _vault_load(matched_root, matched_scope, "owner-recovery", matched_scope)
-    if not recovery:
-        raise MCPError("Ownward MCP local owner recovery channel was not initialized")
-    rec_status, rec_body = _control_json_request(
-        parsed.hostname,
-        parsed.port,
-        "POST",
-        "/__ownward/control/recover",
-        bearer_token,
-        timeout_seconds,
-        principal=recovery,
-        body={},
-    )
-    if rec_status != 200 or rec_body is None:
-        raise MCPError(f"Ownward MCP local owner bootstrap failed with HTTP {rec_status}")
-    resolved_system = str(rec_body.get("system_id", "")).strip()
-    owner_credential = _vault_load(matched_root, resolved_system, "owner", matched_scope)
-    if not owner_credential:
-        raise MCPError("Ownward MCP local owner credential could not be loaded after bootstrap")
-    return owner_credential, _fetch_generation(owner_credential)
+    if gen_status == 200 and gen_body is not None:
+        return int(gen_body.get("generation", 0) or 0)
+    return 0
 
 
 def product_instructions(client: Any) -> str:
@@ -297,13 +142,11 @@ class StreamableHTTPClient:
         endpoint: str,
         timeout_seconds: float,
         bearer_token: str = "",
-        principal_credential: str = "",
         operation_generation: int = 0,
     ) -> None:
         self.endpoint = endpoint
         self.timeout_seconds = timeout_seconds
         self.bearer_token = bearer_token
-        self.principal_credential = principal_credential
         self.operation_generation = operation_generation
         parsed = urlsplit(endpoint)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.port is None:
@@ -339,8 +182,6 @@ class StreamableHTTPClient:
             headers["Mcp-Session-Id"] = self._session_id
         if self.bearer_token:
             headers["Authorization"] = "Bearer " + self.bearer_token
-        if self.principal_credential:
-            headers["X-Ownward-Principal"] = self.principal_credential
         if extra_headers:
             headers.update(extra_headers)
         return headers
@@ -361,7 +202,6 @@ class StreamableHTTPClient:
                 assert connection.sock is not None
                 connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self._connection = connection
-            # A reused connection must follow the current operation budget too.
             connection.timeout = self.timeout_seconds
             if connection.sock is not None:
                 connection.sock.settimeout(self.timeout_seconds)
@@ -581,18 +421,15 @@ class OwnwardRuntime:
                 break
             if not endpoint.startswith("http://127.0.0.1:"):
                 raise MCPError(f"Ownward MCP did not publish a loopback endpoint: {output[-2000:]}")
-            principal_credential, operation_generation = _bootstrap_local_owner(
+            operation_generation = _fetch_operation_generation(
                 endpoint,
                 self._bearer_token,
-                self.data_directory,
-                effective_env,
                 self.startup_seconds,
             )
             self.client = StreamableHTTPClient(
                 endpoint,
                 self.operation_seconds,
                 self._bearer_token,
-                principal_credential=principal_credential,
                 operation_generation=operation_generation,
             )
         except BaseException:

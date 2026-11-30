@@ -38,7 +38,7 @@ class VerifyProductionStorageReportTests(unittest.TestCase):
             "thresholds_sha256": verify.sha256(self.thresholds_path),
             "active_composition": self.comp_id,
             "active_kernel_generation": self.kern_id,
-            "sqlite_format": 1,
+            "sqlite_format": 2,
             "derived_layout": 1,
             "derived_schema": "ownward.derived/v5",
             "embedding_space": self.space_id,
@@ -175,11 +175,11 @@ class VerifyProductionStorageReportTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "formal gate mode"):
                 self._validate(bad)
 
-    def test_rejects_non_v1_sqlite_format_or_layout(self) -> None:
-        for patch in ({"sqlite_format": 7}, {"derived_layout": 2}, {"derived_schema": "ownward.derived/v4"}):
+    def test_rejects_non_v2_sqlite_format_or_layout(self) -> None:
+        for patch in ({"sqlite_format": 1}, {"sqlite_format": 7}, {"derived_layout": 2}, {"derived_schema": "ownward.derived/v4"}):
             bad = copy.deepcopy(self.valid_report)
             bad.update(patch)
-            with self.assertRaisesRegex(RuntimeError, "SQLite format 1 / derived layout 1"):
+            with self.assertRaisesRegex(RuntimeError, "SQLite format 2 / derived layout 1"):
                 self._validate(bad)
 
     def test_failed_report_produces_distinct_failure_message(self) -> None:

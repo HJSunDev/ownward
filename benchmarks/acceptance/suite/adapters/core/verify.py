@@ -43,22 +43,10 @@ ALLOWED_NONEMPTY_BACKUP_TABLES = frozenset({
     "asset_originals",
     "explicit_links",
     "authority_header",
-    "authority_items",
-    "control_records",
     "access_header",
-    "access_principals",
     "operation_receipts",
     "source_epochs",
     "reclaim_jobs",
-    "owner_drafts",
-    "owner_draft_grants",
-    "owner_draft_delegations",
-    "owner_draft_invitations",
-    "owner_draft_requests",
-    "owner_events",
-    "owner_event_access",
-    "owner_event_relation_changes",
-    "owner_operation_times",
     "forget_operations",
     "forget_targets",
     "lexical_documents",
@@ -77,7 +65,6 @@ STRIPPED_DERIVED_TABLES = (
     "vector_filter_pages",
     "vector_blocks",
     "vectors",
-    "precomputed_vectors",
     "organization_heads",
     "organization_headers",
     "organization_chunks",
@@ -98,8 +85,6 @@ STRIPPED_DERIVED_TABLES = (
     "generations",
     "organization_execution",
     "rebuild_state",
-    "upgrade_sessions",
-    "upgrade_progress",
 )
 
 
@@ -746,11 +731,6 @@ def _run_verification(
         )
     finally:
         wiped_check.close()
-    run_json(
-        [str(args.binary), "recover-owner", "--data-dir", str(assets_only_data)],
-        timeout=60,
-        env=environment,
-    )
     assets_only_rebuild, _ = run_json(
         [str(args.binary), "rebuild", "--data-dir", str(assets_only_data)],
         timeout=300,

@@ -418,10 +418,10 @@ def validate_production_storage_report(
         "production storage report is missing or mismatched on generator_version",
     )
     require(
-        performance.get("sqlite_format") == 1
+        performance.get("sqlite_format") == 2
         and performance.get("derived_layout") == 1
         and performance.get("derived_schema") == "ownward.derived/v5",
-        "production storage report did not measure first-version SQLite format 1 / derived layout 1 / derived_schema v5",
+        "production storage report did not measure SQLite format 2 / derived layout 1 / derived_schema v5",
     )
     active_comp = performance.get("active_composition")
     active_kern = performance.get("active_kernel_generation")
