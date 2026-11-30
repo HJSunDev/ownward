@@ -289,11 +289,69 @@ def call(client: Any, name: str, arguments: dict[str, Any]) -> Any:
     return result, (time.perf_counter() - started) * 1000
 
 
-def run_cold_samples(binary: Path, workspace: Path, environment: dict[str, str], count: int) -> tuple[list[dict[str, float]], list[dict[str, Any]]]:
-    durations: list[dict[str, float]] = []
+def _run_cli_json(binary: Path, args: list[str], environment: dict[str, str], *, timeout: float = 60.0) -> dict[str, Any]:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    completed = subprocess.run(
+        [str(binary), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=environment,
+        timeout=timeout,
+        creationflags=flags,
+    )
+    require(
+        completed.returncode == 0,
+        f"Ownward CLI {args[0] if args else ''} failed ({completed.returncode}): {completed.stderr.strip()}",
+    )
+    value = json.loads(completed.stdout)
+    require(isinstance(value, dict), f"Ownward CLI {args[0] if args else ''} did not emit a JSON object")
+    return value
+
+
+def _require_hybrid_search_result(result: Any, label: str) -> None:
+    require(isinstance(result, dict), f"{label} did not return a JSON object")
+    require(
+        result.get("vector_degraded") is False,
+        f"{label} degraded instead of executing hybrid vector search (vector_degraded={result.get('vector_degraded')!r})",
+    )
+    hits = result.get("results")
+    require(
+        isinstance(hits, list)
+        and any(isinstance(item, dict) and "semantic" in (item.get("signals") or []) for item in hits),
+        f"{label} returned no hit carrying the 'semantic' vector signal",
+    )
+
+
+def run_cold_samples(binary: Path, workspace: Path, environment: dict[str, str], count: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    durations: list[dict[str, Any]] = []
     samples: list[dict[str, Any]] = []
     for index in range(count):
         data_dir = workspace / f"cold-{index + 1}"
+        _run_cli_json(
+            binary,
+            [
+                "create",
+                "--data-dir",
+                str(data_dir),
+                "--content",
+                "旅行准备经验：出发前备妥护照复印件、离线导航地图与随身常用应急药品清单。",
+            ],
+            environment,
+            timeout=30,
+        )
+        seeded_counts = _run_cli_json(
+            binary,
+            ["maintain", "--data-dir", str(data_dir)],
+            environment,
+            timeout=60,
+        )
+        require(seeded_counts.get("pending") == 1, f"cold-{index + 1} pre-seed maintain did not persist short vector")
+        require(
+            not (data_dir / "runtime" / "mcp-service.json").exists()
+            and not (data_dir / "runtime" / "mcp-control.json").exists(),
+            f"cold-{index + 1} pre-seed left an active daemon descriptor before cold measurement",
+        )
         started = time.perf_counter()
         runtime = OwnwardRuntime(binary, data_dir, environment, startup_seconds=15, operation_seconds=15)
         runtime.__enter__()
@@ -301,10 +359,30 @@ def run_cold_samples(binary: Path, workspace: Path, environment: dict[str, str],
             require(runtime.client is not None and runtime.process is not None, "Ownward runtime did not start")
             server_ms = (time.perf_counter() - started) * 1000
             with TreeSampler(runtime.process.pid) as sampler:
-                _, query_ms = call(runtime.client, "ownward_search", {"query": "如何恢复我此前记录的旅行准备经验？", "limit": 10})
+                search_result, query_ms = call(
+                    runtime.client,
+                    "ownward_search",
+                    {"query": "如何恢复我此前记录的旅行准备经验？", "limit": 10},
+                )
                 total_ms = (time.perf_counter() - started) * 1000
+                sampler.samples.append(sample_tree(runtime.process.pid))
                 time.sleep(0.1)
-            durations.append({"server_start_ms": server_ms, "first_query_ms": query_ms, "total_ms": total_ms})
+            _require_hybrid_search_result(search_result, f"cold-{index + 1} first hybrid search")
+            cold_process_names = {
+                str(proc["name"]).lower()
+                for sample in sampler.samples
+                for proc in sample.get("processes", [])
+            }
+            observed_model = "llama-server.exe" in cold_process_names
+            require(observed_model, f"cold-{index + 1} process tree did not contain llama-server.exe")
+            durations.append({
+                "server_start_ms": server_ms,
+                "first_query_ms": query_ms,
+                "total_ms": total_ms,
+                "vector_degraded": False,
+                "semantic_signal": True,
+                "observed_model_runtime": observed_model,
+            })
             samples.extend(sampler.samples)
         finally:
             runtime.close()
@@ -312,21 +390,54 @@ def run_cold_samples(binary: Path, workspace: Path, environment: dict[str, str],
 
 
 def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str], query_count: int, document_count: int, idle_seconds: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    runtime = OwnwardRuntime(binary, workspace / "workload", environment, startup_seconds=15, operation_seconds=30)
+    workload_dir = workspace / "workload"
+    runtime = OwnwardRuntime(binary, workload_dir, environment, startup_seconds=15, operation_seconds=30)
     runtime.__enter__()
     try:
         require(runtime.client is not None and runtime.process is not None, "Ownward runtime did not start")
-        _, _ = call(runtime.client, "ownward_search", {"query": "预热本地向量能力", "limit": 10})
+        warmup_created, _ = call(
+            runtime.client,
+            "ownward_create",
+            {
+                "content": "预热本地向量能力：核心记忆引擎默认使用随包本地模型计算短文本向量。",
+                "source": {"actor": "delivery-resource", "ref": "warmup-0"},
+            },
+        )
+        require(isinstance(warmup_created, dict) and isinstance(warmup_created.get("information"), dict), "warmup create failed")
+        warmup_counts = _run_cli_json(
+            binary,
+            ["maintain", "--data-dir", str(workload_dir)],
+            runtime.runtime_environment,
+            timeout=60,
+        )
+        require(warmup_counts.get("pending") == 1, "warmup maintain did not persist short vector")
+        warmup_search, _ = call(runtime.client, "ownward_search", {"query": "预热本地向量能力与短文本向量计算", "limit": 10})
+        _require_hybrid_search_result(warmup_search, "warmup hybrid search")
+
         query_latencies: list[float] = []
         documents = [
             {"content": f"长期信息样本 {index + 1}：用户在不同阶段总结的可复用方法与适用场景。", "source": {"actor": "delivery-resource", "ref": f"doc-{index + 1}"}}
             for index in range(document_count)
         ]
         with TreeSampler(runtime.process.pid) as working_sampler:
-            created, document_ms = call(runtime.client, "ownward_create_batch", {"items": documents})
+            embed_started = time.perf_counter()
+            created, _ = call(runtime.client, "ownward_create_batch", {"items": documents})
             require(isinstance(created, dict) and len(created.get("results", [])) == document_count, "document embedding workload did not persist every item")
+            batch_counts = _run_cli_json(
+                binary,
+                ["maintain", "--data-dir", str(workload_dir)],
+                runtime.runtime_environment,
+                timeout=60,
+            )
+            document_ms = (time.perf_counter() - embed_started) * 1000
+            require(
+                batch_counts.get("pending") == 1 + document_count,
+                f"document embedding maintain did not persist vectors for all {document_count} items (counts={batch_counts})",
+            )
+            working_sampler.samples.append(sample_tree(runtime.process.pid))
             for index in range(query_count):
-                _, latency = call(runtime.client, "ownward_search", {"query": f"第 {index + 1} 次查找可复用方法和适用场景", "limit": 10})
+                warm_search, latency = call(runtime.client, "ownward_search", {"query": f"第 {index + 1} 次查找可复用方法和适用场景", "limit": 10})
+                _require_hybrid_search_result(warm_search, f"warm query {index + 1}")
                 query_latencies.append(latency)
         # Working allocations may finish reclamation immediately after the last
         # query. Stable idle starts only after this fixed settling interval.
@@ -341,6 +452,7 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             "query_p95_ms": percentile(query_latencies, 0.95),
             "document_batch_ms": document_ms,
             "document_ms_per_item": document_ms / document_count,
+            "embedded_document_count": document_count,
             "working_peak_rss_bytes": max(sample["rss_bytes"] for sample in working_sampler.samples),
             "idle_rss_bytes": after["rss_bytes"],
             "idle_cpu_percent": tree_cpu_percent(before, after),
@@ -617,6 +729,10 @@ def main() -> None:
 
     account_env_root = evidence_dir / ".isolated-account"
     environment = isolated_account_environment(os.environ, account_env_root)
+    environment["OWNWARD_ORGANIZATION_PROFILE"] = ""
+    environment["OWNWARD_EXTERNAL_INTELLIGENCE_SELECTION"] = str(
+        (REPOSITORY / "benchmarks" / "support" / "fixtures" / "external-intelligence-runtime.json").resolve()
+    )
     try:
         cold_ms, cold_samples = run_cold_samples(binary, workspace, environment, int(workload["cold_start_samples"]))
         warm, warm_samples = run_warm_workload(
@@ -666,11 +782,17 @@ def main() -> None:
     require(not package_evidence["runtime_confirmation_files"], "blank product state created a model-terms confirmation file")
 
     mib = 1024 * 1024
+    cold_all_hybrid = all(
+        item.get("observed_model_runtime") is True
+        and item.get("semantic_signal") is True
+        and item.get("vector_degraded") is False
+        for item in cold_ms
+    )
     checks = [
         check("release-package-completeness", True, file_count=len(package_files), embedding_space=embedding["space"]["id"]),
         check("installed-footprint", installed_bytes / mib <= limits["installed_footprint_mib_max"], actual_mib=installed_bytes / mib, maximum_mib=limits["installed_footprint_mib_max"]),
-        check("complete-process-tree", warm["observed_model_runtime"] is True, process_names=warm["observed_process_names"]),
-        check("cold-start", workload_evidence["cold_start_p95_ms"] <= limits["cold_start_p95_ms_max"], actual_p95_ms=workload_evidence["cold_start_p95_ms"], maximum_p95_ms=limits["cold_start_p95_ms_max"]),
+        check("complete-process-tree", warm["observed_model_runtime"] is True and cold_all_hybrid, process_names=warm["observed_process_names"], cold_hybrid_verified=cold_all_hybrid),
+        check("cold-start", workload_evidence["cold_start_p95_ms"] <= limits["cold_start_p95_ms_max"] and cold_all_hybrid, actual_p95_ms=workload_evidence["cold_start_p95_ms"], maximum_p95_ms=limits["cold_start_p95_ms_max"], hybrid_samples_passed=cold_all_hybrid),
         check("idle-resources", warm["idle_rss_bytes"] / mib <= limits["idle_process_tree_rss_mib_max"] and warm["idle_cpu_percent"] <= limits["idle_cpu_percent_max"], rss_mib=warm["idle_rss_bytes"] / mib, rss_maximum_mib=limits["idle_process_tree_rss_mib_max"], cpu_percent=warm["idle_cpu_percent"], cpu_maximum_percent=limits["idle_cpu_percent_max"]),
         check("working-resources", warm["working_peak_rss_bytes"] / mib <= limits["working_process_tree_rss_mib_max"], actual_peak_rss_mib=warm["working_peak_rss_bytes"] / mib, maximum_peak_rss_mib=limits["working_process_tree_rss_mib_max"]),
         check("embedding-throughput", warm["query_p95_ms"] <= limits["warm_query_p95_ms_max"] and warm["document_ms_per_item"] <= limits["document_embedding_ms_per_item_max"], query_p95_ms=warm["query_p95_ms"], query_maximum_ms=limits["warm_query_p95_ms_max"], document_ms_per_item=warm["document_ms_per_item"], document_maximum_ms_per_item=limits["document_embedding_ms_per_item_max"]),

@@ -71,14 +71,15 @@ type WorkloadCalibrationDisclosure struct {
 }
 
 type ProductionStorageOptions struct {
-	Scale      int
-	Dimensions int
-	Thresholds string
-	BinaryPath string
-	Candidate  string
-	Workspace  string
-	Profile    string
-	Diagnostic bool
+	Scale         int
+	Dimensions    int
+	Thresholds    string
+	BinaryPath    string
+	Candidate     string
+	Workspace     string
+	Profile       string
+	Diagnostic    bool
+	RetainDataDir string
 }
 
 type ProductionStorageCheck struct {
@@ -407,6 +408,21 @@ func RunProductionStorage(ctx context.Context, options ProductionStorageOptions)
 	for _, check := range report.Checks {
 		if !check.Passed {
 			report.Passed = false
+		}
+	}
+	if strings.TrimSpace(options.RetainDataDir) != "" {
+		retainAbs, rErr := filepath.Abs(strings.TrimSpace(options.RetainDataDir))
+		if rErr != nil {
+			return ProductionStorageReport{}, rErr
+		}
+		if _, sErr := os.Stat(retainAbs); sErr == nil {
+			return ProductionStorageReport{}, fmt.Errorf("retain-data-dir 目标路径已存在: %s", retainAbs)
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(retainAbs), 0o700); mkErr != nil {
+			return ProductionStorageReport{}, mkErr
+		}
+		if rnErr := os.Rename(dataDir, retainAbs); rnErr != nil {
+			return ProductionStorageReport{}, fmt.Errorf("移动已验证生产数据目录至 %s 失败: %w", retainAbs, rnErr)
 		}
 	}
 	return report, nil

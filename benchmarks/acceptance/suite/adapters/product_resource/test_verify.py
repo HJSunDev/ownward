@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import copy
+import itertools
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import verify
 
@@ -205,6 +208,176 @@ class VerifyProductionStorageReportTests(unittest.TestCase):
         shallow_tree["breakdown"]["vectors_btree_depth"] = 2
         with self.assertRaisesRegex(RuntimeError, "steady-state structure"):
             self._validate(shallow_tree)
+
+
+class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
+    def test_require_hybrid_search_result_rejects_degraded_or_lexical_only(self) -> None:
+        verify._require_hybrid_search_result(
+            {"vector_degraded": False, "results": [{"id": "a1", "signals": ["lexical", "semantic"]}]},
+            "sample",
+        )
+        with self.assertRaisesRegex(RuntimeError, "degraded"):
+            verify._require_hybrid_search_result(
+                {"vector_degraded": True, "results": [{"id": "a1", "signals": ["semantic"]}]},
+                "sample",
+            )
+        with self.assertRaisesRegex(RuntimeError, "semantic"):
+            verify._require_hybrid_search_result(
+                {"vector_degraded": False, "results": [{"id": "a1", "signals": ["lexical"]}]},
+                "sample",
+            )
+
+    def test_run_cold_samples_preseeds_vectors_and_requires_llama_server_and_semantic_signal(self) -> None:
+        class FakeClient:
+            def __init__(self, search_payload: dict) -> None:
+                self._payload = search_payload
+
+            def call_tool(self, name: str, arguments: dict) -> dict:
+                if name != "ownward_search":
+                    raise AssertionError(f"unexpected tool {name}")
+                return self._payload
+
+        class FakeRuntime:
+            def __init__(self, binary: Path, data_dir: Path, environment: dict, **_: object) -> None:
+                self.data_directory = data_dir
+                self.process = SimpleNamespace(pid=4242)
+                self.client = FakeClient(self.search_payload)
+
+            search_payload = {"vector_degraded": False, "results": [{"id": "c1", "signals": ["lexical", "semantic"]}]}
+
+            def __enter__(self) -> "FakeRuntime":
+                return self
+
+            def close(self) -> None:
+                pass
+
+        class FakeSampler:
+            def __init__(self, root_pid: int) -> None:
+                self.root_pid = root_pid
+                self.samples: list[dict] = []
+
+            def __enter__(self) -> "FakeSampler":
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cli_calls: list[list[str]] = []
+
+            def fake_cli(binary: Path, args: list[str], env: dict[str, str], *, timeout: float = 60.0) -> dict:
+                cli_calls.append(args)
+                if args[0] == "create":
+                    return {"information": {"id": "c1"}}
+                if args[0] == "maintain":
+                    return {"pending": 1, "pending_work": 1}
+                raise AssertionError(args)
+
+            with (
+                mock.patch.object(verify, "_run_cli_json", side_effect=fake_cli),
+                mock.patch.object(verify, "OwnwardRuntime", FakeRuntime),
+                mock.patch.object(verify, "TreeSampler", FakeSampler),
+                mock.patch.object(verify, "time") as mock_time,
+                mock.patch.object(
+                    verify,
+                    "sample_tree",
+                    return_value={
+                        "captured_at": 1.0,
+                        "rss_bytes": 100,
+                        "cpu_100ns": 10,
+                        "processes": [{"pid": 4242, "name": "ownward.exe", "rss_bytes": 50}, {"pid": 4243, "name": "llama-server.exe", "rss_bytes": 50}],
+                    },
+                ),
+            ):
+                mock_time.perf_counter.side_effect = itertools.count(1.0, 0.1)
+                durations, samples = verify.run_cold_samples(ws / "ownward.exe", ws, {}, 2)
+                self.assertEqual(len(durations), 2)
+                self.assertEqual([c[0] for c in cli_calls], ["create", "maintain", "create", "maintain"])
+                self.assertTrue(all(d["observed_model_runtime"] and d["semantic_signal"] and not d["vector_degraded"] for d in durations))
+                self.assertEqual(len(samples), 2)
+
+            # Missing llama-server.exe in cold sample MUST fail!
+            with (
+                mock.patch.object(verify, "_run_cli_json", side_effect=fake_cli),
+                mock.patch.object(verify, "OwnwardRuntime", FakeRuntime),
+                mock.patch.object(verify, "TreeSampler", FakeSampler),
+                mock.patch.object(
+                    verify,
+                    "sample_tree",
+                    return_value={
+                        "captured_at": 1.0,
+                        "rss_bytes": 100,
+                        "cpu_100ns": 10,
+                        "processes": [{"pid": 4242, "name": "ownward.exe", "rss_bytes": 100}],
+                    },
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "llama-server.exe"):
+                    verify.run_cold_samples(ws / "ownward.exe", ws / "ws2", {}, 1)
+
+    def test_run_warm_workload_embeds_batch_via_maintain_and_verifies_hybrid_queries(self) -> None:
+        class FakeClient:
+            def call_tool(self, name: str, arguments: dict) -> dict:
+                if name == "ownward_create":
+                    return {"information": {"id": "w0"}}
+                if name == "ownward_create_batch":
+                    return {"results": [{"result": {"information": {"id": f"d{i}"}}} for i in range(len(arguments["items"]))]}
+                if name == "ownward_search":
+                    return {"vector_degraded": False, "results": [{"id": "d0", "signals": ["lexical", "semantic"]}]}
+                raise AssertionError(name)
+
+        class FakeRuntime:
+            def __init__(self, binary: Path, data_dir: Path, environment: dict, **_: object) -> None:
+                self.data_directory = data_dir
+                self.runtime_environment = dict(environment)
+                self.process = SimpleNamespace(pid=5252)
+                self.client = FakeClient()
+
+            def __enter__(self) -> "FakeRuntime":
+                return self
+
+            def close(self) -> None:
+                pass
+
+        class FakeSampler:
+            def __init__(self, root_pid: int) -> None:
+                self.samples: list[dict] = []
+
+            def __enter__(self) -> "FakeSampler":
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                pass
+
+        maintain_calls = []
+
+        def fake_cli(binary: Path, args: list[str], env: dict[str, str], *, timeout: float = 60.0) -> dict:
+            maintain_calls.append(args)
+            if len(maintain_calls) == 1:
+                return {"pending": 1, "pending_work": 1}
+            return {"pending": 4, "pending_work": 4}
+
+        sample_seq = [
+            {"captured_at": 10.0, "rss_bytes": 200, "cpu_100ns": 100, "processes": [{"pid": 5252, "name": "ownward.exe", "rss_bytes": 100}, {"pid": 5253, "name": "llama-server.exe", "rss_bytes": 100}]},
+            {"captured_at": 12.0, "rss_bytes": 180, "cpu_100ns": 110, "processes": [{"pid": 5252, "name": "ownward.exe", "rss_bytes": 90}, {"pid": 5253, "name": "llama-server.exe", "rss_bytes": 90}]},
+            {"captured_at": 22.0, "rss_bytes": 180, "cpu_100ns": 110, "processes": [{"pid": 5252, "name": "ownward.exe", "rss_bytes": 90}, {"pid": 5253, "name": "llama-server.exe", "rss_bytes": 90}]},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with (
+                mock.patch.object(verify, "_run_cli_json", side_effect=fake_cli),
+                mock.patch.object(verify, "OwnwardRuntime", FakeRuntime),
+                mock.patch.object(verify, "TreeSampler", FakeSampler),
+                mock.patch.object(verify, "sample_tree", side_effect=sample_seq),
+                mock.patch.object(verify.time, "sleep"),
+            ):
+                warm, _ = verify.run_warm_workload(ws / "ownward.exe", ws, {}, query_count=2, document_count=3, idle_seconds=1)
+                self.assertEqual(len(maintain_calls), 2)
+                self.assertEqual(warm["embedded_document_count"], 3)
+                self.assertTrue(warm["observed_model_runtime"])
+                self.assertEqual(len(warm["query_samples_ms"]), 2)
 
 
 if __name__ == "__main__":

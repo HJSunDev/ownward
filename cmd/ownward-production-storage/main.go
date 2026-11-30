@@ -21,6 +21,7 @@ func main() {
 	workspace := flag.String("workspace", "", "位于非系统盘的临时工作目录")
 	profile := flag.String("profile", performance.ProfileRealistic, "工作负载档位（realistic 或 frozen-short）")
 	diagnostic := flag.Bool("diagnostic", false, "启用快速诊断样本模式（不作为正式门禁报告）")
+	retainDataDir := flag.String("retain-data-dir", "", "可选：在门禁测量完成后将已验证的空目录路径接收完整生产数据目录（供后续只读复制基准复用）")
 	timeout := flag.Duration("timeout", 0, "硬超时上限（默认 realistic 为 15m，frozen-short 为 3m）")
 	output := flag.String("output", "", "报告输出文件")
 	flag.Parse()
@@ -43,14 +44,15 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout)
 	defer cancel()
 	report, err := performance.RunProductionStorage(ctx, performance.ProductionStorageOptions{
-		Scale:      *scale,
-		Dimensions: *dimensions,
-		Thresholds: *thresholds,
-		BinaryPath: *binary,
-		Candidate:  *candidate,
-		Workspace:  *workspace,
-		Profile:    *profile,
-		Diagnostic: *diagnostic,
+		Scale:         *scale,
+		Dimensions:    *dimensions,
+		Thresholds:    *thresholds,
+		BinaryPath:    *binary,
+		Candidate:     *candidate,
+		Workspace:     *workspace,
+		Profile:       *profile,
+		Diagnostic:    *diagnostic,
+		RetainDataDir: *retainDataDir,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ownward-production-storage:", err)
