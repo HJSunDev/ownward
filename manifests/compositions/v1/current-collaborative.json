@@ -210,7 +210,7 @@
         {
           "name": "shared-mcp",
           "path": "cmd/ownward/shared_mcp.go",
-          "sha256": "f422d31f474d2ca32caba082aef4289c9d833ce8ae7085135c5bf8a427a3c9b1"
+          "sha256": "23587f2436293dd62b7586d8855129ff9fb3addfe04d9b1a193716b2a58f03d1"
         },
         {
           "name": "shared-process-unix",
@@ -241,7 +241,7 @@
           "identity": "f07b0a0bcd413d5f446daf60a53a2c13f7a60aa7f29bea89e3a7ad8bb4f42c67"
         }
       ],
-      "identity": "14e63a2df1bb28cbe1bc678566b26e1b52c418eb4e48ef16867c0b3d62943a14"
+      "identity": "9780ec2273c726c0478c5860f34baeea37ec72006cf12fc5e7bd3fca853e7a77"
     },
     {
       "role": "assembly",
@@ -266,7 +266,7 @@
         {
           "name": "current-command-assembly",
           "path": "cmd/ownward/main.go",
-          "sha256": "8c5e877c27e8d59e8e8a01da6ed663b6e38162d6a7f4ac955a946569cab61a30"
+          "sha256": "2f9e468d4bd630b6ebcf3e85ea23d9f5c97ec4fe3c01f91186ae3f1732610187"
         },
         {
           "name": "explicit-assembly",
@@ -334,7 +334,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "14e63a2df1bb28cbe1bc678566b26e1b52c418eb4e48ef16867c0b3d62943a14"
+          "identity": "9780ec2273c726c0478c5860f34baeea37ec72006cf12fc5e7bd3fca853e7a77"
         },
         {
           "role": "authority-substrate",
@@ -357,7 +357,7 @@
           "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
         }
       ],
-      "identity": "a852475b83eee5c3bf060428f30e26f03b5a87be929748d8afc89de79654e346"
+      "identity": "b8b8ba978c16a368159ed8512eabb4448d26af4fa06f66dd0b647c11d172e8d6"
     },
     {
       "role": "authority-substrate",
@@ -1231,7 +1231,7 @@
       "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
     }
   ],
-  "identity": "a10a6d8d2ed58e4b780b82351a3b8c33e5127f223aa8af82f501e0baf345a5b8",
+  "identity": "12706369f1e5b3600a76208a90fa264a2b99e3e66e4405f97ccab452c0d540de",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8",
     "migration_source_git": "dc2c7a09e67f06cfaacbe0a201c7ff27b20d6182"

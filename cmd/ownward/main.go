@@ -1344,22 +1344,8 @@ func publishDescriptorsWithOptions(endpoint, bearerToken string, opts httpMCPOpt
 	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	pid := os.Getpid()
 
-	if servicePath != "" {
-		if bearerToken == "" {
-			return nil, errors.New("共享 Ownward 服务缺少启动令牌")
-		}
-		desc := &sharedMCPDescriptor{
-			Schema:          "ownward.shared-mcp/v1",
-			PID:             pid,
-			Endpoint:        endpoint,
-			BearerToken:     bearerToken,
-			ServiceIdentity: identity,
-			DataIdentity:    dataIdentity,
-			StartedAt:       startedAt,
-		}
-		if err := atomicWriteSharedMCPDescriptor(servicePath, desc); err != nil {
-			return nil, err
-		}
+	if servicePath != "" && bearerToken == "" {
+		return nil, errors.New("共享 Ownward 服务缺少启动令牌")
 	}
 	if controlPath != "" && opts.controlToken != "" {
 		ctrlDesc := &sharedMCPControlDescriptor{
@@ -1372,8 +1358,22 @@ func publishDescriptorsWithOptions(endpoint, bearerToken string, opts httpMCPOpt
 			StartedAt:       startedAt,
 		}
 		if err := atomicWriteSharedControlDescriptor(controlPath, ctrlDesc); err != nil {
-			if servicePath != "" {
-				_ = os.Remove(servicePath)
+			return nil, err
+		}
+	}
+	if servicePath != "" {
+		desc := &sharedMCPDescriptor{
+			Schema:          "ownward.shared-mcp/v1",
+			PID:             pid,
+			Endpoint:        endpoint,
+			BearerToken:     bearerToken,
+			ServiceIdentity: identity,
+			DataIdentity:    dataIdentity,
+			StartedAt:       startedAt,
+		}
+		if err := atomicWriteSharedMCPDescriptor(servicePath, desc); err != nil {
+			if controlPath != "" && opts.controlToken != "" {
+				_ = os.Remove(controlPath)
 			}
 			return nil, err
 		}
