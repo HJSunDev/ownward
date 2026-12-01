@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import copy
 import itertools
+import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -226,6 +228,16 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                 {"vector_degraded": False, "results": [{"id": "a1", "signals": ["lexical"]}]},
                 "sample",
             )
+        with self.assertRaisesRegex(RuntimeError, "semantic"):
+            verify._require_hybrid_search_result(
+                {"vector_degraded": False, "results": [{"id": "a1", "signals": "not_semantic"}]},
+                "sample",
+            )
+        with self.assertRaisesRegex(RuntimeError, "semantic"):
+            verify._require_hybrid_search_result(
+                {"vector_degraded": False, "results": [{"id": "a1", "signals": ["not_semantic"]}]},
+                "sample",
+            )
 
     def test_run_cold_samples_preseeds_vectors_and_requires_llama_server_and_semantic_signal(self) -> None:
         class FakeClient:
@@ -293,7 +305,7 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                 mock_time.perf_counter.side_effect = itertools.count(1.0, 0.1)
                 durations, samples = verify.run_cold_samples(ws / "ownward.exe", ws, {}, 2)
                 self.assertEqual(len(durations), 2)
-                self.assertEqual([c[0] for c in cli_calls], ["create", "maintain", "create", "maintain"])
+                self.assertEqual([c[0] for c in cli_calls], ["create", "maintain"])
                 self.assertTrue(all(d["observed_model_runtime"] and d["semantic_signal"] and not d["vector_degraded"] for d in durations))
                 self.assertEqual(len(samples), 2)
 
@@ -317,12 +329,41 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                     verify.run_cold_samples(ws / "ownward.exe", ws / "ws2", {}, 1)
 
     def test_run_warm_workload_embeds_batch_via_maintain_and_verifies_hybrid_queries(self) -> None:
+        def seed_workload_sqlite(workload_dir: Path, vectorized_ids: set[str]) -> None:
+            store_dir = workload_dir / "stores" / "s1"
+            store_dir.mkdir(parents=True, exist_ok=True)
+            (workload_dir / "storage.json").write_text(json.dumps({"id": "s1"}), encoding="utf-8")
+            db_path = store_dir / "ownward.sqlite"
+            if db_path.exists():
+                db_path.unlink()
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE derived_state(singleton INTEGER PRIMARY KEY, generation TEXT);
+                    CREATE TABLE generations(seq INTEGER PRIMARY KEY, id TEXT);
+                    CREATE TABLE live_assets(id TEXT PRIMARY KEY, revision INTEGER, deleted INTEGER);
+                    CREATE TABLE organizations(id INTEGER PRIMARY KEY, gen_id INTEGER, asset TEXT, revision INTEGER, state TEXT);
+                    CREATE TABLE vectors(organization INTEGER PRIMARY KEY, data BLOB);
+                    INSERT INTO derived_state VALUES(1, 'gen-1');
+                    INSERT INTO generations VALUES(1, 'gen-1');
+                    """
+                )
+                for idx, aid in enumerate(["w0", "d0", "d1", "d2"], start=1):
+                    conn.execute("INSERT INTO live_assets VALUES(?, 1, 0)", (aid,))
+                    conn.execute("INSERT INTO organizations VALUES(?, 1, ?, 1, 'active')", (idx, aid))
+                    if aid in vectorized_ids:
+                        conn.execute("INSERT INTO vectors VALUES(?, X'01020304')", (idx,))
+                conn.commit()
+            finally:
+                conn.close()
+
         class FakeClient:
             def call_tool(self, name: str, arguments: dict) -> dict:
                 if name == "ownward_create":
-                    return {"information": {"id": "w0"}}
+                    return {"result": {"information": {"id": "w0", "revision": 1}}}
                 if name == "ownward_create_batch":
-                    return {"results": [{"result": {"information": {"id": f"d{i}"}}} for i in range(len(arguments["items"]))]}
+                    return {"results": [{"result": {"information": {"id": f"d{i}", "revision": 1}}} for i in range(len(arguments["items"]))]}
                 if name == "ownward_search":
                     return {"vector_degraded": False, "results": [{"id": "d0", "signals": ["lexical", "semantic"]}]}
                 raise AssertionError(name)
@@ -350,14 +391,6 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
             def __exit__(self, *_: object) -> None:
                 pass
 
-        maintain_calls = []
-
-        def fake_cli(binary: Path, args: list[str], env: dict[str, str], *, timeout: float = 60.0) -> dict:
-            maintain_calls.append(args)
-            if len(maintain_calls) == 1:
-                return {"pending": 1, "pending_work": 1}
-            return {"pending": 4, "pending_work": 4}
-
         sample_seq = [
             {"captured_at": 10.0, "rss_bytes": 200, "cpu_100ns": 100, "processes": [{"pid": 5252, "name": "ownward.exe", "rss_bytes": 100}, {"pid": 5253, "name": "llama-server.exe", "rss_bytes": 100}]},
             {"captured_at": 12.0, "rss_bytes": 180, "cpu_100ns": 110, "processes": [{"pid": 5252, "name": "ownward.exe", "rss_bytes": 90}, {"pid": 5253, "name": "llama-server.exe", "rss_bytes": 90}]},
@@ -366,11 +399,20 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
+            seed_workload_sqlite(ws / "workload", {"w0", "d0", "d1", "d2"})
+            maintain_calls: list[list[str]] = []
+
+            def fake_cli(binary: Path, args: list[str], env: dict[str, str], *, timeout: float = 60.0) -> dict:
+                maintain_calls.append(args)
+                if len(maintain_calls) == 1:
+                    return {"pending": 1, "pending_work": 1}
+                return {"pending": 4, "pending_work": 4}
+
             with (
                 mock.patch.object(verify, "_run_cli_json", side_effect=fake_cli),
                 mock.patch.object(verify, "OwnwardRuntime", FakeRuntime),
                 mock.patch.object(verify, "TreeSampler", FakeSampler),
-                mock.patch.object(verify, "sample_tree", side_effect=sample_seq),
+                mock.patch.object(verify, "sample_tree", side_effect=list(sample_seq)),
                 mock.patch.object(verify.time, "sleep"),
             ):
                 warm, _ = verify.run_warm_workload(ws / "ownward.exe", ws, {}, query_count=2, document_count=3, idle_seconds=1)
@@ -378,6 +420,20 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                 self.assertEqual(warm["embedded_document_count"], 3)
                 self.assertTrue(warm["observed_model_runtime"])
                 self.assertEqual(len(warm["query_samples_ms"]), 2)
+
+            # Warmup vector intact, pending=4 and search hits d0 with 'semantic', but d2 is missing its vectors row -> MUST reject!
+            ws_missing = ws / "missing-vec"
+            seed_workload_sqlite(ws_missing / "workload", {"w0", "d0", "d1"})
+            maintain_calls.clear()
+            with (
+                mock.patch.object(verify, "_run_cli_json", side_effect=fake_cli),
+                mock.patch.object(verify, "OwnwardRuntime", FakeRuntime),
+                mock.patch.object(verify, "TreeSampler", FakeSampler),
+                mock.patch.object(verify, "sample_tree", side_effect=list(sample_seq)),
+                mock.patch.object(verify.time, "sleep"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "missing an active generation vector row"):
+                    verify.run_warm_workload(ws_missing / "ownward.exe", ws_missing, {}, query_count=2, document_count=3, idle_seconds=1)
 
 
 if __name__ == "__main__":

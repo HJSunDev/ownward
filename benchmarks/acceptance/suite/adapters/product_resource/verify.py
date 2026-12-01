@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -309,6 +310,13 @@ def _run_cli_json(binary: Path, args: list[str], environment: dict[str, str], *,
     return value
 
 
+def _has_exact_semantic_signal(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    signals = item.get("signals")
+    return isinstance(signals, list) and any(isinstance(sig, str) and sig == "semantic" for sig in signals)
+
+
 def _require_hybrid_search_result(result: Any, label: str) -> None:
     require(isinstance(result, dict), f"{label} did not return a JSON object")
     require(
@@ -317,41 +325,91 @@ def _require_hybrid_search_result(result: Any, label: str) -> None:
     )
     hits = result.get("results")
     require(
-        isinstance(hits, list)
-        and any(isinstance(item, dict) and "semantic" in (item.get("signals") or []) for item in hits),
-        f"{label} returned no hit carrying the 'semantic' vector signal",
+        isinstance(hits, list) and any(_has_exact_semantic_signal(item) for item in hits),
+        f"{label} returned no hit carrying the exact 'semantic' vector signal",
     )
+
+
+def _verify_persisted_batch_vectors(workload_dir: Path, expected_items: list[tuple[str, int]]) -> int:
+    require(bool(expected_items), "document embedding batch is empty")
+    distinct_ids = {aid for aid, _ in expected_items}
+    require(len(distinct_ids) == len(expected_items), "document embedding batch returned duplicate asset IDs")
+    ptr_file = workload_dir / "storage.json"
+    require(ptr_file.is_file(), "workload storage.json is missing")
+    ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
+    store_id = str(ptr.get("id", "")).strip()
+    require(bool(store_id), "workload storage.json is missing active store id")
+    db_path = workload_dir / "stores" / store_id / "ownward.sqlite"
+    require(db_path.is_file(), "workload ownward.sqlite is missing")
+    uri = f"file:{db_path.as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+    try:
+        conn.execute("BEGIN DEFERRED")
+        gen_row = conn.execute(
+            "SELECT g.seq FROM derived_state d JOIN generations g ON g.id = d.generation WHERE d.singleton = 1"
+        ).fetchone()
+        require(gen_row is not None, "workload SQLite is missing active generation")
+        gen_seq = int(gen_row[0])
+        verified = 0
+        for asset_id, asset_rev in expected_items:
+            row = conn.execute(
+                """SELECT EXISTS(
+                    SELECT 1 FROM live_assets a
+                    JOIN organizations o ON o.asset = a.id AND o.revision = a.revision AND o.gen_id = ? AND o.state = 'active'
+                    JOIN vectors v ON v.organization = o.id
+                    WHERE a.id = ? AND a.revision = ? AND a.deleted = 0 AND length(v.data) > 0
+                )""",
+                (gen_seq, asset_id, asset_rev),
+            ).fetchone()
+            require(
+                row is not None and int(row[0]) == 1,
+                f"batch item ({asset_id!r}, rev={asset_rev}) is missing an active generation vector row",
+            )
+            verified += 1
+        conn.execute("ROLLBACK")
+        return verified
+    finally:
+        conn.close()
 
 
 def run_cold_samples(binary: Path, workspace: Path, environment: dict[str, str], count: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     durations: list[dict[str, Any]] = []
     samples: list[dict[str, Any]] = []
+    seed_dir = workspace / "cold-seed"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    _run_cli_json(
+        binary,
+        [
+            "create",
+            "--data-dir",
+            str(seed_dir),
+            "--content",
+            "旅行准备经验：出发前备妥护照复印件、离线导航地图与随身常用应急药品清单。",
+        ],
+        environment,
+        timeout=30,
+    )
+    seeded_counts = _run_cli_json(
+        binary,
+        ["maintain", "--data-dir", str(seed_dir)],
+        environment,
+        timeout=60,
+    )
+    require(seeded_counts.get("pending") == 1, "cold-seed pre-seed maintain did not persist short vector")
+    require(
+        not (seed_dir / "runtime" / "mcp-service.json").exists()
+        and not (seed_dir / "runtime" / "mcp-control.json").exists(),
+        "cold-seed pre-seed left an active daemon descriptor before cold measurement",
+    )
     for index in range(count):
         data_dir = workspace / f"cold-{index + 1}"
-        _run_cli_json(
-            binary,
-            [
-                "create",
-                "--data-dir",
-                str(data_dir),
-                "--content",
-                "旅行准备经验：出发前备妥护照复印件、离线导航地图与随身常用应急药品清单。",
-            ],
-            environment,
-            timeout=30,
-        )
-        seeded_counts = _run_cli_json(
-            binary,
-            ["maintain", "--data-dir", str(data_dir)],
-            environment,
-            timeout=60,
-        )
-        require(seeded_counts.get("pending") == 1, f"cold-{index + 1} pre-seed maintain did not persist short vector")
+        shutil.copytree(seed_dir, data_dir)
         require(
             not (data_dir / "runtime" / "mcp-service.json").exists()
             and not (data_dir / "runtime" / "mcp-control.json").exists(),
             f"cold-{index + 1} pre-seed left an active daemon descriptor before cold measurement",
         )
+        time.sleep(1.5)
         started = time.perf_counter()
         runtime = OwnwardRuntime(binary, data_dir, environment, startup_seconds=15, operation_seconds=15)
         runtime.__enter__()
@@ -403,7 +461,11 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
                 "source": {"actor": "delivery-resource", "ref": "warmup-0"},
             },
         )
-        require(isinstance(warmup_created, dict) and isinstance(warmup_created.get("information"), dict), "warmup create failed")
+        require(
+            isinstance(warmup_created, dict)
+            and isinstance((warmup_created.get("result") or {}).get("information"), dict),
+            "warmup create failed",
+        )
         warmup_counts = _run_cli_json(
             binary,
             ["maintain", "--data-dir", str(workload_dir)],
@@ -423,6 +485,18 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             embed_started = time.perf_counter()
             created, _ = call(runtime.client, "ownward_create_batch", {"items": documents})
             require(isinstance(created, dict) and len(created.get("results", [])) == document_count, "document embedding workload did not persist every item")
+            expected_batch: list[tuple[str, int]] = []
+            for entry in created.get("results", []):
+                info = ((entry or {}).get("result") or {}).get("information") if isinstance(entry, dict) else None
+                require(
+                    isinstance(info, dict)
+                    and isinstance(info.get("id"), str)
+                    and bool(info["id"].strip())
+                    and isinstance(info.get("revision"), int)
+                    and info["revision"] > 0,
+                    f"document embedding batch returned invalid item metadata: {entry!r}",
+                )
+                expected_batch.append((info["id"].strip(), int(info["revision"])))
             batch_counts = _run_cli_json(
                 binary,
                 ["maintain", "--data-dir", str(workload_dir)],
@@ -433,6 +507,11 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             require(
                 batch_counts.get("pending") == 1 + document_count,
                 f"document embedding maintain did not persist vectors for all {document_count} items (counts={batch_counts})",
+            )
+            verified_embedded = _verify_persisted_batch_vectors(workload_dir, expected_batch)
+            require(
+                verified_embedded == document_count,
+                f"verified embedded vector count {verified_embedded} != expected {document_count}",
             )
             working_sampler.samples.append(sample_tree(runtime.process.pid))
             for index in range(query_count):
@@ -452,7 +531,7 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             "query_p95_ms": percentile(query_latencies, 0.95),
             "document_batch_ms": document_ms,
             "document_ms_per_item": document_ms / document_count,
-            "embedded_document_count": document_count,
+            "embedded_document_count": verified_embedded,
             "working_peak_rss_bytes": max(sample["rss_bytes"] for sample in working_sampler.samples),
             "idle_rss_bytes": after["rss_bytes"],
             "idle_cpu_percent": tree_cpu_percent(before, after),
