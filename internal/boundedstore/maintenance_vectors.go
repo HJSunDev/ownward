@@ -6,6 +6,53 @@ import (
 	"errors"
 )
 
+const depletedVectorBlockExistsSQL = `SELECT EXISTS(
+ SELECT 1 FROM vector_blocks b
+ WHERE b.space=? AND b.state='active'
+ AND (
+  SELECT count(*) FROM vector_members m
+  JOIN organizations o ON o.id=m.organization AND o.state='active'
+  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
+  JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+  WHERE m.block=b.id
+ )*4<=b.members*3
+)`
+
+func (s *Store) hasDepletedVectorBlock(ctx context.Context, q queryer, space string) (bool, error) {
+	s.vecDepleteScanCount.Add(1)
+	var has bool
+	err := q.QueryRowContext(ctx, depletedVectorBlockExistsSQL, space, space).Scan(&has)
+	return has, err
+}
+
+func (s *Store) isVectorSpacePackEligible(ctx context.Context, space string) (bool, uint64, error) {
+	snapSeq := s.vecDepleteSeq.Load()
+	var deltaCount int
+	var depleted bool
+	checkedClean := s.isSpaceDepletionCleanAt(space, snapSeq)
+	err := s.view(ctx, func(q queryer) error {
+		if e := q.QueryRowContext(ctx, "SELECT count(*) FROM vector_delta WHERE space=?", space).Scan(&deltaCount); e != nil {
+			return e
+		}
+		if deltaCount >= 256 || checkedClean {
+			return nil
+		}
+		var e error
+		depleted, e = s.hasDepletedVectorBlock(ctx, q, space)
+		return e
+	})
+	if err != nil {
+		return false, snapSeq, err
+	}
+	if deltaCount >= 256 || depleted {
+		return true, snapSeq, nil
+	}
+	if !checkedClean {
+		s.markSpaceDepletionClean(space, snapSeq)
+	}
+	return false, snapSeq, nil
+}
+
 func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
 	var kind, id string
 	e := s.view(ctx, func(q queryer) error {
@@ -39,6 +86,7 @@ func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
 				if _, e := tx.ExecContext(ctx, "UPDATE vector_blocks SET state='retired' WHERE id=?", blockID); e != nil {
 					return e
 				}
+				s.bumpVectorDepletion()
 				if _, e := tx.ExecContext(ctx, "INSERT INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'filter_repair') ON CONFLICT(kind,id) DO NOTHING", id); e != nil {
 					return e
 				}
@@ -48,20 +96,7 @@ func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
 		})
 		return true, e
 	}
-	var eligible bool
-	e = s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM vector_delta WHERE space=?)>=256 OR EXISTS(
- SELECT 1 FROM vector_blocks b
- WHERE b.space=? AND b.state='active'
- AND (
-  SELECT count(*) FROM vector_members m
-  JOIN organizations o ON o.id=m.organization AND o.state='active'
-  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
-  JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
-  WHERE m.block=b.id
- )*4<=b.members*3
-)`, id, id, id).Scan(&eligible)
-	})
+	eligible, _, e := s.isVectorSpacePackEligible(ctx, id)
 	if e != nil {
 		return false, e
 	}
@@ -71,10 +106,19 @@ func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
 		}
 		return true, nil
 	}
+	var deleted int64
 	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind='vector_pack' AND id=?", id)
+		if !s.isSpaceDepletionCleanAt(id, s.vecDepleteSeq.Load()) {
+			return nil
+		}
+		res, e := tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind='vector_pack' AND id=? AND (SELECT count(*) FROM vector_delta WHERE space=?)<256", id, id)
+		if e != nil {
+			return e
+		}
+		deleted, e = res.RowsAffected()
 		return e
 	})
+	_ = deleted
 	return true, e
 }
 

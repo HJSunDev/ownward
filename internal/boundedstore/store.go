@@ -38,7 +38,8 @@ type Options struct {
 type Store struct {
 	db                     *sql.DB
 	writer                 *sql.Conn
-	readers                chan *sql.Conn
+	readers                chan struct{}
+	idleReaders            []*sql.Conn
 	jobsMu                 sync.Mutex
 	jobsChanged            chan struct{}
 	jobsWaiters            int
@@ -64,8 +65,18 @@ type Store struct {
 	cleanRelatedFn         func() error
 	readerMu               sync.Mutex
 	readerChanged          chan struct{}
+	readerReleaseSeq       uint64
 	activeReaders          map[*sql.Conn]readerLease
 	draining               bool
+	walRetryPending        bool
+	forgetTruncatePending  bool
+	walNeedsPassive        bool
+	walRetryWake           chan struct{}
+	vecDepleteSeq          atomic.Uint64
+	vecCheckedMu           sync.Mutex
+	vecCheckedSeq          map[string]uint64
+	vecDepleteScanCount    atomic.Int64
+	maintainRunCount       atomic.Int64
 	maintenanceMu          sync.Mutex
 	maintenanceBatch       writeGate
 	workAdmission          workGate
@@ -502,7 +513,8 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	}
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(3)
-	s := &Store{jobsChanged: make(chan struct{}), db: db, readers: make(chan *sql.Conn, 2), budget: options.Budget, lock: lock, releaseCache: releaseCache, directory: filepath.Dir(path), path: path, readerChanged: make(chan struct{}), activeReaders: map[*sql.Conn]readerLease{}, maintenanceWake: make(chan struct{}, 1), lexSessions: map[string]*LexicalRebuildSession{}}
+	s := &Store{jobsChanged: make(chan struct{}), db: db, readers: make(chan struct{}, 2), idleReaders: make([]*sql.Conn, 0, 2), budget: options.Budget, lock: lock, releaseCache: releaseCache, directory: filepath.Dir(path), path: path, readerChanged: make(chan struct{}), activeReaders: map[*sql.Conn]readerLease{}, walNeedsPassive: true, walRetryWake: make(chan struct{}, 1), vecCheckedSeq: map[string]uint64{}, maintenanceWake: make(chan struct{}, 1), lexSessions: map[string]*LexicalRebuildSession{}}
+	s.vecDepleteSeq.Store(1)
 	s.deferForget.Store(options.DeferForgetCompletion)
 	s.deferProbing.Store(options.DeferProbingMutations)
 	fail := func(err error) (*Store, error) { s.Close(); return nil, err }
@@ -603,7 +615,8 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 			conn.Close()
 			return fail(e)
 		}
-		s.readers <- conn
+		s.idleReaders = append(s.idleReaders, conn)
+		s.readers <- struct{}{}
 	}
 	s.allowMaintenanceStart = !options.paused && !options.PauseMaintenance
 	if s.allowMaintenanceStart && !options.DeferForgetCompletion && !options.DeferProbingMutations {
@@ -646,11 +659,14 @@ func (s *Store) reader(ctx context.Context) (*readConnection, func(), error) {
 			continue
 		}
 		select {
-		case c := <-s.readers:
+		case <-s.readers:
 			s.readerMu.Lock()
+			c := s.idleReaders[len(s.idleReaders)-1]
+			s.idleReaders = s.idleReaders[:len(s.idleReaders)-1]
 			if s.draining && classOf(ctx) == ordinaryWork {
+				s.idleReaders = append(s.idleReaders, c)
 				s.readerMu.Unlock()
-				s.readers <- c
+				s.readers <- struct{}{}
 				continue
 			}
 			readCtx, cancel := context.WithCancel(ctx)
@@ -662,12 +678,21 @@ func (s *Store) reader(ctx context.Context) (*readConnection, func(), error) {
 					cancel()
 					s.readerMu.Lock()
 					delete(s.activeReaders, c)
+					s.idleReaders = append(s.idleReaders, c)
+					s.readerReleaseSeq++
+					draining := s.draining
+					walRetry := s.walRetryPending
+					forgetRetry := s.forgetTruncatePending
 					s.signalReadersLocked()
 					s.readerMu.Unlock()
-					s.readers <- c
+					s.readers <- struct{}{}
 					s.mu.RUnlock()
-					if classOf(ctx) != maintenanceWork && s.walBytes() >= walPassive {
-						s.wakeMaintenance()
+					if classOf(ctx) != maintenanceWork {
+						if draining || forgetRetry || s.walBytes()+walTransactionReserve >= walOrdinary {
+							s.wakeMaintenance()
+						} else if walRetry {
+							s.wakeWALRetry()
+						}
 					}
 				})
 			}, nil
@@ -704,18 +729,17 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	defer tx.Rollback()
 	var beforeChanges int64
 	sc := seqClassOf(ctx)
-	if sc == seqBusiness || sc == seqAudit {
-		_ = tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT total_changes()").Scan(&beforeChanges)
-	}
+	_ = tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT total_changes()").Scan(&beforeChanges)
 	if err = fn(tx); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	var afterChanges int64
+	_ = tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT total_changes()").Scan(&afterChanges)
 	if sc == seqBusiness || sc == seqAudit {
-		var afterChanges int64
-		if _ = tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT total_changes()").Scan(&afterChanges); afterChanges > beforeChanges {
+		if afterChanges > beforeChanges {
 			if _, err = tx.ExecContext(context.WithoutCancel(ctx), "INSERT INTO store_meta(key,value) VALUES('write_seq',1) ON CONFLICT(key) DO UPDATE SET value=value+1"); err != nil {
 				return err
 			}
@@ -727,6 +751,9 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 		}
 	}
 	if err = tx.Commit(); err == nil {
+		if classOf(ctx) != maintenanceWork || afterChanges > beforeChanges {
+			s.walNeedsPassive = true
+		}
 		s.signalOrganizationJobs()
 		s.afterWrite(ctx)
 		return nil
@@ -765,8 +792,12 @@ func (s *Store) Close() error {
 		defer s.mu.Unlock()
 		s.closed = true
 		s.signalOrganizationJobs()
-		for len(s.readers) > 0 {
-			if err := (<-s.readers).Close(); err != nil {
+		s.readerMu.Lock()
+		conns := append([]*sql.Conn(nil), s.idleReaders...)
+		s.idleReaders = nil
+		s.readerMu.Unlock()
+		for _, c := range conns {
+			if err := c.Close(); err != nil {
 				s.closeErr = errors.Join(s.closeErr, err)
 			}
 		}
@@ -799,6 +830,7 @@ func (s *Store) HasPendingForget(ctx context.Context) (bool, error) {
 	if s == nil {
 		return false, errors.New("存储不可用")
 	}
+	ctx = workContext(ctx, controlWork)
 	var pending bool
 	err := s.view(ctx, func(q queryer) error {
 		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning')").Scan(&pending)

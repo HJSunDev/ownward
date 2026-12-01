@@ -295,7 +295,7 @@ func (s *Store) NewLexicalRebuildSession(ctx context.Context) (*LexicalRebuildSe
 		PRAGMA journal_mode=OFF;
 		PRAGMA synchronous=OFF;
 		PRAGMA temp_store=MEMORY;
-		PRAGMA cache_size=-256;
+		PRAGMA cache_size=-1024;
 		CREATE TABLE expected_payloads(
 			payload TEXT PRIMARY KEY,
 			asset TEXT NOT NULL,
@@ -1699,12 +1699,20 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 		docCursor = docs[len(docs)-1].payload
 	}
 
-	// Seed pid_accum strictly from authorized live payloads in expected_payloads so
-	// flushPostAcc updates ONLY permitted live pids and NEVER writes posting stats
-	// or digests of retired/forgotten payloads to the scratch SQLite database.
-	if _, err := l.db.ExecContext(ctx, `INSERT OR IGNORE INTO pid_accum(pid, rows, sum_freq, h1, h2, h3, h4)
-		SELECT pid, 0, 0, 0, 0, 0, 0 FROM expected_payloads WHERE pid > 0`); err != nil {
+	var maxPID, authPIDCount int64
+	if err := l.db.QueryRowContext(ctx, "SELECT coalesce(max(pid),0), count(*) FROM expected_payloads WHERE pid > 0").Scan(&maxPID, &authPIDCount); err != nil {
 		return err
+	}
+	const maxFastFlatPID = 32768
+	useFlatAcc := authPIDCount > 0 && maxPID > 0 && maxPID <= maxFastFlatPID
+	if !useFlatAcc {
+		// Seed pid_accum strictly from authorized live payloads in expected_payloads so
+		// flushPostAcc updates ONLY permitted live pids and NEVER writes posting stats
+		// or digests of retired/forgotten payloads to the scratch SQLite database.
+		if _, err := l.db.ExecContext(ctx, `INSERT OR IGNORE INTO pid_accum(pid, rows, sum_freq, h1, h2, h3, h4)
+			SELECT pid, 0, 0, 0, 0, 0, 0 FROM expected_payloads WHERE pid > 0`); err != nil {
+			return err
+		}
 	}
 
 	// Sequential scan of lexical_contexts in primary key (payload, ordinal) order.
@@ -1792,121 +1800,244 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 		ctxOrdCursor = last.ord
 	}
 
-	// Sequential scan of postings in primary key (term, payload) order — keeps up to
-	// 4,096 INTEGER PRIMARY KEY accumulators (~320 KiB within 512 KiB budget) in memory
-	// before spilling to pid_accum, eliminating per-batch secondary index updates.
-	postRelease, err := s.acquireLexicalRebuildBudget(ctx, 512*1024)
-	if err != nil {
-		return err
-	}
-	var lastTerm []byte
-	var lastPID int64
-	hasCursor := false
-	type postAcc struct {
-		rows, sumFreq  int64
-		h1, h2, h3, h4 int64
-	}
-	accByPID := make(map[int64]*postAcc, 1024)
-	flushPostAcc := func() error {
-		if len(accByPID) == 0 {
-			return nil
+	if useFlatAcc {
+		postRelease, err := s.acquireLexicalRebuildBudget(ctx, 2048*1024)
+		if err != nil {
+			return err
 		}
-		tx, bErr := l.db.BeginTx(ctx, nil)
-		if bErr != nil {
-			return bErr
+		type flatPostAcc struct {
+			rows, sumFreq  int64
+			h1, h2, h3, h4 int64
+			permitted      bool
 		}
-		stmt, pErr := tx.PrepareContext(ctx, `UPDATE pid_accum SET
-			rows = rows + ?,
-			sum_freq = sum_freq + ?,
-			h1 = h1 + ?,
-			h2 = h2 + ?,
-			h3 = h3 + ?,
-			h4 = h4 + ?
-			WHERE pid = ?`)
+		flatAcc := make([]flatPostAcc, int(maxPID)+1)
+		pRows, pErr := l.db.QueryContext(ctx, "SELECT pid FROM expected_payloads WHERE pid > 0")
 		if pErr != nil {
-			_ = tx.Rollback()
+			postRelease()
 			return pErr
 		}
-		for pid, acc := range accByPID {
-			if _, e := stmt.ExecContext(ctx, acc.rows, acc.sumFreq, acc.h1, acc.h2, acc.h3, acc.h4, pid); e != nil {
+		for pRows.Next() {
+			var pid int64
+			if sErr := pRows.Scan(&pid); sErr != nil {
+				_ = pRows.Close()
+				postRelease()
+				return sErr
+			}
+			if pid > 0 && pid <= maxPID {
+				flatAcc[pid].permitted = true
+			}
+		}
+		if rErr := pRows.Err(); rErr != nil {
+			_ = pRows.Close()
+			postRelease()
+			return rErr
+		}
+		_ = pRows.Close()
+
+		var lastTerm []byte
+		var lastPID int64
+		hasCursor := false
+		for {
+			if err := ctx.Err(); err != nil {
+				postRelease()
+				return err
+			}
+			batchRows := 0
+			var nextTerm []byte
+			var nextPID int64
+			err := s.view(ctx, func(q queryer) error {
+				var rows *sql.Rows
+				var e error
+				if !hasCursor {
+					rows, e = q.QueryContext(ctx, "SELECT term, payload, frequency FROM postings ORDER BY term, payload LIMIT 32768")
+				} else {
+					rows, e = q.QueryContext(ctx, "SELECT term, payload, frequency FROM postings WHERE (term, payload) > (?, ?) ORDER BY term, payload LIMIT 32768", lastTerm, lastPID)
+				}
+				if e != nil {
+					return e
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var term []byte
+					var pid, freq int64
+					if sErr := rows.Scan(&term, &pid, &freq); sErr != nil {
+						return sErr
+					}
+					batchRows++
+					nextTerm = append(nextTerm[:0], term...)
+					nextPID = pid
+					if pid > 0 && pid <= maxPID && flatAcc[pid].permitted {
+						h1, h2, h3, h4 := hashPostingEntry(term, freq)
+						acc := &flatAcc[pid]
+						acc.rows++
+						acc.sumFreq += freq
+						acc.h1 += h1
+						acc.h2 += h2
+						acc.h3 += h3
+						acc.h4 += h4
+					}
+				}
+				return rows.Err()
+			})
+			if err != nil {
+				postRelease()
+				return err
+			}
+			if batchRows == 0 {
+				break
+			}
+			lastTerm = append(lastTerm[:0], nextTerm...)
+			lastPID = nextPID
+			hasCursor = true
+		}
+
+		tx, bErr := l.db.BeginTx(ctx, nil)
+		if bErr != nil {
+			postRelease()
+			return bErr
+		}
+		stmt, pErr := tx.PrepareContext(ctx, "INSERT INTO pid_accum(pid, rows, sum_freq, h1, h2, h3, h4) VALUES(?,?,?,?,?,?,?)")
+		if pErr != nil {
+			_ = tx.Rollback()
+			postRelease()
+			return pErr
+		}
+		for pid := int64(1); pid <= maxPID; pid++ {
+			acc := &flatAcc[pid]
+			if !acc.permitted {
+				continue
+			}
+			if _, e := stmt.ExecContext(ctx, pid, acc.rows, acc.sumFreq, acc.h1, acc.h2, acc.h3, acc.h4); e != nil {
 				_ = stmt.Close()
 				_ = tx.Rollback()
+				postRelease()
 				return e
 			}
 		}
 		_ = stmt.Close()
 		if cErr := tx.Commit(); cErr != nil {
+			postRelease()
 			return cErr
 		}
-		clear(accByPID)
-		return nil
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			postRelease()
-			return err
-		}
-		batchRows := 0
-		var nextTerm []byte
-		var nextPID int64
-		err := s.view(ctx, func(q queryer) error {
-			var rows *sql.Rows
-			var e error
-			if !hasCursor {
-				rows, e = q.QueryContext(ctx, "SELECT term, payload, frequency FROM postings ORDER BY term, payload LIMIT 4096")
-			} else {
-				rows, e = q.QueryContext(ctx, "SELECT term, payload, frequency FROM postings WHERE (term, payload) > (?, ?) ORDER BY term, payload LIMIT 4096", lastTerm, lastPID)
-			}
-			if e != nil {
-				return e
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var term []byte
-				var pid, freq int64
-				if sErr := rows.Scan(&term, &pid, &freq); sErr != nil {
-					return sErr
-				}
-				batchRows++
-				nextTerm = append(nextTerm[:0], term...)
-				nextPID = pid
-				h1, h2, h3, h4 := hashPostingEntry(term, freq)
-				acc := accByPID[pid]
-				if acc == nil {
-					acc = &postAcc{}
-					accByPID[pid] = acc
-				}
-				acc.rows++
-				acc.sumFreq += freq
-				acc.h1 += h1
-				acc.h2 += h2
-				acc.h3 += h3
-				acc.h4 += h4
-			}
-			return rows.Err()
-		})
-		if err != nil {
-			postRelease()
-			return err
-		}
-		if batchRows == 0 {
-			break
-		}
-		if len(accByPID) >= 4096 {
-			if fErr := flushPostAcc(); fErr != nil {
-				postRelease()
-				return fErr
-			}
-		}
-		lastTerm = append(lastTerm[:0], nextTerm...)
-		lastPID = nextPID
-		hasCursor = true
-	}
-	if fErr := flushPostAcc(); fErr != nil {
+		flatAcc = nil
 		postRelease()
-		return fErr
+	} else if authPIDCount > 0 {
+		// Sequential scan of postings in primary key (term, payload) order — keeps up to
+		// 4,096 INTEGER PRIMARY KEY accumulators (~320 KiB within 512 KiB budget) in memory
+		// before spilling to pid_accum, eliminating per-batch secondary index updates.
+		postRelease, err := s.acquireLexicalRebuildBudget(ctx, 512*1024)
+		if err != nil {
+			return err
+		}
+		var lastTerm []byte
+		var lastPID int64
+		hasCursor := false
+		type postAcc struct {
+			rows, sumFreq  int64
+			h1, h2, h3, h4 int64
+		}
+		accByPID := make(map[int64]*postAcc, 1024)
+		flushPostAcc := func() error {
+			if len(accByPID) == 0 {
+				return nil
+			}
+			tx, bErr := l.db.BeginTx(ctx, nil)
+			if bErr != nil {
+				return bErr
+			}
+			stmt, pErr := tx.PrepareContext(ctx, `UPDATE pid_accum SET
+				rows = rows + ?,
+				sum_freq = sum_freq + ?,
+				h1 = h1 + ?,
+				h2 = h2 + ?,
+				h3 = h3 + ?,
+				h4 = h4 + ?
+				WHERE pid = ?`)
+			if pErr != nil {
+				_ = tx.Rollback()
+				return pErr
+			}
+			for pid, acc := range accByPID {
+				if _, e := stmt.ExecContext(ctx, acc.rows, acc.sumFreq, acc.h1, acc.h2, acc.h3, acc.h4, pid); e != nil {
+					_ = stmt.Close()
+					_ = tx.Rollback()
+					return e
+				}
+			}
+			_ = stmt.Close()
+			if cErr := tx.Commit(); cErr != nil {
+				return cErr
+			}
+			clear(accByPID)
+			return nil
+		}
+		for {
+			if err := ctx.Err(); err != nil {
+				postRelease()
+				return err
+			}
+			batchRows := 0
+			var nextTerm []byte
+			var nextPID int64
+			err := s.view(ctx, func(q queryer) error {
+				var rows *sql.Rows
+				var e error
+				if !hasCursor {
+					rows, e = q.QueryContext(ctx, "SELECT term, payload, frequency FROM postings ORDER BY term, payload LIMIT 4096")
+				} else {
+					rows, e = q.QueryContext(ctx, "SELECT term, payload, frequency FROM postings WHERE (term, payload) > (?, ?) ORDER BY term, payload LIMIT 4096", lastTerm, lastPID)
+				}
+				if e != nil {
+					return e
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var term []byte
+					var pid, freq int64
+					if sErr := rows.Scan(&term, &pid, &freq); sErr != nil {
+						return sErr
+					}
+					batchRows++
+					nextTerm = append(nextTerm[:0], term...)
+					nextPID = pid
+					h1, h2, h3, h4 := hashPostingEntry(term, freq)
+					acc := accByPID[pid]
+					if acc == nil {
+						acc = &postAcc{}
+						accByPID[pid] = acc
+					}
+					acc.rows++
+					acc.sumFreq += freq
+					acc.h1 += h1
+					acc.h2 += h2
+					acc.h3 += h3
+					acc.h4 += h4
+				}
+				return rows.Err()
+			})
+			if err != nil {
+				postRelease()
+				return err
+			}
+			if batchRows == 0 {
+				break
+			}
+			if len(accByPID) >= 4096 {
+				if fErr := flushPostAcc(); fErr != nil {
+					postRelease()
+					return fErr
+				}
+			}
+			lastTerm = append(lastTerm[:0], nextTerm...)
+			lastPID = nextPID
+			hasCursor = true
+		}
+		if fErr := flushPostAcc(); fErr != nil {
+			postRelease()
+			return fErr
+		}
+		postRelease()
 	}
-	postRelease()
 
 	if hook := testLexicalWorkspaceAfterAggregateHook; hook != nil {
 		hook()

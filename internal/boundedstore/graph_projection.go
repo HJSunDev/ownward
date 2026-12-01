@@ -71,7 +71,10 @@ func (s *Store) OpenGraphText(ctx context.Context, ref GraphText) (*streamjson.D
 	}
 	r := &chunkReader{ctx: ctx, rows: rows, release: done}
 	defer r.Close()
-	return streamjson.Parse(ctx, s.directory, r, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
+	spanLen := max(int64(0), ref.End-ref.Start)
+	dataBuf := int(max(int64(256), min(int64(ChunkBytes), spanLen+64)))
+	indexBuf := int(max(int64(512), min(int64(ChunkBytes), spanLen*2+128)))
+	return streamjson.ParseSized(ctx, s.directory, r, dataBuf, indexBuf, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
 }
 
 func (s *Store) VisitUnits(ctx context.Context, generation, id string, visit func(UnitProjection) error) error {
@@ -127,7 +130,7 @@ func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, orgID i
 	if e != nil {
 		return e
 	}
-	defer body.file.Close()
+	defer body.close()
 	ordinal := 0
 	return visitArray(org, "units", func(n streamjson.Node) error {
 		u, e := semanticstream.ReadUnit(n)
@@ -205,7 +208,7 @@ func (s *Store) projectLink(ctx context.Context, v OrganizationVersion, n stream
 	spooled := map[assetRevKey]textFile{}
 	defer func() {
 		for _, tf := range spooled {
-			_ = tf.file.Close()
+			_ = tf.close()
 		}
 	}()
 	endpoints := append([]semanticstream.Endpoint{l.Source, l.Target}, l.Conditions...)

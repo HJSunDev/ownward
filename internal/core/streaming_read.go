@@ -176,13 +176,21 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 		return err
 	}
 	notesHash := sha256.New()
-	notes, err := streamjson.NewSortedStrings(ctx, s.Scratch)
-	if err != nil {
-		return err
-	}
-	defer notes.Close()
+	var notes *streamjson.SortedStrings
+	defer func() {
+		if notes != nil {
+			_ = notes.Close()
+		}
+	}()
 	first := true
-	err = s.Store.VisitQualifiers(ctx, m.ID, func(q boundedstore.Qualifier) error {
+	err := s.Store.VisitQualifiers(ctx, m.ID, func(q boundedstore.Qualifier) error {
+		if notes == nil {
+			var nErr error
+			notes, nErr = streamjson.NewSortedStrings(resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.Budget)), s.Scratch)
+			if nErr != nil {
+				return nErr
+			}
+		}
 		meta, err := s.Store.ReadAssetMeta(ctx, q.Meta.ID, q.Meta.Revision)
 		if err != nil {
 			return err
@@ -274,8 +282,12 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 	if err != nil {
 		return err
 	}
-	if err = notes.WriteJSON(notesHash); err != nil {
-		return err
+	if notes != nil {
+		if err = notes.WriteJSON(notesHash); err != nil {
+			return err
+		}
+	} else {
+		_, _ = io.WriteString(notesHash, "[]")
 	}
 	srcEpoch, err := s.Store.SourceEpoch(ctx, m.ID)
 	if err != nil {

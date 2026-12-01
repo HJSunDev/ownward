@@ -34,7 +34,7 @@ func configureStreamingConnector(transport *connectorTransport, result *mcp.Init
 		return nil, nil
 	}
 	resourcebudget.LimitRuntime(12 * resourcebudget.MiB)
-	budget, err := resourcebudget.New(2*resourcebudget.MiB, 128*1024)
+	budget, err := resourcebudget.New(3*resourcebudget.MiB, 128*1024)
 	if err != nil {
 		return nil, err
 	}

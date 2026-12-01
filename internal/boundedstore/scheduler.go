@@ -133,6 +133,12 @@ func (s *Store) cancelRebuildBarrier() {
 func workContext(ctx context.Context, class workClass) context.Context {
 	return context.WithValue(ctx, workClassKey{}, class)
 }
+
+// WithControlWork marks a context as short-lived control/forget status work so
+// reader leases are not spuriously cancelled by TRUNCATE checkpoint barriers.
+func WithControlWork(ctx context.Context) context.Context {
+	return workContext(ctx, controlWork)
+}
 func classOf(ctx context.Context) workClass {
 	if c, ok := ctx.Value(workClassKey{}).(workClass); ok {
 		return c
@@ -384,7 +390,11 @@ func (s *Store) admitWrite(ctx context.Context) error {
 			return e
 		}
 		if ok {
+			s.walNeedsPassive = false
 			s.setDraining(false)
+			s.readerMu.Lock()
+			s.walRetryPending = false
+			s.readerMu.Unlock()
 			return nil
 		}
 		// An in-snapshot repair hint may not wait on its own snapshot.
@@ -412,8 +422,14 @@ func (s *Store) admitWrite(ctx context.Context) error {
 	}
 }
 
+type suppressMaintainWakeKey struct{}
+
+func withSuppressMaintainWake(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressMaintainWakeKey{}, true)
+}
+
 func (s *Store) afterWrite(ctx context.Context) {
-	if classOf(ctx) != maintenanceWork {
+	if classOf(ctx) != maintenanceWork && ctx.Value(suppressMaintainWakeKey{}) == nil {
 		s.wakeMaintenance()
 	}
 }

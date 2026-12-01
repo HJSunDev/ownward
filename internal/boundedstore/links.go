@@ -39,17 +39,17 @@ type Qualifier struct {
 }
 
 func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(Qualifier) error) error {
-	// 游标不跨外部回调持有连接，避免回调读取同一资料时耗尽固定读连接。
+	// 游标不跨外部回调持有连接；已在快照内时直接复用当前快照事务，避免双并发读流互等第二条读连接死锁。
 	last := ""
 	ordinal := int64(-1)
 	for {
-		c, done, err := s.reader(ctx)
+		c, done, err := s.snapshotReader(ctx)
 		if err != nil {
 			return err
 		}
 		var q Qualifier
 		var created, updated string
-		err = c.QueryRowContext(ctx, "SELECT "+assetColumns+",l.ordinal,l.start_rune,l.end_rune FROM explicit_links l JOIN live_assets a ON a.payload=l.payload JOIN payloads p ON p.id=a.payload WHERE l.target=? AND l.qualifies=1 AND a.deleted=0 AND (a.id>? OR (a.id=? AND l.ordinal>?)) ORDER BY a.id,l.ordinal LIMIT 1", target, last, last, ordinal).Scan(&q.Meta.ID, &q.Meta.Revision, &created, &updated, &q.Meta.Kind, &q.Meta.ContentBytes, &q.Meta.ContentSHA256, &q.Link.Ordinal, &q.Link.StartRune, &q.Link.EndRune)
+		err = c.QueryRowContext(ctx, "SELECT "+assetColumns+",l.ordinal,l.start_rune,l.end_rune FROM explicit_links l CROSS JOIN live_assets a ON a.payload=l.payload CROSS JOIN payloads p ON p.id=a.payload WHERE l.target=? AND l.qualifies=1 AND a.deleted=0 AND (a.id>? OR (a.id=? AND l.ordinal>?)) ORDER BY a.id,l.ordinal LIMIT 1", target, last, last, ordinal).Scan(&q.Meta.ID, &q.Meta.Revision, &created, &updated, &q.Meta.Kind, &q.Meta.ContentBytes, &q.Meta.ContentSHA256, &q.Link.Ordinal, &q.Link.StartRune, &q.Link.EndRune)
 		done()
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -75,13 +75,10 @@ func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(Q
 	}
 }
 func (s *Store) AssetEpoch(ctx context.Context) (uint64, error) {
-	c, done, err := s.reader(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer done()
 	var n uint64
-	err = c.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&n)
+	err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&n)
+	})
 	return n, err
 }
 func (s *Store) SourceEpoch(ctx context.Context, id string) (uint64, error) {

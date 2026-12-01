@@ -16,6 +16,7 @@ import (
 )
 
 const BufferBytes = 64 * 1024
+const maxSizedBufBytes = 256 * 1024
 const nodeBytes = 64
 
 // Document 有界暂存协议负载和节点位置，大负载落盘，遍历数组不构造完整切片。
@@ -37,10 +38,22 @@ type Node struct {
 }
 
 func Parse(ctx context.Context, dir string, input io.Reader, budget *resourcebudget.Budget, maxBytes int64) (*Document, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	return ParseSized(ctx, dir, input, BufferBytes, BufferBytes, budget, maxBytes)
+}
+
+func ParseSized(ctx context.Context, dir string, input io.Reader, dataBufBytes, indexBufBytes int, budget *resourcebudget.Budget, maxBytes int64) (*Document, error) {
 	if budget == nil || maxBytes <= 0 {
 		return nil, errors.New("缺少协议工作区或磁盘预算")
 	}
-	release, err := budget.Acquire(ctx, 2*BufferBytes, false)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	dataBufBytes = max(256, min(maxSizedBufBytes, dataBufBytes))
+	indexBufBytes = max(256, min(maxSizedBufBytes, indexBufBytes))
+	release, err := budget.Acquire(ctx, int64(dataBufBytes+indexBufBytes), false)
 	if err != nil {
 		return nil, err
 	}
@@ -50,25 +63,24 @@ func Parse(ctx context.Context, dir string, input io.Reader, budget *resourcebud
 	}
 	d := &Document{ctx: ctx, release: release}
 	fail := func(err error) (*Document, error) { d.Close(); return nil, err }
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return fail(err)
-	}
-	d.data, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-body-", BufferBytes, maxBytes, budget)
+	d.data, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-body-", dataBufBytes, maxBytes, budget)
 	if err != nil {
 		return fail(err)
 	}
-	d.index, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-index-", BufferBytes, maxBytes, budget)
+	d.index, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-index-", indexBufBytes, maxBytes, budget)
 	if err != nil {
 		return fail(err)
 	}
-	n, err := io.CopyBuffer(d.data, io.LimitReader(contextReader{ctx, input}, maxBytes+1), make([]byte, BufferBytes))
+	copyBufBytes := max(512, min(BufferBytes, dataBufBytes))
+	n, err := io.CopyBuffer(d.data, io.LimitReader(contextReader{ctx, input}, maxBytes+1), make([]byte, copyBufBytes))
 	if err != nil {
 		return fail(err)
 	}
 	if n > maxBytes {
 		return fail(errors.New("协议暂存超过可用磁盘额度"))
 	}
-	parser := parser{d: d, r: bufio.NewReaderSize(io.NewSectionReader(d.data, 0, n), BufferBytes)}
+	readBufBytes := int(max(int64(256), min(int64(BufferBytes), n+1)))
+	parser := parser{d: d, r: bufio.NewReaderSize(io.NewSectionReader(d.data, 0, n), readBufBytes)}
 	d.root, err = parser.value(0)
 	if err != nil {
 		return fail(err)
@@ -142,7 +154,8 @@ func (d *Document) node(position int64) (Node, error) {
 
 func (n Node) Raw() io.Reader { return io.NewSectionReader(n.d.data, n.Start, n.End-n.Start) }
 func (n Node) Copy(w io.Writer) error {
-	_, err := io.CopyBuffer(w, contextReader{n.d.ctx, n.Raw()}, make([]byte, BufferBytes))
+	bufSize := int(max(int64(256), min(int64(BufferBytes), n.End-n.Start)))
+	_, err := io.CopyBuffer(w, contextReader{n.d.ctx, n.Raw()}, make([]byte, bufSize))
 	return err
 }
 func (n Node) DecodeSmall(dst any, limit int64) error {

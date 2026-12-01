@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/composition"
@@ -57,24 +58,85 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 		Budget:             budget,
 		AllowFormatUpgrade: false,
 	}
-	var vector contract.VectorCapability
-	if request.ProductSemantics == Collaborative {
-		vector, e = resource.openVector(request.VectorBundleDir, manifest)
-		if e != nil {
-			return nil, e
-		}
-		if vector == nil {
-			return nil, errors.New("缺少已声明的向量能力")
-		}
-	} else if request.OrganizedVector != nil {
-		vector = request.OrganizedVector
+	if request.AllowDerivedRebuild {
+		options.PauseMaintenance = true
 	}
+	checkVerdict := func(verdict CompatibilityVerdict) error {
+		if request.AllowDerivedRebuild && verdict.Action == ActionUpgradeRequired && !verdict.ChangesFormat {
+			return nil
+		}
+		return compatibilityCheckError(verdict)
+	}
+
+	var vector contract.VectorCapability
 	owned := false
 	defer func() {
 		if !owned && request.ProductSemantics == Collaborative && vector != nil {
 			vector.Close()
 		}
 	}()
+
+	useDefaultProd := isDefaultProductionVector(resource)
+	openVec := func(root string, m composition.Manifest) (contract.VectorCapability, error) {
+		if useDefaultProd {
+			return openProductionVectorWithWarm(root, m, request.WarmVector)
+		}
+		return resource.openVector(root, m)
+	}
+
+	parallelVec := false
+	space := ""
+	var ins boundedstore.DeploymentInspection
+	var iErr error
+	var vecWg sync.WaitGroup
+	var vecErr error
+	if request.ProductSemantics == Collaborative && (useDefaultProd || resource.parallelVecOverride) && request.RestoreBackup == "" {
+		inspectedVec, pErr := inspectProductionVector(request.VectorBundleDir, manifest)
+		if pErr != nil {
+			return nil, pErr
+		}
+		parallelVec = true
+		space = inspectedVec.Manifest.Space.ID
+		vecWg.Add(1)
+		go func() {
+			defer vecWg.Done()
+			vector, vecErr = openVec(request.VectorBundleDir, manifest)
+			if vecErr == nil && vector == nil {
+				vecErr = errors.New("缺少已声明的向量能力")
+			}
+		}()
+		ins, iErr = boundedstore.InspectDeployment(context.Background(), request.DataDir)
+		var compatErr error
+		if iErr != nil {
+			if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
+				compatErr = iErr
+			}
+		} else if !ins.HasUnfinishedInit && !(ins.HasMigrationJournal && ins.StoreID != "") {
+			compatErr = checkVerdict(AssessCompatibility(ins, targetContract))
+		}
+		vecWg.Wait()
+		if vecErr != nil {
+			return nil, vecErr
+		}
+		if compatErr != nil {
+			return nil, compatErr
+		}
+	} else {
+		if request.ProductSemantics == Collaborative {
+			vector, e = openVec(request.VectorBundleDir, manifest)
+			if e != nil {
+				return nil, e
+			}
+			if vector == nil {
+				return nil, errors.New("缺少已声明的向量能力")
+			}
+		} else if request.OrganizedVector != nil {
+			vector = request.OrganizedVector
+		}
+		if vector != nil {
+			space = vector.Space().ID
+		}
+	}
 	if request.RestoreBackup != "" {
 		native, e := boundedstore.IsDeploymentArchive(request.RestoreBackup)
 		if e != nil {
@@ -95,27 +157,19 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 		}
 	}
 
-	if request.AllowDerivedRebuild {
-		options.PauseMaintenance = true
-	}
-	checkVerdict := func(verdict CompatibilityVerdict) error {
-		if request.AllowDerivedRebuild && verdict.Action == ActionUpgradeRequired && !verdict.ChangesFormat {
-			return nil
-		}
-		return compatibilityCheckError(verdict)
-	}
-
-	// Layer 1: Read-only pre-admission check BEFORE touching request.DataDir RW!
-	// Note: If .init.json exists without storage.json, OpenDeployment cleans it under exclusive .ownward.lock!
-	ins, iErr := boundedstore.InspectDeployment(context.Background(), request.DataDir)
-	if iErr != nil {
-		if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
-			return nil, iErr
-		}
-	} else if !ins.HasUnfinishedInit && !(ins.HasMigrationJournal && ins.StoreID != "") {
-		verdict := AssessCompatibility(ins, targetContract)
-		if err := checkVerdict(verdict); err != nil {
-			return nil, err
+	if !parallelVec {
+		// Layer 1: Read-only pre-admission check BEFORE touching request.DataDir RW!
+		// Note: If .init.json exists without storage.json, OpenDeployment cleans it under exclusive .ownward.lock!
+		ins, iErr = boundedstore.InspectDeployment(context.Background(), request.DataDir)
+		if iErr != nil {
+			if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
+				return nil, iErr
+			}
+		} else if !ins.HasUnfinishedInit && !(ins.HasMigrationJournal && ins.StoreID != "") {
+			verdict := AssessCompatibility(ins, targetContract)
+			if err := checkVerdict(verdict); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -124,14 +178,10 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 		if _, e := s.OpenControlAuthority(ctx, initial, policy); e != nil {
 			return e
 		}
-		if vector != nil {
-			return s.InitializeDeploymentSpace(ctx, vector.Space().ID)
+		if space != "" {
+			return s.InitializeDeploymentSpace(ctx, space)
 		}
 		return nil
-	}
-	space := ""
-	if vector != nil {
-		space = vector.Space().ID
 	}
 	depOpts := boundedstore.DeploymentOptions{
 		Options:      options,

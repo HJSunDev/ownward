@@ -26,10 +26,44 @@ const (
 
 type backgroundEmbedderAdapter struct {
 	contract.VectorCapability
+	owner *StreamingAssets
 }
 
 func (b backgroundEmbedderAdapter) EmbedDocuments(ctx context.Context, values []string) ([][]float32, error) {
-	return embedDocumentsPriority(ctx, b.VectorCapability, values, true)
+	if len(values) <= 1 {
+		out, err := embedDocumentsPriority(ctx, b.VectorCapability, values, true)
+		if err == nil && len(values) > 0 && b.owner != nil {
+			b.owner.recordBackgroundProgress()
+		}
+		return out, err
+	}
+	out := make([][]float32, 0, len(values))
+	for i := range values {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if i > 0 && b.owner != nil {
+			for (b.owner.Budget != nil && b.owner.Budget.ForegroundWaiting()) || b.owner.shouldYieldBackgroundToSearch() {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(15 * time.Millisecond):
+				}
+			}
+		}
+		sub, err := embedDocumentsPriority(ctx, b.VectorCapability, values[i:i+1], true)
+		if err != nil {
+			return nil, err
+		}
+		if len(sub) != 1 {
+			return nil, errors.New("本地向量能力返回数量无效")
+		}
+		if b.owner != nil {
+			b.owner.recordBackgroundProgress()
+		}
+		out = append(out, sub[0])
+	}
+	return out, nil
 }
 func (s *StreamingAssets) RebuildStatus(ctx context.Context) (*boundedstore.RebuildState, error) {
 	return s.Store.RebuildStatus(ctx)
@@ -138,11 +172,11 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if s.Budget != nil && s.Budget.ForegroundWaiting() {
+				for (s.Budget != nil && s.Budget.ForegroundWaiting()) || s.shouldYieldBackgroundToSearch() {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case <-time.After(10 * time.Millisecond):
+					case <-time.After(15 * time.Millisecond):
 					}
 				}
 				if err := s.rebuildStreamingAsset(ctx, oldGen, candGen, m); err != nil {
@@ -152,7 +186,13 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 					}
 					return err
 				}
+				s.recordBackgroundProgress()
 				processed++
+				if processed%16 == 0 {
+					if err := s.Store.UpdateRebuildCheckpoint(ctx, candGen, "bulk", m.ID, 0); err != nil {
+						return err
+					}
+				}
 			}
 			if len(page.Items) > 0 {
 				cursor = page.Items[len(page.Items)-1].ID
@@ -413,7 +453,7 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 		}
 		embedCap := s.Embedder
 		if !inBarrier {
-			embedCap = backgroundEmbedderAdapter{VectorCapability: s.Embedder}
+			embedCap = backgroundEmbedderAdapter{VectorCapability: s.Embedder, owner: s}
 		}
 		vec, ok, e := EmbedCanonicalRepresentation(ctx, embedCap, r.HasSemanticResult(), r.Analysis, rawShort, m.ContentBytes)
 		if e != nil {

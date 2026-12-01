@@ -137,7 +137,8 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
 		return nil, e
 	}
 	limit = min(limit, 100)
-	sorted, e := streamjson.NewSortedStrings(ctx, s.directory)
+	bCtx := resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.budget))
+	sorted, e := streamjson.NewSortedStrings(bCtx, s.directory)
 	if e != nil {
 		return nil, e
 	}
@@ -212,9 +213,9 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
 		}
 		rows, e := q.QueryContext(ctx, `SELECT o.id,o.asset
  FROM source_names t
- JOIN graph_names n ON n.term=t.term
- JOIN organizations o ON o.id=n.organization AND o.gen_id=? AND o.state='active'
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ CROSS JOIN graph_names n ON n.term=t.term
+ CROSS JOIN organizations o ON o.id=n.organization AND o.gen_id=? AND o.state='active'
+ CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
  ORDER BY t.ordinal,o.asset LIMIT ?`, genSeq, limit*16)
 		if e != nil {
 			return e

@@ -760,3 +760,87 @@ WHERE organizations.id=ordered.id`)
 		t.Fatalf("unexpected pub_seq assignment: cnt=%d min=%d max=%d", cnt, minSeq, maxSeq)
 	}
 }
+
+func TestVectorSearchMultiBatch66BlocksExactRecall(t *testing.T) {
+	ctx := context.Background()
+	s := retrievalStore(t)
+	stopMaintenance(s)
+
+	gen, err := s.InitializeGeneration(ctx, "space-66")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseNoise := make([]float32, vectorDimensions)
+	baseNoise[0] = 1.0
+	unique65 := make([]float32, vectorDimensions)
+	unique65[250] = 1.0
+	unique66 := make([]float32, vectorDimensions)
+	unique66[500] = 1.0
+
+	// Pack 66 distinct active vector blocks (>32 and >64 batch boundaries):
+	// block 1 holds 50 members (so batch 1 has >64 coarse candidates and exercises
+	// headFineCache + tailSlice), and blocks 65 & 66 hold unique target vectors.
+	for b := 1; b <= 66; b++ {
+		membersInBlock := 1
+		if b == 1 {
+			membersInBlock = 50
+		}
+		for m := 0; m < membersInBlock; m++ {
+			aid := fmt.Sprintf("blk-asset-%03d-%02d", b, m)
+			if membersInBlock == 1 {
+				aid = fmt.Sprintf("blk-asset-%03d", b)
+			}
+			putRetrievalAsset(t, s, domain.Information{ID: aid, Revision: 1, Content: fmt.Sprintf("block %d member %d", b, m)})
+			v := append([]float32(nil), baseNoise...)
+			v[(b+m)%200+1] += 0.05
+			if b == 65 {
+				v = append([]float32(nil), unique65...)
+				v[0] = 0.15
+			} else if b == 66 {
+				v = append([]float32(nil), unique66...)
+				v[0] = 0.15
+			}
+			stagePublishSimpleVec(t, s, ctx, gen, "space-66", aid, 1, v)
+		}
+		if packed, err := s.PackVectors(ctx, "space-66", true); err != nil || packed != membersInBlock {
+			t.Fatalf("PackVectors %d failed: packed=%d err=%v", b, packed, err)
+		}
+		if _, err := s.writer.ExecContext(ctx, "UPDATE vector_blocks SET state='hold' WHERE space='space-66' AND state='active'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.writer.ExecContext(ctx, "UPDATE vector_blocks SET state='active' WHERE space='space-66' AND state='hold'"); err != nil {
+		t.Fatal(err)
+	}
+
+	var activeBlocks int
+	if err := s.writer.QueryRowContext(ctx, "SELECT count(*) FROM vector_blocks WHERE space='space-66' AND state='active'").Scan(&activeBlocks); err != nil {
+		t.Fatal(err)
+	}
+	if activeBlocks != 66 {
+		t.Fatalf("expected 66 active blocks, got %d", activeBlocks)
+	}
+
+	q65 := append([]float32(nil), unique65...)
+	q65[0] = 0.15
+	q66 := append([]float32(nil), unique66...)
+	q66[0] = 0.15
+	for _, limit := range []int{5, 200} {
+		for _, tc := range []struct {
+			query []float32
+			want  string
+		}{
+			{q65, "blk-asset-065"},
+			{q66, "blk-asset-066"},
+		} {
+			hits, st, err := s.VectorSearch(ctx, gen, "space-66", tc.query, nil, limit)
+			if err != nil {
+				t.Fatalf("VectorSearch(%s, limit=%d) failed: %v", tc.want, limit, err)
+			}
+			if len(hits) == 0 || hits[0].ID != tc.want || st.Blocks != 66 || st.CorruptFilters != 0 {
+				t.Fatalf("VectorSearch(%s, limit=%d) unexpected hits=%+v stats=%+v", tc.want, limit, hits, st)
+			}
+		}
+	}
+}

@@ -145,6 +145,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET terms=max(0,terms-coalesce((SELECT max(length,0) FROM lexical_documents WHERE payload=?),0)) WHERE singleton=1", oldPayload); err != nil {
 						return err
 					}
+					s.bumpVectorDepletion()
 				}
 				if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET terms=terms+coalesce((SELECT max(length,0) FROM lexical_documents WHERE payload=?),0) WHERE singleton=1", v.Payload.ID); err != nil {
 					return err
@@ -411,6 +412,10 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 			}
 			r.nextOrd++
 			r.seenBytes += int64(len(r.current))
+			if r.verifyIntegrity && r.seenBytes > r.expectedBytes {
+				r.Close()
+				return 0, fmt.Errorf("%w: 原文分块超出声明长度（已读 %dB，预期 %dB）", io.ErrUnexpectedEOF, r.seenBytes, r.expectedBytes)
+			}
 			if r.hasher != nil {
 				_, _ = r.hasher.Write(r.current)
 			}

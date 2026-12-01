@@ -692,7 +692,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 		res.Clarifications = qs.clarifications
 		arena := newChunkedSearchBuffer(searchArenaMaxBytes, 0, 0)
 		mark := arena.Mark()
-		_, err = s.appendMinimalLocatorBounded(snapCtx, arena, mark, res, snapGen)
+		_, err = s.appendMinimalLocatorBounded(snapCtx, arena, mark, res, &m, snapGen)
 		if err != nil {
 			t.Fatal(err)
 		}

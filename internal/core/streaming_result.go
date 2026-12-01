@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -113,6 +114,45 @@ func (s *StreamingAssets) writeRelation(ctx context.Context, w io.Writer, r cont
 	return s.writeProjected(ctx, w, r, map[string]func(io.Writer) error{"meaning": func(w io.Writer) error { return s.Store.WriteGraphMeaning(ctx, w, edge.Meaning) }})
 }
 func (s *StreamingAssets) writeSearchRecord(ctx context.Context, w io.Writer, r SearchResult, generation, id string, edges []boundedstore.Edge) error {
+	return s.writeSearchRecordWithMeta(ctx, w, r, nil, generation, id, edges)
+}
+
+func (s *StreamingAssets) writeSearchRecordWithMeta(ctx context.Context, w io.Writer, r SearchResult, meta *contract.AssetMeta, generation, id string, edges []boundedstore.Edge) error {
+	if len(r.Relations) == 0 && meta != nil {
+		dReader, dErr := s.Store.OpenDetails(ctx, meta.ID, meta.Revision)
+		if dErr != nil {
+			return dErr
+		}
+		rawDetails, rErr := io.ReadAll(io.LimitReader(dReader, 4097))
+		cErr := dReader.Close()
+		if rErr != nil {
+			return rErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+		if len(rawDetails) <= 4096 {
+			trimmed := bytes.TrimSpace(rawDetails)
+			var explicitCtx []domain.Context
+			if !bytes.Equal(trimmed, []byte("{}")) && len(trimmed) > 0 {
+				var small struct {
+					Contexts []domain.Context `json:"contexts"`
+				}
+				if uErr := json.Unmarshal(trimmed, &small); uErr != nil {
+					return uErr
+				}
+				explicitCtx = small.Contexts
+			}
+			merged := mergeContexts(explicitCtx, r.Contexts)
+			if len(merged) == 0 {
+				r.Contexts = nil
+			} else {
+				r.Contexts = merged
+			}
+			r.Relations = nil
+			return writeJSON(w, r)
+		}
+	}
 	contexts, e := s.mergedContextDocument(ctx, id, r.Contexts)
 	if e != nil {
 		return e

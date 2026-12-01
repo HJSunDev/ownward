@@ -2,10 +2,15 @@ package assembly
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
+	"github.com/HJSunDev/ownward/internal/composition"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
@@ -100,5 +105,80 @@ func TestBoundedRuntimeControlChangesBackupAndReopen(t *testing.T) {
 	}
 	if _, e = r.Product().Read(ctx, id); e == nil {
 		t.Fatal("forgotten source still readable")
+	}
+}
+
+func TestParallelProductionVectorFailureDoesNotAdvanceRunEpoch(t *testing.T) {
+	bundleDir := os.Getenv("OWNWARD_EMBEDDING_TEST_BUNDLE")
+	if bundleDir == "" {
+		bundleDir = filepath.FromSlash("../../dist/isolated-vector-bundle")
+	}
+	absBundle, err := filepath.Abs(bundleDir)
+	if err != nil {
+		t.Skip("cannot resolve isolated-vector-bundle")
+	}
+	if _, err := os.Stat(filepath.Join(absBundle, "manifest.json")); err != nil {
+		t.Skip("no isolated-vector-bundle present")
+	}
+	manifest, err := currentManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	r, err := openBoundedWith(Request{
+		DataDir:          dataDir,
+		ProductSemantics: Collaborative,
+		VectorBundleDir:  absBundle,
+	}, manifest, productionResources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	readRunEpoch := func() int64 {
+		rawPtr, err := os.ReadFile(filepath.Join(dataDir, "storage.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ptr struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawPtr, &ptr); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(dataDir, "stores", ptr.ID, "ownward.sqlite")
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var epoch int64
+		if err := db.QueryRow("SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&epoch); err != nil {
+			t.Fatal(err)
+		}
+		return epoch
+	}
+
+	beforeEpoch := readRunEpoch()
+
+	failingProdResources := resources{
+		parallelVecOverride: true,
+		openVector: func(string, composition.Manifest) (contract.VectorCapability, error) {
+			return nil, errors.New("simulated corrupt model payload")
+		},
+	}
+	if _, err := openBoundedWith(Request{
+		DataDir:          dataDir,
+		ProductSemantics: Collaborative,
+		VectorBundleDir:  absBundle,
+	}, manifest, failingProdResources); err == nil {
+		t.Fatal("expected corrupt vector bundle open to fail")
+	}
+
+	afterEpoch := readRunEpoch()
+	if afterEpoch != beforeEpoch {
+		t.Fatalf("failed vector verification mutated DataDir run_epoch: before=%d after=%d", beforeEpoch, afterEpoch)
 	}
 }

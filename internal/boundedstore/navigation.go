@@ -76,31 +76,50 @@ type navigationState struct {
 // position. Storage failures and corrupt cursor state are separate errors.
 var ErrNavigationExpired = errors.New("导航接续已失效，请从原资产重新导航")
 
-func nextAdjacent(ctx context.Context, q queryer, genSeq int64, id string, after adjacencyPosition) (Edge, bool, adjacencyPosition, error) {
+type rawAdjacentRow struct {
+	owner    string
+	lSrc     string
+	lDst     string
+	lType    string
+	orgID    int64
+	grounded bool
+	data     []byte
+	next     adjacencyPosition
+}
+
+func queryAdjacentBatch(ctx context.Context, q queryer, genSeq int64, id string, after adjacencyPosition, batchLimit int, dst []rawAdjacentRow) ([]rawAdjacentRow, error) {
+	dst = dst[:0]
 	if genSeq <= 0 {
-		return Edge{}, false, adjacencyPosition{}, sql.ErrNoRows
+		return dst, nil
 	}
-	var owner, lSrc, lDst, lType string
-	var orgID int64
-	var grounded bool
-	var data []byte
-	var next adjacencyPosition
-	err := q.QueryRowContext(ctx, `SELECT o.asset,o.id,l.source,l.target,l.type,l.grounded,l.data,l.direction,o.pub_seq,l.ordinal FROM (
+	rows, err := q.QueryContext(ctx, `SELECT o.asset,o.id,l.source,l.target,l.type,l.grounded,l.data,l.direction,o.pub_seq,l.ordinal FROM (
  SELECT organization,ordinal,source,target,type,grounded,data,0 AS direction FROM graph_links WHERE source=? AND grounded=0
  UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,1 FROM graph_links WHERE target=? AND grounded=0
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE grounded=1 AND (source=? OR target=?)
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE source=? AND grounded=1
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE target=? AND grounded=1 AND source<>?
  ) l
- JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ CROSS JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
+ CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
  WHERE l.direction>? OR (l.direction=? AND (o.pub_seq>? OR (o.pub_seq=? AND l.ordinal>?)))
- ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT 1`,
-		id, id, id, id, genSeq, after.Direction, after.Direction, after.Sequence, after.Sequence, after.Ordinal).Scan(
-		&owner, &orgID, &lSrc, &lDst, &lType, &grounded, &data, &next.Direction, &next.Sequence, &next.Ordinal)
+ ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT ?`,
+		id, id, id, id, id, genSeq, after.Direction, after.Direction, after.Sequence, after.Sequence, after.Ordinal, batchLimit)
 	if err != nil {
-		return Edge{}, false, next, err
+		return nil, err
 	}
-	edge, valid, err := graphEdge(ctx, q, genSeq, owner, orgID, lSrc, lDst, lType, grounded, data)
-	return edge, valid, next, err
+	defer rows.Close()
+	for rows.Next() {
+		var r rawAdjacentRow
+		var rawData []byte
+		if sErr := rows.Scan(&r.owner, &r.orgID, &r.lSrc, &r.lDst, &r.lType, &r.grounded, &rawData, &r.next.Direction, &r.next.Sequence, &r.next.Ordinal); sErr != nil {
+			return nil, sErr
+		}
+		r.data = append([]byte(nil), rawData...)
+		dst = append(dst, r)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, rErr
+	}
+	return dst, nil
 }
 
 // NavigatePage uses the same bounded DFS and edge budget as the original
@@ -196,21 +215,38 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 			allowed[strings.TrimSpace(typ)] = true
 		}
 		seen := map[string]bool{}
+		var adjNodeID string
+		var adjAfter adjacencyPosition
+		var adjBatch []rawAdjacentRow
+		adjIdx := 0
 		for len(state.Queue) > 0 && len(page.Edges) < limit && page.Examined < 512 {
 			pos := &state.Queue[len(state.Queue)-1]
 			if pos.Depth >= state.Depth {
 				state.Queue = state.Queue[:len(state.Queue)-1]
 				continue
 			}
-			edge, valid, after, e := nextAdjacent(ctx, q, genSeq, pos.ID, pos.After)
-			if errors.Is(e, sql.ErrNoRows) {
-				state.Queue = state.Queue[:len(state.Queue)-1]
-				continue
+			if adjNodeID != pos.ID || adjAfter != pos.After || adjIdx >= len(adjBatch) {
+				var bErr error
+				adjBatch, bErr = queryAdjacentBatch(ctx, q, genSeq, pos.ID, pos.After, 16, adjBatch)
+				if bErr != nil {
+					return bErr
+				}
+				adjNodeID = pos.ID
+				adjAfter = pos.After
+				adjIdx = 0
+				if len(adjBatch) == 0 {
+					state.Queue = state.Queue[:len(state.Queue)-1]
+					continue
+				}
 			}
+			rawRow := adjBatch[adjIdx]
+			adjIdx++
+			edge, valid, e := graphEdge(ctx, q, genSeq, rawRow.owner, rawRow.orgID, rawRow.lSrc, rawRow.lDst, rawRow.lType, rawRow.grounded, rawRow.data)
 			if e != nil {
 				return e
 			}
-			pos.After = after
+			pos.After = rawRow.next
+			adjAfter = rawRow.next
 			page.Examined++
 			if !valid || (len(allowed) > 0 && !allowed[edge.Type]) {
 				continue

@@ -130,22 +130,9 @@ func (s runeSliceSource) Open(ctx context.Context) (io.ReadCloser, error) {
 	if s.start == s.end {
 		return io.NopCloser(io.NewSectionReader(s.body.file, 0, 0)), nil
 	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(s.body.file, 0, s.body.size), streamjson.BufferBytes)
-	var start, end int64
-	for i := int64(0); i < s.end; i++ {
-		if i == s.start {
-			start = end
-		}
-		_, size, e := reader.ReadRune()
-		if e != nil {
-			return nil, e
-		}
-		end += int64(size)
-		if i%16384 == 0 {
-			if e = ctx.Err(); e != nil {
-				return nil, e
-			}
-		}
+	start, end, e := s.body.byteSpan(ctx, s.start, s.end)
+	if e != nil {
+		return nil, e
 	}
 	return io.NopCloser(io.NewSectionReader(s.body.file, start, end-start)), nil
 }

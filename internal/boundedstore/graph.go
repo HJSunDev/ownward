@@ -296,11 +296,12 @@ func (s *Store) VisitAdjacent(ctx context.Context, generation, id string, offset
 		rows, err := q.QueryContext(ctx, `SELECT o.asset,o.id,l.source,l.target,l.type,l.grounded,l.data FROM (
  SELECT organization,ordinal,source,target,type,grounded,data,0 AS direction FROM graph_links WHERE source=? AND grounded=0
  UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,1 FROM graph_links WHERE target=? AND grounded=0
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE grounded=1 AND (source=? OR target=?)
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE source=? AND grounded=1
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE target=? AND grounded=1 AND source<>?
 ) l
-JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
-JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
-ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT -1 OFFSET ?`, id, id, id, id, genSeq, offset)
+CROSS JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
+CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT -1 OFFSET ?`, id, id, id, id, id, genSeq, offset)
 		if err != nil {
 			return err
 		}

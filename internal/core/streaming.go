@@ -12,6 +12,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
@@ -29,21 +30,108 @@ func marshalDerivedRecordBytes(rec derived.Record) ([]byte, error) {
 
 // StreamingAssets 是新存储格式的资产执行端口；存储格式交付前不切换旧用户资料。
 type StreamingAssets struct {
-	Store            *boundedstore.Store
-	Budget           *resourcebudget.Budget
-	Scratch          string
-	DiskBytes        int64
-	Embedder         contract.VectorCapability
-	KernelGeneration string
-	deliveryMu       sync.RWMutex
-	rebuildMu        sync.Mutex
-	materialMu       sync.Mutex
-	materials        map[*deliveryMaterials]struct{}
-	shortVecMu       sync.Mutex
-	shortVecCancel   context.CancelFunc
-	shortVecWake     chan struct{}
-	shortVecDone     chan struct{}
-	shortVecStopped  bool
+	Store               *boundedstore.Store
+	Budget              *resourcebudget.Budget
+	Scratch             string
+	DiskBytes           int64
+	Embedder            contract.VectorCapability
+	KernelGeneration    string
+	deliveryMu          sync.RWMutex
+	rebuildMu           sync.Mutex
+	materialMu          sync.Mutex
+	materials           map[*deliveryMaterials]struct{}
+	shortVecMu          sync.Mutex
+	shortVecGateOnce    sync.Once
+	shortVecGate        chan struct{}
+	shortVecCancel      context.CancelFunc
+	shortVecWake        chan struct{}
+	shortVecDone        chan struct{}
+	shortVecStopped     bool
+	fgSearchActive      atomic.Int32
+	lastFgSearchEndMono atomic.Int64
+	lastBgProgressMono  atomic.Int64
+	bgFairnessClaimMu   sync.Mutex
+}
+
+var monotonicOrigin = time.Now()
+
+func monoNowNano() int64 {
+	return int64(time.Since(monotonicOrigin))
+}
+
+const (
+	fgSearchBurstGrace       = 85 * time.Millisecond
+	maxBackgroundSearchYield = 6000 * time.Millisecond
+)
+
+func (s *StreamingAssets) acquireShortVecGate(ctx context.Context) (func(), error) {
+	s.shortVecGateOnce.Do(func() {
+		s.shortVecGate = make(chan struct{}, 1)
+	})
+	select {
+	case s.shortVecGate <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-s.shortVecGate })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *StreamingAssets) beginForegroundSearch() func() {
+	s.fgSearchActive.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			end := monoNowNano()
+			for {
+				prev := s.lastFgSearchEndMono.Load()
+				if end <= prev || s.lastFgSearchEndMono.CompareAndSwap(prev, end) {
+					break
+				}
+			}
+			s.fgSearchActive.Add(-1)
+		})
+	}
+}
+
+func (s *StreamingAssets) recordBackgroundProgress() {
+	if s == nil {
+		return
+	}
+	now := monoNowNano()
+	for {
+		prev := s.lastBgProgressMono.Load()
+		if now <= prev || s.lastBgProgressMono.CompareAndSwap(prev, now) {
+			break
+		}
+	}
+}
+
+func (s *StreamingAssets) shouldYieldBackgroundToSearch() bool {
+	if s == nil {
+		return false
+	}
+	now := monoNowNano()
+	active := s.fgSearchActive.Load() > 0
+	end := s.lastFgSearchEndMono.Load()
+	inTail := end > 0 && now-end < int64(fgSearchBurstGrace)
+	if !active && !inTail {
+		return false
+	}
+	s.bgFairnessClaimMu.Lock()
+	defer s.bgFairnessClaimMu.Unlock()
+	last := s.lastBgProgressMono.Load()
+	if last == 0 {
+		s.lastBgProgressMono.Store(now)
+		return true
+	}
+	if now-last >= int64(maxBackgroundSearchYield) {
+		s.lastBgProgressMono.Store(now)
+		return false
+	}
+	return true
 }
 
 var _ contract.StreamingProduct = (*StreamingAssets)(nil)
@@ -108,6 +196,7 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 		return s.smallResult(ctx, map[string]any{"organization": state})
 	}
 	if request.Operation == "ownward_search" {
+		defer s.beginForegroundSearch()()
 		return s.searchTool(ctx, args.Root())
 	}
 	if request.Operation == "ownward_navigate" {

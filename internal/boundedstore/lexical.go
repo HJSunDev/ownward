@@ -795,12 +795,37 @@ func (s *Store) LexicalSource(ctx context.Context, source contract.ContentSource
 	if limit > 400 {
 		return nil, errors.New("检索数量超过工具候选预算")
 	}
+	if _, ok := ctx.Value(snapshotKey{}).(snapshot); !ok {
+		var out []Ranked
+		e := s.WithSnapshot(ctx, func(ctx context.Context) error {
+			var e error
+			out, e = s.LexicalSource(ctx, source, identity, contexts, limit)
+			return e
+		})
+		return out, e
+	}
 	var result []Ranked
 	err := s.view(ctx, func(q queryer) error {
+		var hasForgetBarrier bool
+		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state IN ('cleaning','complete') LIMIT 1)").Scan(&hasForgetBarrier); err != nil {
+			return err
+		}
+		assetTable := "assets"
+		if hasForgetBarrier {
+			assetTable = "live_assets"
+		}
+		rawFreqQuery := "SELECT count(*) FROM (SELECT 1 FROM postings WHERE term=? LIMIT ?)"
+		freqQuery := "SELECT count(*) FROM (SELECT 1 FROM postings p CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND a.deleted=0 WHERE p.term=? LIMIT ?)"
+		scoreJoinQuery := "SELECT a.id,a.payload,d.length,p.frequency,t.weight FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND a.deleted=0 CROSS JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 ORDER BY a.id"
 		var count, total int64
 		if err := q.QueryRowContext(ctx, "SELECT documents,terms FROM lexical_stats WHERE singleton=1").Scan(&count, &total); err != nil {
 			return err
 		}
+		var totalPayloadIDs int64
+		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM lexical_payload_ids").Scan(&totalPayloadIDs); err != nil {
+			return err
+		}
+		orphanUpperBound := max(int64(0), totalPayloadIDs-count)
 		average := 1.0
 		if count > 0 && total > 0 {
 			average = float64(total) / float64(count)
@@ -823,96 +848,353 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 		if err != nil {
 			return err
 		}
-		terms, err := q.QueryContext(ctx, "SELECT term,weight FROM query_terms")
-		if err != nil {
-			return err
+		const termBatchSize = 128
+		type qTerm struct {
+			digest [32]byte
+			n      int
+			weight float64
 		}
-		for terms.Next() {
-			var d []byte
-			var weight float64
-			if err = terms.Scan(&d, &weight); err != nil {
-				terms.Close()
+		var termBatch [termBatchSize]qTerm
+		var lastTerm []byte
+		maxTermFreq := max(count/4, 16)
+		limitFreq := maxTermFreq + 1
+		rawLimitFreq := limitFreq + orphanUpperBound
+		activeTerms := 0
+		for {
+			batchCount := 0
+			var terms *sql.Rows
+			if lastTerm == nil {
+				terms, err = q.QueryContext(ctx, "SELECT term,weight FROM query_terms ORDER BY term LIMIT ?", termBatchSize)
+			} else {
+				terms, err = q.QueryContext(ctx, "SELECT term,weight FROM query_terms WHERE term>? ORDER BY term LIMIT ?", lastTerm, termBatchSize)
+			}
+			if err != nil {
 				return err
 			}
-			var frequency int64
-			if err = q.QueryRowContext(ctx, "SELECT count(*) FROM postings p JOIN lexical_payload_ids i ON i.id=p.payload JOIN live_assets a ON a.payload=i.payload AND a.deleted=0 WHERE p.term=?", d).Scan(&frequency); err != nil {
-				terms.Close()
+			for terms.Next() {
+				var d []byte
+				var weight float64
+				if err = terms.Scan(&d, &weight); err != nil {
+					terms.Close()
+					return err
+				}
+				nCopied := copy(termBatch[batchCount].digest[:], d)
+				termBatch[batchCount].n = nCopied
+				termBatch[batchCount].weight = weight
+				batchCount++
+			}
+			err = terms.Err()
+			terms.Close()
+			if err != nil {
 				return err
 			}
-			idf := 0.0
-			if frequency > 0 && frequency <= max(count/4, 16) {
-				idf = math.Log(1+(float64(count-frequency)+0.5)/(float64(frequency)+0.5)) * weight
+			if batchCount == 0 {
+				break
 			}
-			if _, err = q.ExecContext(ctx, "UPDATE query_terms SET weight=? WHERE term=?", idf, d); err != nil {
-				terms.Close()
+			lastItem := termBatch[batchCount-1]
+			lastTerm = append(lastTerm[:0], lastItem.digest[:lastItem.n]...)
+			for bi := 0; bi < batchCount; bi++ {
+				qt := termBatch[bi]
+				td := qt.digest[:qt.n]
+				idf := 0.0
+				if qt.weight > 0 {
+					var rawFreq int64
+					if err = q.QueryRowContext(ctx, rawFreqQuery, td, rawLimitFreq).Scan(&rawFreq); err != nil {
+						return err
+					}
+					var frequency int64
+					if rawFreq == 0 {
+						frequency = 0
+					} else if !hasForgetBarrier && orphanUpperBound == 0 {
+						frequency = min(rawFreq, limitFreq)
+					} else if !hasForgetBarrier && rawFreq-orphanUpperBound > maxTermFreq {
+						frequency = limitFreq
+					} else {
+						if err = q.QueryRowContext(ctx, freqQuery, td, limitFreq).Scan(&frequency); err != nil {
+							return err
+						}
+					}
+					if frequency > 0 && frequency <= maxTermFreq {
+						idf = math.Log(1+(float64(count-frequency)+0.5)/(float64(frequency)+0.5)) * qt.weight
+					}
+				}
+				if idf > 0 {
+					activeTerms++
+				}
+				if _, err = q.ExecContext(ctx, "UPDATE query_terms SET weight=? WHERE term=?", idf, td); err != nil {
+					return err
+				}
+			}
+			if batchCount < termBatchSize {
+				break
+			}
+		}
+
+		var payload string
+		id := identity
+		hasIdentityMatch := false
+		if id != "" {
+			err = q.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND deleted=0", id).Scan(&payload)
+			if err == nil {
+				ok, e := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
+				if e != nil {
+					return e
+				}
+				hasIdentityMatch = ok
+			} else if errors.Is(err, sql.ErrNoRows) {
+				err = nil
+			}
+			if err != nil {
 				return err
 			}
 		}
-		err = terms.Err()
-		terms.Close()
-		if err != nil {
+
+		hasCtxFilter := false
+		if _, err = visitRequiredContexts(ctx, contexts, func([32]byte, [32]byte) (bool, error) {
+			hasCtxFilter = true
+			return false, nil
+		}); err != nil {
 			return err
 		}
-		rows, err := q.QueryContext(ctx, `SELECT a.id,a.payload,d.length,p.frequency,t.weight FROM query_terms t JOIN postings p ON p.term=t.term JOIN lexical_payload_ids i ON i.id=p.payload JOIN live_assets a ON a.payload=i.payload AND a.deleted=0 JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 ORDER BY a.id,t.run,t.plane,t.ordinal`)
-		if err != nil {
-			return err
+
+		if activeTerms == 0 && !hasIdentityMatch {
+			return nil
 		}
-		var last, payload string
-		score := 0.0
-		put := func() error {
-			if last == "" {
+
+		lengthScale := 0.9 / average
+		if !hasCtxFilter && !hasIdentityMatch {
+			// Exact MaxScore pruning: when selective query terms (weight >= 1.8) establish a
+			// top-limit lower bound `theta` strictly exceeding the maximum possible BM25 sum
+			// `tailMax = sum(2.2 * w_tail)` of noisy high-DF tail terms (weight < 1.8), only
+			// essential-term matches with `base_score + tailMax >= theta` can mathematically
+			// enter top-limit. Evaluate tail terms via covering PK point lookups on postings.
+			usedMaxScore := false
+			if activeTerms >= 2 && activeTerms <= 64 {
+				var hasNegLen bool
+				if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM lexical_documents WHERE length<0 LIMIT 1)").Scan(&hasNegLen); err != nil {
+					return err
+				}
+				if !hasNegLen {
+					type activeQTerm struct {
+						digest [32]byte
+						n      int
+						weight float64
+					}
+					var aTerms []activeQTerm
+					tRows, tErr := q.QueryContext(ctx, "SELECT term,weight FROM query_terms WHERE weight>0 ORDER BY weight DESC,term")
+					if tErr != nil {
+						return tErr
+					}
+					for tRows.Next() {
+						var d []byte
+						var w float64
+						if sErr := tRows.Scan(&d, &w); sErr != nil {
+							tRows.Close()
+							return sErr
+						}
+						var qt activeQTerm
+						qt.n = copy(qt.digest[:], d)
+						qt.weight = w
+						aTerms = append(aTerms, qt)
+					}
+					tErr = tRows.Err()
+					tRows.Close()
+					if tErr != nil {
+						return tErr
+					}
+					splitIdx := len(aTerms)
+					for k := 1; k < len(aTerms); k++ {
+						if aTerms[k].weight < 1.8 {
+							splitIdx = k
+							break
+						}
+					}
+					if splitIdx < len(aTerms) {
+						minEssWeight := aTerms[splitIdx-1].weight
+						// Ensure exact partition if tied at boundary
+						for splitIdx < len(aTerms) && aTerms[splitIdx].weight == minEssWeight {
+							splitIdx++
+						}
+					}
+					if splitIdx < len(aTerms) {
+						minEssWeight := aTerms[splitIdx-1].weight
+						tailMax := 1e-9
+						for k := splitIdx; k < len(aTerms); k++ {
+							tailMax += 2.2 * aTerms[k].weight
+						}
+						type essCand struct {
+							id        string
+							payloadID int64
+							docLen    int64
+							score     float64
+						}
+						candCap := max(limit*4, 512)
+						candQuery := "SELECT a.id, s.pid, s.dlen, s.score FROM (SELECT p.payload AS pid, i.payload AS ptext, d.length AS dlen, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) AS score FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN lexical_documents d ON d.payload=i.payload WHERE t.weight>=? GROUP BY p.payload) s CROSS JOIN " + assetTable + " a ON a.payload=s.ptext AND a.deleted=0 ORDER BY s.score DESC,a.id LIMIT ?"
+						cRows, cErr := q.QueryContext(ctx, candQuery, lengthScale, minEssWeight, candCap+1)
+						if cErr != nil {
+							return cErr
+						}
+						var cands []essCand
+						for cRows.Next() {
+							var c essCand
+							if sErr := cRows.Scan(&c.id, &c.payloadID, &c.docLen, &c.score); sErr != nil {
+								cRows.Close()
+								return sErr
+							}
+							cands = append(cands, c)
+						}
+						cErr = cRows.Err()
+						cRows.Close()
+						if cErr != nil {
+							return cErr
+						}
+						if len(cands) >= limit {
+							theta := cands[limit-1].score
+							if theta > tailMax && (len(cands) <= candCap || cands[candCap].score+tailMax < theta) {
+								cut := len(cands)
+								for idx := limit; idx < len(cands); idx++ {
+									if cands[idx].score+tailMax < theta {
+										cut = idx
+										break
+									}
+								}
+								cands = cands[:cut]
+								for k := splitIdx; k < len(aTerms); k++ {
+									td := aTerms[k].digest[:aTerms[k].n]
+									tw := aTerms[k].weight
+									for ci := range cands {
+										var freq int64
+										pErr := q.QueryRowContext(ctx, "SELECT frequency FROM postings WHERE term=? AND payload=?", td, cands[ci].payloadID).Scan(&freq)
+										if pErr == nil && freq > 0 {
+											f := float64(freq)
+											cands[ci].score += tw * (f * 2.2) / (f + 0.3 + lengthScale*float64(cands[ci].docLen))
+										} else if pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
+											return pErr
+										}
+									}
+								}
+								slices.SortFunc(cands, func(a, b essCand) int {
+									if a.score != b.score {
+										if a.score > b.score {
+											return -1
+										}
+										return 1
+									}
+									return strings.Compare(a.id, b.id)
+								})
+								if len(cands) > limit {
+									cands = cands[:limit]
+								}
+								for _, c := range cands {
+									if c.score > 0 {
+										result = append(result, Ranked{ID: c.id, Score: c.score, Signals: []string{"lexical"}})
+									}
+								}
+								usedMaxScore = true
+							}
+						}
+					}
+				}
+			}
+			if usedMaxScore {
 				return nil
 			}
-			ok, err := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
-			if err != nil || !ok {
+			directScoreQuery := "SELECT a.id, s.score FROM (SELECT p.payload AS pid, i.payload AS ptext, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) AS score FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN lexical_documents d ON d.payload=i.payload WHERE t.weight>0 GROUP BY p.payload HAVING score>0) s CROSS JOIN " + assetTable + " a ON a.payload=s.ptext AND a.deleted=0 ORDER BY s.score DESC,a.id LIMIT ?"
+			rows, err := q.QueryContext(ctx, directScoreQuery, lengthScale, limit)
+			if err != nil {
 				return err
 			}
-			_, err = q.ExecContext(ctx, "INSERT INTO query_scores VALUES(?,?)", last, score)
-			return err
+			defer rows.Close()
+			for rows.Next() {
+				var hit Ranked
+				if err = rows.Scan(&hit.ID, &hit.Score); err != nil {
+					return err
+				}
+				hit.Signals = []string{"lexical"}
+				result = append(result, hit)
+			}
+			return rows.Err()
 		}
-		for rows.Next() {
-			var id, p string
-			var length, f int64
-			var weight float64
-			if err = rows.Scan(&id, &p, &length, &f, &weight); err != nil {
-				rows.Close()
+
+		if activeTerms > 0 && !hasCtxFilter {
+			insertScoreQuery := "INSERT INTO query_scores(id,score) SELECT a.id, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND a.deleted=0 CROSS JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 GROUP BY a.id"
+			if _, err = q.ExecContext(ctx, insertScoreQuery, lengthScale); err != nil {
 				return err
 			}
-			if id != last {
-				if err = put(); err != nil {
+		} else if activeTerms > 0 {
+			rows, err := q.QueryContext(ctx, scoreJoinQuery)
+			if err != nil {
+				return err
+			}
+			var last string
+			score := 0.0
+			var batchArgs []any
+			flushBatch := func() error {
+				if len(batchArgs) == 0 {
+					return nil
+				}
+				var sb strings.Builder
+				sb.WriteString("INSERT INTO query_scores VALUES")
+				for idx := 0; idx < len(batchArgs); idx += 2 {
+					if idx > 0 {
+						sb.WriteByte(',')
+					}
+					sb.WriteString("(?,?)")
+				}
+				_, bErr := q.ExecContext(ctx, sb.String(), batchArgs...)
+				batchArgs = batchArgs[:0]
+				return bErr
+			}
+			put := func() error {
+				if last == "" {
+					return nil
+				}
+				ok, err := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
+				if err != nil || !ok {
+					return err
+				}
+				batchArgs = append(batchArgs, last, score)
+				if len(batchArgs) >= 128 {
+					return flushBatch()
+				}
+				return nil
+			}
+			for rows.Next() {
+				var curID, p string
+				var length, f int64
+				var weight float64
+				if err = rows.Scan(&curID, &p, &length, &f, &weight); err != nil {
 					rows.Close()
 					return err
 				}
-				last, payload, score = id, p, 0
+				if curID != last {
+					if err = put(); err != nil {
+						rows.Close()
+						return err
+					}
+					last, payload, score = curID, p, 0
+				}
+				freq := float64(f)
+				score += weight * (freq * 2.2) / (freq + 1.2*(1-0.75+0.75*float64(length)/average))
 			}
-			freq := float64(f)
-			score += weight * (freq * 2.2) / (freq + 1.2*(1-0.75+0.75*float64(length)/average))
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		if err = put(); err != nil {
-			return err
-		}
-		id := identity
-		err = q.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND deleted=0", id).Scan(&payload)
-		if err == nil {
-			ok, e := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
-			if e != nil {
-				return e
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return err
 			}
-			if ok {
-				_, err = q.ExecContext(ctx, "INSERT INTO query_scores VALUES(?,1000) ON CONFLICT(id) DO UPDATE SET score=score+1000", id)
+			if err = put(); err != nil {
+				return err
 			}
-		} else if errors.Is(err, sql.ErrNoRows) {
-			err = nil
+			if err = flushBatch(); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
+		if hasIdentityMatch {
+			if _, err = q.ExecContext(ctx, "INSERT INTO query_scores VALUES(?,1000) ON CONFLICT(id) DO UPDATE SET score=score+1000", id); err != nil {
+				return err
+			}
 		}
-		rows, err = q.QueryContext(ctx, "SELECT id,score FROM query_scores WHERE score>0 ORDER BY score DESC,id LIMIT ?", limit)
+		rows, err := q.QueryContext(ctx, "SELECT id,score FROM query_scores WHERE score>0 ORDER BY score DESC,id LIMIT ?", limit)
 		if err != nil {
 			return err
 		}

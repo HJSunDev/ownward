@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -96,7 +97,13 @@ func (s *Store) BeginAccess(ctx context.Context, _ string, permission contract.P
 	}
 	var stopping bool
 	err = c.QueryRowContext(ctx, "SELECT system,revision,deletion_epoch,stopping FROM access_header WHERE singleton=1").Scan(&lease.system, &lease.revision, &lease.epoch, &stopping)
-	if err != nil || lease.system == "" || stopping {
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrAccess
+	}
+	if lease.system == "" || stopping {
 		return nil, ErrAccess
 	}
 	if op, ok := contract.Operation(ctx); ok {
@@ -292,33 +299,117 @@ func (s *Store) AuthorizeDeliveryBasis(ctx context.Context, basis DeliveryBasis)
 	if basis.HasStamp && curGen != basis.Generation {
 		return errors.New("检索资料已变化，请重新获取")
 	}
-	for id, before := range basis.Epochs {
-		var after uint64
-		if err := c.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?),0)", id).Scan(&after); err != nil {
-			return err
+	const sqlInBatchMax = 256
+	if len(basis.Epochs) > 0 {
+		epochKeys := make([]string, 0, len(basis.Epochs))
+		for id := range basis.Epochs {
+			epochKeys = append(epochKeys, id)
 		}
-		if after != before {
-			return errors.New("材料生成后资料已变化，请按原操作接续")
+		actualEpochs := make(map[string]uint64, len(epochKeys))
+		args := make([]any, 0, sqlInBatchMax)
+		for start := 0; start < len(epochKeys); start += sqlInBatchMax {
+			sub := epochKeys[start:min(len(epochKeys), start+sqlInBatchMax)]
+			var qb strings.Builder
+			qb.Grow(48 + len(sub)*2)
+			qb.WriteString("SELECT id,revision FROM source_epochs WHERE id IN (")
+			args = args[:0]
+			for i, id := range sub {
+				if i > 0 {
+					qb.WriteByte(',')
+				}
+				qb.WriteByte('?')
+				args = append(args, id)
+			}
+			qb.WriteByte(')')
+			rows, err := c.QueryContext(ctx, qb.String(), args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id string
+				var rev uint64
+				if err := rows.Scan(&id, &rev); err != nil {
+					rows.Close()
+					return err
+				}
+				actualEpochs[id] = rev
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+		for _, id := range epochKeys {
+			if actualEpochs[id] != basis.Epochs[id] {
+				return errors.New("材料生成后资料已变化，请按原操作接续")
+			}
 		}
 	}
-	for _, orgID := range basis.UsedOrgIDs {
-		var state, orgGen string
-		err := c.QueryRowContext(ctx, `SELECT o.state,g.id FROM organizations o JOIN generations g ON g.seq=o.gen_id WHERE o.id=?`, orgID).Scan(&state, &orgGen)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errors.New("派生组织已退役，请重新获取")
+	if len(basis.UsedOrgIDs) > 0 {
+		seenOrg := make(map[int64]struct{}, len(basis.UsedOrgIDs))
+		uniqOrgs := make([]int64, 0, len(basis.UsedOrgIDs))
+		for _, orgID := range basis.UsedOrgIDs {
+			if _, ok := seenOrg[orgID]; !ok {
+				seenOrg[orgID] = struct{}{}
+				uniqOrgs = append(uniqOrgs, orgID)
+			}
 		}
-		if err != nil {
-			return err
-		}
-		if state != "active" || (curGen != "" && orgGen != curGen) {
-			return errors.New("派生组织状态已变化，请重新获取")
-		}
-		valid, err := organizationInputsCurrent(ctx, c, orgID)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			return errors.New("派生组织的依赖输入已失效，请重新获取")
+		args := make([]any, 0, sqlInBatchMax)
+		for start := 0; start < len(uniqOrgs); start += sqlInBatchMax {
+			sub := uniqOrgs[start:min(len(uniqOrgs), start+sqlInBatchMax)]
+			var inClause strings.Builder
+			inClause.Grow(len(sub) * 2)
+			args = args[:0]
+			for i, orgID := range sub {
+				if i > 0 {
+					inClause.WriteByte(',')
+				}
+				inClause.WriteByte('?')
+				args = append(args, orgID)
+			}
+			inStr := inClause.String()
+			rows, err := c.QueryContext(ctx, "SELECT o.id,o.state,g.id FROM organizations o JOIN generations g ON g.seq=o.gen_id WHERE o.id IN ("+inStr+")", args...)
+			if err != nil {
+				return err
+			}
+			orgStates := make(map[int64][2]string, len(sub))
+			for rows.Next() {
+				var oid int64
+				var st, gid string
+				if err := rows.Scan(&oid, &st, &gid); err != nil {
+					rows.Close()
+					return err
+				}
+				orgStates[oid] = [2]string{st, gid}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			for _, orgID := range sub {
+				st, ok := orgStates[orgID]
+				if !ok {
+					return errors.New("派生组织已退役，请重新获取")
+				}
+				if st[0] != "active" || (curGen != "" && st[1] != curGen) {
+					return errors.New("派生组织状态已变化，请重新获取")
+				}
+			}
+			var invalid int
+			cteSQL := `WITH RECURSIVE closure(id) AS (
+ SELECT id FROM organizations WHERE id IN (` + inStr + `)
+ UNION SELECT target.id FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations o ON o.id=x.id JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active' WHERE d.snapshot<>''
+) SELECT EXISTS(SELECT 1 FROM closure x JOIN organizations o ON o.id=x.id LEFT JOIN live_assets owner ON owner.id=o.asset AND owner.deleted=0 WHERE owner.id IS NULL OR owner.revision<>o.revision OR coalesce((SELECT revision FROM source_epochs WHERE id=o.asset),0)<>o.source_epoch
+ UNION ALL SELECT 1 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations owner ON owner.id=x.id LEFT JOIN live_assets a ON a.id=d.asset AND a.deleted=0 LEFT JOIN organizations target ON target.gen_id=owner.gen_id AND target.asset=d.asset AND target.state='active'
+ WHERE a.id IS NULL OR (d.revision<>0 AND a.revision<>d.revision) OR coalesce((SELECT revision FROM source_epochs WHERE id=d.asset),0)<>d.source_epoch OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision)))`
+			if err := c.QueryRowContext(ctx, cteSQL, args...).Scan(&invalid); err != nil {
+				return err
+			}
+			if invalid != 0 {
+				return errors.New("派生组织的依赖输入已失效，请重新获取")
+			}
 		}
 	}
 	return ctx.Err()

@@ -41,10 +41,14 @@ type Managed struct {
 	command          *exec.Cmd
 	done             chan error
 	lifetime         io.Closer
+	warmupCancel     context.CancelFunc
+	warmupDone       chan struct{}
 	port             int
 	closed           bool
 	logs             bytes.Buffer
 }
+
+var testBeforeVerifyModel func()
 
 func OpenManaged(root string) (*Managed, error) {
 	bundle, err := LoadBundle(root)
@@ -54,17 +58,64 @@ func OpenManaged(root string) (*Managed, error) {
 	return OpenManagedBundle(bundle)
 }
 
+func newManagedInstance(bundle Bundle) *Managed {
+	return &Managed{
+		bundle: bundle,
+		client: &http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout: 100 * time.Millisecond,
+				}).DialContext,
+			},
+		},
+		warmQueryTimeout: WarmQueryTimeout,
+	}
+}
+
 // OpenManagedBundle 复用 LoadBundle 已经完整校验的能力包。
 // 未导出的校验标记既阻止调用方绕过完整性验证，也避免对同一制品重复计算摘要。
 func OpenManagedBundle(bundle Bundle) (*Managed, error) {
 	if !bundle.verified {
 		return nil, errors.New("本地向量能力包尚未完成完整性校验")
 	}
-	return &Managed{
-		bundle:           bundle,
-		client:           &http.Client{Transport: &http.Transport{Proxy: nil}},
-		warmQueryTimeout: WarmQueryTimeout,
-	}, nil
+	return newManagedInstance(bundle), nil
+}
+
+// OpenVerifiedManaged 先同步校验全部可执行与动态库制品摘要（确保未校验代码绝不执行），
+// 在 startWarm 为真时投机拉起本地 llama-server 预热并同步校验模型权重摘要：
+// 若模型摘要校验失败，立即同步终止并回收子进程且合并关闭错误返回，绝不对外暴露句柄或触碰业务库。
+func OpenVerifiedManaged(bundle Bundle, startWarm bool) (*Managed, error) {
+	if err := VerifyRuntimeFiles(bundle); err != nil {
+		return nil, err
+	}
+	if !startWarm {
+		if err := VerifyModelFile(bundle); err != nil {
+			return nil, err
+		}
+		bundle.verified = true
+		return newManagedInstance(bundle), nil
+	}
+	m := newManagedInstance(bundle)
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	warmupDone := make(chan struct{})
+	m.warmupCancel = warmCancel
+	m.warmupDone = warmupDone
+	go func() {
+		defer close(warmupDone)
+		_ = m.ensureRunning(warmCtx)
+	}()
+	if testBeforeVerifyModel != nil {
+		testBeforeVerifyModel()
+	}
+	if err := VerifyModelFile(bundle); err != nil {
+		closeErr := m.Close()
+		return nil, errors.Join(err, closeErr)
+	}
+	m.mu.Lock()
+	m.bundle.verified = true
+	m.mu.Unlock()
+	return m, nil
 }
 
 func (m *Managed) Name() string { return m.bundle.Manifest.Capability }
@@ -73,6 +124,9 @@ func (m *Managed) Space() Space {
 }
 
 func (m *Managed) IsWarm() bool {
+	if !m.warm.Load() {
+		return false
+	}
 	m.mu.Lock()
 	if m.closed || m.command == nil {
 		m.warm.Store(false)
@@ -176,6 +230,15 @@ func (m *Managed) releaseSlot() {
 		}
 	}
 	m.busy = false
+}
+
+func (m *Managed) Warmup(ctx context.Context) error {
+	release, err := m.acquireSlot(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return m.ensureRunning(ctx)
 }
 
 func (m *Managed) EmbedDocuments(ctx context.Context, values []string) ([][]float32, error) {
@@ -309,7 +372,8 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 	}
 	// Bound inference to the host's CPU allocation; additional workers have
 	// diminishing throughput and compete with concurrent imports.
-	threads := strconv.Itoa(min(4, runtime.GOMAXPROCS(0)))
+	procs := max(1, runtime.GOMAXPROCS(0))
+	threads := strconv.Itoa(min(procs, 4))
 	arguments := []string{
 		"-m", m.bundle.ModelPath,
 		"--embeddings", "--pooling", "mean", "--embd-normalize", "2",
@@ -352,7 +416,8 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 			return fmt.Errorf("本地向量运行时提前退出: %v: %s", exitErr, m.logs.String())
 		default:
 		}
-		request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/health", nil)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		request, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/health", nil)
 		response, requestErr := m.client.Do(request)
 		if requestErr == nil {
 			var health struct {
@@ -360,18 +425,27 @@ func (m *Managed) ensureRunning(ctx context.Context) error {
 			}
 			decodeErr := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&health)
 			_ = response.Body.Close()
+			probeCancel()
 			if response.StatusCode == http.StatusOK && decodeErr == nil && health.Status == "ok" {
 				m.warm.Store(true)
 				return nil
 			}
+		} else {
+			probeCancel()
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	m.stopLocked()
 	return fmt.Errorf("本地向量运行时启动超时: %s", m.logs.String())
 }
 
 func (m *Managed) Close() error {
+	if m.warmupCancel != nil {
+		m.warmupCancel()
+	}
+	if m.warmupDone != nil {
+		<-m.warmupDone
+	}
 	release, err := m.acquireSlot(context.Background(), false)
 	if err == nil {
 		defer release()

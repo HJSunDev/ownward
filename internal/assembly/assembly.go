@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type Request struct {
 	OrganizedProvider   contract.SemanticCapability
 	OrganizedVector     contract.VectorCapability
 	VectorBundleDir     string
+	WarmVector          bool
 }
 
 type Runtime struct {
@@ -140,11 +142,16 @@ func (r *Runtime) Close() error {
 }
 
 type resources struct {
-	openVector func(string, composition.Manifest) (contract.VectorCapability, error)
+	openVector          func(string, composition.Manifest) (contract.VectorCapability, error)
+	parallelVecOverride bool
 }
 
 var productionResources = resources{
 	openVector: openProductionVector,
+}
+
+func isDefaultProductionVector(r resources) bool {
+	return r.openVector != nil && reflect.ValueOf(r.openVector).Pointer() == reflect.ValueOf(openProductionVector).Pointer()
 }
 
 // Open is the sole active product assembly entry. It validates the complete
@@ -333,16 +340,17 @@ func requireAbsolute(name, value string) (string, error) {
 }
 
 func openProductionVector(root string, manifest composition.Manifest) (contract.VectorCapability, error) {
-	bundle, err := embedding.LoadBundle(root)
+	return openProductionVectorWithWarm(root, manifest, false)
+}
+
+func openProductionVectorWithWarm(root string, manifest composition.Manifest, startWarm bool) (contract.VectorCapability, error) {
+	bundle, err := inspectProductionVector(root, manifest)
 	if err != nil {
-		return nil, fmt.Errorf("校验发布向量能力包: %w", err)
-	}
-	if err := verifyProductionVectorBinding(bundle, manifest); err != nil {
 		return nil, err
 	}
-	managed, err := embedding.OpenManagedBundle(bundle)
+	managed, err := embedding.OpenVerifiedManaged(bundle, startWarm)
 	if err != nil {
-		return nil, fmt.Errorf("打开发布向量能力: %w", err)
+		return nil, fmt.Errorf("校验发布向量能力包: %w", err)
 	}
 	return managed, nil
 }

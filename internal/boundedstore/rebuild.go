@@ -165,7 +165,7 @@ func (s *Store) BeginOrResumeRebuild(ctx context.Context, prov RebuildProvenance
 		Round:            0,
 		UpdatedAt:        now,
 	}
-	err = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+	err = s.write(withSuppressMaintainWake(withBookkeepingSeq(ctx)), func(tx *sql.Tx) error {
 		if e := checkAccess(ctx, tx); e != nil {
 			return e
 		}
@@ -185,7 +185,7 @@ func (s *Store) BeginOrResumeRebuild(ctx context.Context, prov RebuildProvenance
 }
 
 func (s *Store) UpdateRebuildCheckpoint(ctx context.Context, generation, phase, cursor string, round int) error {
-	return s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+	return s.write(withSuppressMaintainWake(withBookkeepingSeq(ctx)), func(tx *sql.Tx) error {
 		_, e := tx.ExecContext(ctx, "UPDATE rebuild_state SET phase=?,cursor=?,round=?,updated_at=? WHERE singleton=1 AND generation=?", phase, cursor, round, time.Now().UnixMilli(), generation)
 		return e
 	})
@@ -228,6 +228,7 @@ func (s *Store) AbandonActiveRebuild(ctx context.Context) (bool, error) {
 			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('generation',?,'abandoned_rebuild')", st.Generation); e != nil {
 				return e
 			}
+			s.bumpVectorDepletion()
 			if _, e := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind='generation' AND id=?", st.Generation); e != nil {
 				return e
 			}
@@ -250,6 +251,7 @@ func (s *Store) AbandonRebuild(ctx context.Context, id string) error {
 		if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('generation',?,'abandoned_rebuild')", id); e != nil {
 			return e
 		}
+		s.bumpVectorDepletion()
 		if _, e := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind='generation' AND id=?", id); e != nil {
 			return e
 		}
@@ -279,7 +281,8 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 	if e := s.boundDelta(ctx); e != nil {
 		return e
 	}
-	return s.write(ctx, func(tx *sql.Tx) error {
+	needWake := false
+	err = s.write(withSuppressMaintainWake(ctx), func(tx *sql.Tx) error {
 		if e := checkAccess(ctx, tx); e != nil {
 			return e
 		}
@@ -300,8 +303,10 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 		if e != nil {
 			return e
 		}
+		retiredPrev := false
 		var prevOrgID int64
 		if e := tx.QueryRowContext(ctx, "SELECT id FROM organizations WHERE gen_id=? AND asset=? AND state='active'", genSeq, v.Asset).Scan(&prevOrgID); e == nil && prevOrgID != orgID {
+			retiredPrev = true
 			if e := s.retireOrganization(ctx, tx, prevOrgID); e != nil {
 				return e
 			}
@@ -321,11 +326,24 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 		if _, e := tx.ExecContext(ctx, "DELETE FROM organization_heads WHERE gen_id=? AND asset=?", genSeq, v.Asset); e != nil {
 			return e
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO vector_delta(organization,space) SELECT ?,? WHERE EXISTS(SELECT 1 FROM vectors WHERE organization=?)", orgID, genSpace, orgID); e != nil {
+		resVec, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO vector_delta(organization,space) SELECT ?,? WHERE EXISTS(SELECT 1 FROM vectors WHERE organization=?)", orgID, genSpace, orgID)
+		if e != nil {
 			return e
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_pack',?,'rebuild' WHERE EXISTS(SELECT 1 FROM vectors WHERE organization=?)", genSpace, orgID); e != nil {
-			return e
+		addedDelta, _ := resVec.RowsAffected()
+		if retiredPrev || !s.isSpaceDepletionCleanAt(genSpace, s.vecDepleteSeq.Load()) {
+			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_pack',?,'rebuild')", genSpace); e != nil {
+				return e
+			}
+			needWake = true
+		} else if addedDelta > 0 {
+			resPack, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_pack',?,'rebuild' WHERE (SELECT count(*) FROM vector_delta WHERE space=?)>=256", genSpace, genSpace)
+			if e != nil {
+				return e
+			}
+			if n, _ := resPack.RowsAffected(); n > 0 {
+				needWake = true
+			}
 		}
 		if !header.HasSemanticResult() {
 			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO semantic_jobs VALUES(?,?,'rebuild')", v.Asset, v.Revision); e != nil {
@@ -334,6 +352,10 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 		}
 		return nil
 	})
+	if err == nil && needWake {
+		s.wakeMaintenance()
+	}
+	return err
 }
 
 // RemoveRebuildAsset removes a deleted or forgotten asset from a building
@@ -547,6 +569,7 @@ func (s *Store) FinishRebuild(ctx context.Context, id string, before RetrievalSt
 			if _, e := tx.ExecContext(ctx, "UPDATE generations SET state='retired' WHERE id=?", before.Generation); e != nil {
 				return e
 			}
+			s.bumpVectorDepletion()
 			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('generation',?,'replaced')", before.Generation); e != nil {
 				return e
 			}

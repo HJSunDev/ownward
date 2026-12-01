@@ -19,6 +19,34 @@ func (s *Store) wakeMaintenance() {
 	default:
 	}
 }
+func (s *Store) wakeWALRetry() {
+	select {
+	case s.walRetryWake <- struct{}{}:
+	default:
+	}
+}
+func (s *Store) bumpVectorDepletion() {
+	s.vecDepleteSeq.Add(1)
+}
+func (s *Store) isSpaceDepletionCleanAt(space string, seq uint64) bool {
+	if space == "" || seq == 0 {
+		return false
+	}
+	s.vecCheckedMu.Lock()
+	checked := s.vecCheckedSeq[space]
+	s.vecCheckedMu.Unlock()
+	return checked >= seq
+}
+func (s *Store) markSpaceDepletionClean(space string, seq uint64) {
+	if space == "" || seq == 0 {
+		return
+	}
+	s.vecCheckedMu.Lock()
+	if seq > s.vecCheckedSeq[space] {
+		s.vecCheckedSeq[space] = seq
+	}
+	s.vecCheckedMu.Unlock()
+}
 func (s *Store) startMaintenance() {
 	s.maintenanceLifecycleMu.Lock()
 	if s.maintenanceStopped || s.maintenanceCancel != nil {
@@ -30,31 +58,87 @@ func (s *Store) startMaintenance() {
 	done := make(chan struct{})
 	s.maintenanceDone = done
 	s.maintenanceLifecycleMu.Unlock()
+	var hasUrgentForget bool
+	if s.writer != nil {
+		_ = s.writer.QueryRowContext(context.Background(), "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning' LIMIT 1)").Scan(&hasUrgentForget)
+	}
 	go func() {
 		defer close(done)
-		for {
+		if !hasUrgentForget {
 			select {
 			case <-ctx.Done():
 				return
 			case <-s.maintenanceWake:
+			case <-time.After(750 * time.Millisecond):
 			}
-			for {
-				more, e := s.Maintain(ctx)
-				s.maintenanceMu.Lock()
-				s.maintenanceErr = e
-				s.maintenanceMu.Unlock()
-				if e != nil || !more {
-					break
+		}
+		runFull := true
+		retryDelay := time.Duration(0)
+		for {
+			if runFull {
+				for {
+					more, e := s.Maintain(ctx)
+					s.maintenanceMu.Lock()
+					s.maintenanceErr = e
+					s.maintenanceMu.Unlock()
+					if e != nil || !more {
+						break
+					}
 				}
+			} else {
+				e := s.maintainWAL(ctx)
+				if e != nil {
+					s.maintenanceMu.Lock()
+					s.maintenanceErr = e
+					s.maintenanceMu.Unlock()
+				}
+			}
+			s.readerMu.Lock()
+			needForget := s.forgetTruncatePending
+			needWAL := s.walRetryPending
+			s.readerMu.Unlock()
+			if needForget || needWAL {
+				if retryDelay == 0 {
+					retryDelay = 80 * time.Millisecond
+				} else {
+					retryDelay = min(500*time.Millisecond, retryDelay*2)
+				}
+				timer := time.NewTimer(retryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-s.maintenanceWake:
+					timer.Stop()
+					runFull = true
+				case <-s.walRetryWake:
+					timer.Stop()
+					runFull = needForget
+				case <-timer.C:
+					runFull = needForget
+				}
+				continue
+			}
+			retryDelay = 0
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.maintenanceWake:
+				runFull = true
+			case <-s.walRetryWake:
+				runFull = false
 			}
 		}
 	}()
-	s.wakeMaintenance()
+	if hasUrgentForget {
+		s.wakeMaintenance()
+	}
 }
 
 // Maintain executes one bounded batch. Durable jobs remain authoritative across
 // cancellation; callers can drain the same queue without starting another worker.
 func (s *Store) Maintain(ctx context.Context) (bool, error) {
+	s.maintainRunCount.Add(1)
 	foregroundOwned := ctx.Value(foregroundKey{}) == s
 	budget := resourcebudget.FromContext(ctx, s.budget)
 	var release func()
@@ -75,11 +159,17 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 			release()
 		}
 	}()
+	admittedWork := false
 	if !foregroundOwned {
 		if e := s.workAdmission.acquire(ctx, maintenanceWork); e != nil {
 			return false, e
 		}
-		defer s.workAdmission.release(maintenanceWork)
+		admittedWork = true
+		defer func() {
+			if admittedWork {
+				s.workAdmission.release(maintenanceWork)
+			}
+		}()
 	}
 	if e := s.maintenanceBatch.acquire(ctx, maintenanceWork); e != nil {
 		return false, e
@@ -131,9 +221,14 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	if e != nil || more {
 		return more, e
 	}
-	// Packing has its own bounded workspace and must not wait while holding ours.
+	// Packing has its own bounded workspace and must not wait or block foreground
+	// read/search admission while holding our 256 KiB budget or workAdmission.
 	release()
 	release = func() {}
+	if admittedWork {
+		admittedWork = false
+		s.workAdmission.release(maintenanceWork)
+	}
 	if more, e = s.maintainVectors(ctx); e != nil || more {
 		return more, e
 	}
@@ -164,6 +259,9 @@ func (s *Store) DrainMaintenance(ctx context.Context) error {
 
 func (s *Store) maintainWAL(ctx context.Context) error {
 	if s.walBytes() < walPassive {
+		s.readerMu.Lock()
+		s.walRetryPending = false
+		s.readerMu.Unlock()
 		return nil
 	}
 	s.mu.RLock()
@@ -175,14 +273,44 @@ func (s *Store) maintainWAL(ctx context.Context) error {
 		return e
 	}
 	defer s.writeMu.Unlock()
+	if s.walBytes() < walPassive {
+		s.walNeedsPassive = false
+		s.readerMu.Lock()
+		s.walRetryPending = false
+		s.readerMu.Unlock()
+		return nil
+	}
 	mode := "PASSIVE"
 	if s.walBytes()+walTransactionReserve >= walOrdinary {
 		s.setDraining(true)
 		mode = "TRUNCATE"
+	} else if !s.walNeedsPassive {
+		s.readerMu.Lock()
+		s.walRetryPending = false
+		s.readerMu.Unlock()
+		return nil
 	}
+	s.readerMu.Lock()
+	beforeSeq := s.readerReleaseSeq
+	s.readerMu.Unlock()
 	ok, e := s.checkpointLocked(ctx, mode)
-	if ok && mode == "TRUNCATE" {
-		s.setDraining(false)
+	if e == nil && ok {
+		s.walNeedsPassive = false
+		if mode == "TRUNCATE" {
+			s.setDraining(false)
+		}
+		s.readerMu.Lock()
+		s.walRetryPending = false
+		s.readerMu.Unlock()
+		return nil
+	}
+	s.walNeedsPassive = true
+	s.readerMu.Lock()
+	s.walRetryPending = true
+	released := s.readerReleaseSeq != beforeSeq
+	s.readerMu.Unlock()
+	if released {
+		s.wakeWALRetry()
 	}
 	return e
 }
@@ -299,6 +427,7 @@ func (s *Store) retireOrganization(ctx context.Context, tx *sql.Tx, id int64) er
 	if _, e := tx.ExecContext(ctx, "UPDATE organizations SET state='retired' WHERE id=?", id); e != nil {
 		return e
 	}
+	s.bumpVectorDepletion()
 	_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'invalidated')", formatIntID(id))
 	return e
 }
@@ -374,6 +503,7 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 			if _, e = tx.ExecContext(ctx, "DELETE FROM generations WHERE seq=?", genSeq); e != nil {
 				return false, e
 			}
+			s.bumpVectorDepletion()
 		}
 	case "vector_block":
 		blockID, pErr := parseIntID(id)
@@ -399,6 +529,7 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 			if _, e = tx.ExecContext(ctx, "DELETE FROM vector_blocks WHERE id=?", blockID); e != nil {
 				return false, e
 			}
+			s.bumpVectorDepletion()
 		}
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind=? AND id=?", kind, id); e != nil {
@@ -442,7 +573,11 @@ func (s *Store) vacuumBatch(ctx context.Context) (bool, error) {
 	defer rows.Close()
 	for rows.Next() {
 	}
-	return true, rows.Err()
+	if rErr := rows.Err(); rErr != nil {
+		return false, rErr
+	}
+	s.walNeedsPassive = true
+	return true, nil
 }
 
 func (s *Store) awaitReclaim(ctx context.Context) error {

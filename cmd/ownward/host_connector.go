@@ -33,6 +33,7 @@ type hostConnector struct {
 	stderr               io.Writer
 	system               string
 	streaming            *rpcstream.Scope
+	controlHTTP          *http.Client
 }
 
 func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, dataDir string) (*hostConnector, error) {
@@ -40,6 +41,7 @@ func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, data
 		descriptor:    descriptor,
 		dataDir:       dataDir,
 		binaryVersion: version,
+		controlHTTP:   &http.Client{Timeout: 30 * time.Second},
 	}
 	var identity struct {
 		System string `json:"system_id"`
@@ -169,7 +171,10 @@ func (h *hostConnector) controlCall(ctx context.Context, path string, input, out
 		request.Header.Set("Authorization", "Bearer "+desc.BearerToken)
 	}
 	request.Header.Set("Content-Type", "application/json")
-	client := http.Client{Timeout: 30 * time.Second}
+	client := h.controlHTTP
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("内核控制通道未就绪: %w", err)
@@ -184,6 +189,7 @@ func (h *hostConnector) controlCall(ctx context.Context, path string, input, out
 			return errors.New("内核控制入口返回格式无效")
 		}
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	return nil
 }
 

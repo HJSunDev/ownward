@@ -19,7 +19,7 @@ func (s *StreamingAssets) BindRelatedCleanup() {
 }
 
 func (s *StreamingAssets) ProposeForget(ctx context.Context, request contract.ForgetRequest) (contract.ForgetReceipt, error) {
-	ctx, err := s.Store.BeginAccess(ctx, "", contract.MaintainPermission)
+	ctx, err := s.Store.BeginAccess(boundedstore.WithControlWork(ctx), "", contract.MaintainPermission)
 	if err != nil {
 		return contract.ForgetReceipt{}, err
 	}
@@ -27,7 +27,7 @@ func (s *StreamingAssets) ProposeForget(ctx context.Context, request contract.Fo
 }
 
 func (s *StreamingAssets) InspectForgetProposal(ctx context.Context, id string, expected []contract.AssetVersion) (boundedstore.ForgetProposalDetail, error) {
-	ctx, err := s.Store.BeginAccess(ctx, "", contract.ManagePermission)
+	ctx, err := s.Store.BeginAccess(boundedstore.WithControlWork(ctx), "", contract.ManagePermission)
 	if err != nil {
 		return boundedstore.ForgetProposalDetail{}, err
 	}
@@ -35,7 +35,7 @@ func (s *StreamingAssets) InspectForgetProposal(ctx context.Context, id string, 
 }
 
 func (s *StreamingAssets) DecideForget(ctx context.Context, id string, approve bool, confirmCode string, expected []contract.AssetVersion) (contract.ForgetReceipt, error) {
-	ctx, err := s.Store.BeginAccess(ctx, "", contract.ManagePermission)
+	ctx, err := s.Store.BeginAccess(boundedstore.WithControlWork(ctx), "", contract.ManagePermission)
 	if err != nil {
 		return contract.ForgetReceipt{}, err
 	}
@@ -43,7 +43,7 @@ func (s *StreamingAssets) DecideForget(ctx context.Context, id string, approve b
 }
 
 func (s *StreamingAssets) ForgetStatus(ctx context.Context, id string) (contract.ForgetReceipt, error) {
-	ctx, err := s.Store.BeginAccess(ctx, "", contract.ReadPermission)
+	ctx, err := s.Store.BeginAccess(boundedstore.WithControlWork(ctx), "", contract.ReadPermission)
 	if err != nil {
 		return contract.ForgetReceipt{}, err
 	}

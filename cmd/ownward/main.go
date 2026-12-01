@@ -275,6 +275,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		AllowDerivedRebuild: command == "rebuild",
 		ProductSemantics:    assembly.Collaborative,
 		VectorBundleDir:     vectorBundleDir,
+		WarmVector:          command == "mcp-http",
 	})
 	if err != nil {
 		return err
@@ -287,10 +288,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 	switch command {
 	case "mcp-http":
+		debug.FreeOSMemory()
 		if st := runtime.Streaming(); st != nil {
 			st.StartShortVectorWorker()
 		}
-		debug.FreeOSMemory()
 		resolvedBearer := strings.TrimSpace(*token)
 		if resolvedBearer == "" {
 			resolvedBearer = strings.TrimSpace(os.Getenv(sharedMCPTokenEnvironment))

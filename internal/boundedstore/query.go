@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 )
 
 type queryer interface {
@@ -11,10 +12,41 @@ type queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
+
+type orgValidityCache struct {
+	mu     sync.Mutex
+	values map[int64]bool
+}
+
+func (c *orgValidityCache) get(id int64) (bool, bool) {
+	if c == nil {
+		return false, false
+	}
+	c.mu.Lock()
+	v, ok := c.values[id]
+	c.mu.Unlock()
+	return v, ok
+}
+
+func (c *orgValidityCache) put(id int64, valid bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if len(c.values) < 1024 {
+		if c.values == nil {
+			c.values = make(map[int64]bool, 64)
+		}
+		c.values[id] = valid
+	}
+	c.mu.Unlock()
+}
+
 type snapshotKey struct{}
 type snapshot struct {
-	store *Store
-	tx    *sql.Tx
+	store     *Store
+	tx        *sql.Tx
+	validOrgs *orgValidityCache
 }
 
 var ErrSnapshotInterrupted = errors.New("读取被存储维护中断，请重新读取")
@@ -49,7 +81,7 @@ func (s *Store) WithSnapshot(ctx context.Context, fn func(context.Context) error
 	if err = checkAccess(ctx, tx); err != nil {
 		return err
 	}
-	return fn(context.WithValue(ctx, snapshotKey{}, snapshot{s, tx}))
+	return fn(context.WithValue(ctx, snapshotKey{}, snapshot{store: s, tx: tx, validOrgs: &orgValidityCache{}}))
 }
 func (s *Store) view(ctx context.Context, fn func(queryer) error) error {
 	return s.WithSnapshot(ctx, func(ctx context.Context) error { return fn(ctx.Value(snapshotKey{}).(snapshot).tx) })

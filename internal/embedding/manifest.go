@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const ManifestSchema = "ownward.embedding-bundle/v3"
@@ -165,26 +166,80 @@ func inspectBundle(root string, includeLegal bool) (Bundle, error) {
 	return Bundle{Root: absolute, ManifestPath: manifestPath, Manifest: manifest, ModelPath: modelPath, RuntimePath: runtimePath, LegalPaths: legalPaths}, nil
 }
 
-// VerifyBundle 校验产品运行所需的技术制品。
-func VerifyBundle(bundle Bundle) error {
-	if err := verifyFile(bundle.ModelPath, bundle.Manifest.Model.SHA256); err != nil {
-		return fmt.Errorf("校验向量模型: %w", err)
-	}
+// VerifyRuntimeFiles 校验除模型权重文件外的全部可执行与动态库制品。
+func VerifyRuntimeFiles(bundle Bundle) error {
 	runtimeFiles := make([]string, 0, len(bundle.Manifest.Runtime.Files))
 	for path := range bundle.Manifest.Runtime.Files {
 		runtimeFiles = append(runtimeFiles, path)
 	}
 	sort.Strings(runtimeFiles)
+	var runtimeMu sync.Mutex
+	var runtimeErr error
+	var wg sync.WaitGroup
+	workCh := make(chan string, len(runtimeFiles))
 	for _, path := range runtimeFiles {
-		absolutePath, err := confinedPath(bundle.Root, path)
-		if err != nil {
-			return fmt.Errorf("运行时文件 %q: %w", path, err)
-		}
-		if err := verifyFile(absolutePath, bundle.Manifest.Runtime.Files[path]); err != nil {
-			return fmt.Errorf("校验运行时文件 %q: %w", path, err)
-		}
+		workCh <- path
+	}
+	close(workCh)
+	workers := min(4, max(1, len(runtimeFiles)))
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for path := range workCh {
+				runtimeMu.Lock()
+				failed := runtimeErr != nil
+				runtimeMu.Unlock()
+				if failed {
+					return
+				}
+				absolutePath, err := confinedPath(bundle.Root, path)
+				if err != nil {
+					runtimeMu.Lock()
+					if runtimeErr == nil {
+						runtimeErr = fmt.Errorf("运行时文件 %q: %w", path, err)
+					}
+					runtimeMu.Unlock()
+					return
+				}
+				if err := verifyFile(absolutePath, bundle.Manifest.Runtime.Files[path]); err != nil {
+					runtimeMu.Lock()
+					if runtimeErr == nil {
+						runtimeErr = fmt.Errorf("校验运行时文件 %q: %w", path, err)
+					}
+					runtimeMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return runtimeErr
+}
+
+// VerifyModelFile 校验模型权重文件摘要。
+func VerifyModelFile(bundle Bundle) error {
+	if err := verifyFile(bundle.ModelPath, bundle.Manifest.Model.SHA256); err != nil {
+		return fmt.Errorf("校验向量模型: %w", err)
 	}
 	return nil
+}
+
+// VerifyBundle 校验产品运行所需的技术制品。
+func VerifyBundle(bundle Bundle) error {
+	var modelErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		modelErr = VerifyModelFile(bundle)
+	}()
+	runtimeErr := VerifyRuntimeFiles(bundle)
+	wg.Wait()
+	if modelErr != nil {
+		return modelErr
+	}
+	return runtimeErr
 }
 
 // VerifyDistributionBundle 在技术制品之外校验发布所需的法律材料。
@@ -366,7 +421,8 @@ func verifyFile(path, expected string) error {
 	}
 	defer file.Close()
 	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
+	buf := make([]byte, 1024*1024)
+	if _, err := io.CopyBuffer(hasher, file, buf); err != nil {
 		return err
 	}
 	actual := hex.EncodeToString(hasher.Sum(nil))

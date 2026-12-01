@@ -360,14 +360,22 @@ func (s *StreamingAssets) verifySearchCursor(ctx context.Context, rawCursor stri
 }
 
 func (s *StreamingAssets) compactStreaming(ctx context.Context, generation, id string, score float64, signals []string) (SearchResult, contract.AssetMeta, error) {
+	out, m, _, err := s.compactStreamingWithPrefix(ctx, generation, id, score, signals, 241)
+	return out, m, err
+}
+
+func (s *StreamingAssets) compactStreamingWithPrefix(ctx context.Context, generation, id string, score float64, signals []string, prefixRunes int) (SearchResult, contract.AssetMeta, string, error) {
 	var out SearchResult
 	m, e := s.Store.ReadAssetMeta(ctx, id, 0)
 	if e != nil {
-		return out, m, e
+		return out, m, "", e
 	}
-	text, e := s.sourcePrefix(ctx, m, 241)
+	if prefixRunes < 241 {
+		prefixRunes = 241
+	}
+	text, e := s.sourcePrefix(ctx, m, prefixRunes)
 	if e != nil {
-		return out, m, e
+		return out, m, "", e
 	}
 	out = SearchResult{
 		ID:             id,
@@ -382,16 +390,16 @@ func (s *StreamingAssets) compactStreaming(ctx context.Context, generation, id s
 	if e == nil {
 		r, e := s.Store.RecordHeader(ctx, v)
 		if e != nil {
-			return out, m, e
+			return out, m, "", e
 		}
 		if strings.TrimSpace(r.Analysis.Summary) != "" {
 			out.Summary = r.Analysis.Summary
 		}
 		out.Contexts = semantics.ContextValues(r.Analysis.Contexts)
 	} else if !errors.Is(e, sql.ErrNoRows) && !errors.Is(e, boundedstore.ErrNotFound) {
-		return out, m, e
+		return out, m, "", e
 	}
-	return out, m, nil
+	return out, m, text, nil
 }
 
 type hitQualifierState struct {
@@ -424,14 +432,11 @@ func (s *StreamingAssets) inspectHitQualifiersAndBasis(ctx context.Context, m co
 	}
 
 	var notes *streamjson.SortedStrings
-	if eligibleDirect {
-		var err error
-		notes, err = streamjson.NewSortedStrings(ctx, s.Scratch)
-		if err != nil {
-			return st, err
+	defer func() {
+		if notes != nil {
+			_ = notes.Close()
 		}
-		defer notes.Close()
-	}
+	}()
 
 	clarBuf := newChunkedSearchBuffer(maxInlineClarificationBytes, maxInlineClarificationUnits, liveArenaBytes)
 	_, _ = clarBuf.Write([]byte("[]"))
@@ -489,7 +494,14 @@ func (s *StreamingAssets) inspectHitQualifiersAndBasis(ctx context.Context, m co
 			eligibleDirect = false
 		}
 
-		if eligibleDirect && notes != nil {
+		if eligibleDirect {
+			if notes == nil {
+				var sErr error
+				notes, sErr = streamjson.NewSortedStrings(resourcebudget.WithContext(ctx, s.currentBudget(ctx)), s.Scratch)
+				if sErr != nil {
+					return sErr
+				}
+			}
 			qh := sha256.New()
 			if _, wErr := s.writeInformation(ctx, qh, qMeta); wErr != nil {
 				return wErr
@@ -571,10 +583,14 @@ func (s *StreamingAssets) inspectHitQualifiersAndBasis(ctx context.Context, m co
 		return st, err
 	}
 
-	if eligibleDirect && !st.hasExternalQualifies && !st.hasUnshownClarifications && notes != nil {
+	if eligibleDirect && !st.hasExternalQualifies && !st.hasUnshownClarifications {
 		notesHash := sha256.New()
-		if err := notes.WriteJSON(notesHash); err != nil {
-			return st, err
+		if notes != nil {
+			if err := notes.WriteJSON(notesHash); err != nil {
+				return st, err
+			}
+		} else {
+			_, _ = io.WriteString(notesHash, "[]")
 		}
 		srcEpoch, err := s.Store.SourceEpoch(ctx, m.ID)
 		if err != nil {
@@ -613,7 +629,7 @@ func (s *StreamingAssets) parseDetailsDoc(ctx context.Context, r io.Reader) (*st
 	return streamjson.Parse(ctx, s.Scratch, r, s.currentBudget(ctx), s.DiskBytes)
 }
 
-func (s *StreamingAssets) appendSearchRecordBounded(ctx context.Context, arena *chunkedSearchBuffer, mark searchBufferMark, r SearchResult, generation, id string, edges []boundedstore.Edge, includeContexts bool, maxUnits int) (int, bool, error) {
+func (s *StreamingAssets) appendSearchRecordBounded(ctx context.Context, arena *chunkedSearchBuffer, mark searchBufferMark, r SearchResult, meta *contract.AssetMeta, generation, id string, edges []boundedstore.Edge, includeContexts bool, maxUnits int) (int, bool, error) {
 	if maxUnits <= 0 {
 		return 0, false, nil
 	}
@@ -622,31 +638,35 @@ func (s *StreamingAssets) appendSearchRecordBounded(ctx context.Context, arena *
 	var err error
 	if !includeContexts {
 		r.Contexts = nil
-		err = s.writeProjected(ctx, arena, r, map[string]func(io.Writer) error{
-			"relations": func(w io.Writer) error {
-				if len(r.Relations) == 0 {
-					_, e := io.WriteString(w, "[]")
-					return e
-				}
-				if _, e := io.WriteString(w, "["); e != nil {
-					return e
-				}
-				for i, relation := range r.Relations {
-					if i > 0 {
-						if _, e := io.WriteString(w, ","); e != nil {
+		if len(r.Relations) == 0 {
+			err = writeJSON(arena, r)
+		} else {
+			err = s.writeProjected(ctx, arena, r, map[string]func(io.Writer) error{
+				"relations": func(w io.Writer) error {
+					if len(r.Relations) == 0 {
+						_, e := io.WriteString(w, "[]")
+						return e
+					}
+					if _, e := io.WriteString(w, "["); e != nil {
+						return e
+					}
+					for i, relation := range r.Relations {
+						if i > 0 {
+							if _, e := io.WriteString(w, ","); e != nil {
+								return e
+							}
+						}
+						if e := s.writeRelation(ctx, w, relation, edges[i]); e != nil {
 							return e
 						}
 					}
-					if e := s.writeRelation(ctx, w, relation, edges[i]); e != nil {
-						return e
-					}
-				}
-				_, e := io.WriteString(w, "]")
-				return e
-			},
-		})
+					_, e := io.WriteString(w, "]")
+					return e
+				},
+			})
+		}
 	} else {
-		err = s.writeSearchRecord(ctx, arena, r, generation, id, edges)
+		err = s.writeSearchRecordWithMeta(ctx, arena, r, meta, generation, id, edges)
 	}
 	if err != nil {
 		arena.Rollback(mark)
@@ -666,7 +686,7 @@ func (s *StreamingAssets) appendSearchRecordBounded(ctx context.Context, arena *
 	return units, true, nil
 }
 
-func (s *StreamingAssets) appendMinimalLocatorBounded(ctx context.Context, arena *chunkedSearchBuffer, mark searchBufferMark, base SearchResult, generation string) (int, error) {
+func (s *StreamingAssets) appendMinimalLocatorBounded(ctx context.Context, arena *chunkedSearchBuffer, mark searchBufferMark, base SearchResult, meta *contract.AssetMeta, generation string) (int, error) {
 	card := base
 	card.UsableDirectly = false
 	card.Content = ""
@@ -676,13 +696,13 @@ func (s *StreamingAssets) appendMinimalLocatorBounded(ctx context.Context, arena
 	card.Summary = truncate(card.Summary, 180)
 
 	// Step 1: Try without Relations/Evidence, keeping Contexts & Clarifications within <= 4,096 units.
-	if units, fits, err := s.appendSearchRecordBounded(ctx, arena, mark, card, generation, card.ID, nil, true, maxMinimalLocatorChars); err != nil {
+	if units, fits, err := s.appendSearchRecordBounded(ctx, arena, mark, card, meta, generation, card.ID, nil, true, maxMinimalLocatorChars); err != nil {
 		return 0, err
 	} else if fits {
 		return units, nil
 	}
 	// Step 2: Drop optional Contexts while keeping bounded Clarifications within <= 4,096 units.
-	if units, fits, err := s.appendSearchRecordBounded(ctx, arena, mark, card, generation, card.ID, nil, false, maxMinimalLocatorChars); err != nil {
+	if units, fits, err := s.appendSearchRecordBounded(ctx, arena, mark, card, meta, generation, card.ID, nil, false, maxMinimalLocatorChars); err != nil {
 		return 0, err
 	} else if fits {
 		return units, nil
@@ -702,7 +722,7 @@ func (s *StreamingAssets) appendMinimalLocatorBounded(ctx context.Context, arena
 		card.Clarifications = trimmed
 		card.HasUnshownClarifications = true
 	}
-	if units, fits, err := s.appendSearchRecordBounded(ctx, arena, mark, card, generation, card.ID, nil, false, maxMinimalLocatorChars); err != nil {
+	if units, fits, err := s.appendSearchRecordBounded(ctx, arena, mark, card, meta, generation, card.ID, nil, false, maxMinimalLocatorChars); err != nil {
 		return 0, err
 	} else if fits {
 		return units, nil
@@ -809,30 +829,53 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 			isExactIdentity = true
 		}
 	}
+	var cancelledEarly atomic.Bool
+	embedCtx, embedCancel := context.WithCancel(ctx)
+	embedDone := make(chan struct{})
 	if !isExactIdentity && s.Embedder != nil {
 		_, activeSpace, gErr := s.Store.Generation(ctx)
 		if gErr != nil && !errors.Is(gErr, sql.ErrNoRows) {
+			embedCancel()
+			close(embedDone)
 			return nil, gErr
 		}
 		if gErr == nil && !embedding.CompatibleSpace(activeSpace, s.Embedder.Space().ID) {
 			vectorDegraded = true
+			close(embedDone)
 		} else {
 			hasVector, e = s.Store.HasVectors(ctx)
 			if e != nil {
+				embedCancel()
+				close(embedDone)
 				return nil, e
 			}
 			if hasVector {
-				vector, e = s.embedQuerySource(ctx, query)
-				if e != nil {
-					vector = nil
-					vectorDegraded = true
-				} else if len(vector) > 0 {
-					vectorSpaceID = s.Embedder.Space().ID
-					queryVecSHA = hashFloat32Vector(vector)
-				}
+				spaceID := s.Embedder.Space().ID
+				go func() {
+					defer close(embedDone)
+					vec, embErr := s.embedQuerySource(embedCtx, query)
+					if embErr != nil {
+						if !cancelledEarly.Load() {
+							vectorDegraded = true
+						}
+					} else if len(vec) > 0 {
+						vector = vec
+						vectorSpaceID = spaceID
+						queryVecSHA = hashFloat32Vector(vec)
+					}
+				}()
+			} else {
+				close(embedDone)
 			}
 		}
+	} else {
+		close(embedDone)
 	}
+	defer func() {
+		cancelledEarly.Store(true)
+		embedCancel()
+		<-embedDone
+	}()
 
 	return s.buildVerifiedRetrieval(ctx, true, func(ctx context.Context, w io.Writer) error {
 		cursorStamp, e := s.Store.SearchCursorStamp(ctx)
@@ -852,6 +895,9 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 		actualVecSHA := ""
 
 		if len(lexical) > 0 && lexical[0].ID == identity && contains(lexical[0].Signals, "identity") {
+			cancelledEarly.Store(true)
+			embedCancel()
+			<-embedDone
 			actualMode = retrievalModeIdentity
 			ordered = []candidateHitSpec{{
 				id:      lexical[0].ID,
@@ -859,6 +905,9 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 				signals: lexical[0].Signals,
 			}}
 		} else if generation == "" {
+			cancelledEarly.Store(true)
+			embedCancel()
+			<-embedDone
 			actualMode = retrievalModeLexical
 			topN := min(limit, len(lexical))
 			ordered = make([]candidateHitSpec, 0, topN)
@@ -870,6 +919,11 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 				})
 			}
 		} else {
+			names, nErr := s.Store.NameSource(ctx, generation, query, candidateLimit)
+			if nErr != nil {
+				return nErr
+			}
+			<-embedDone
 			if len(vector) > 0 {
 				actualMode = retrievalModeHybrid
 				actualSpace = vectorSpaceID
@@ -891,8 +945,10 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 				v.score += 1 / float64(60+rank)
 				v.signals[signal] = struct{}{}
 			}
+			inRecallSet := make(map[string]bool, len(lexical)+candidateLimit)
 			for rank, h := range lexical {
 				add(h.ID, "lexical", rank+1)
+				inRecallSet[h.ID] = true
 			}
 			if len(vector) > 0 {
 				_, space, e := s.Store.Generation(ctx)
@@ -906,15 +962,13 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 				}
 				for rank, h := range hits {
 					add(h.ID, "semantic", rank+1)
+					inRecallSet[h.ID] = true
 				}
-			}
-			names, e := s.Store.NameSource(ctx, generation, query, candidateLimit)
-			if e != nil {
-				return e
 			}
 			for rank, h := range names {
 				if items[h.ID] == nil {
 					add(h.ID, "object", rank+1)
+					inRecallSet[h.ID] = true
 				}
 			}
 			ids := make([]string, 0, len(items))
@@ -951,6 +1005,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 			if e != nil {
 				return e
 			}
+			relWeights := newRelationWeightCache(ctx, s, generation, scorer)
 			for _, edge := range related {
 				if edge.Grounded != nil && direct[edge.SourceID] && direct[edge.TargetID] {
 					continue
@@ -962,8 +1017,9 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 					}
 					contribution := score * .3 * edge.Confidence
 					if edge.Grounded != nil {
-						weight, e := s.streamingRelationWeight(ctx, generation, edge, pair[0], scorer)
+						weight, e := relWeights.weight(edge, pair[0])
 						if e != nil {
+							relWeights.close()
 							return e
 						}
 						contribution = score * weight
@@ -992,8 +1048,13 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 					}
 				}
 			}
+			relWeights.close()
 			ids = ids[:0]
 			for id := range items {
+				if contextsSHA == "" && inRecallSet[id] {
+					ids = append(ids, id)
+					continue
+				}
 				ok, e := s.Store.MatchesEffectiveContexts(ctx, generation, id, nil)
 				if e != nil {
 					return e
@@ -1093,6 +1154,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 		spans := make([]searchItemSpan, 0, min(limit, 16))
 		var spanPrevMarks []searchBufferMark
 		var firstCompactFallback SearchResult
+		var firstCompactMeta contract.AssetMeta
 		var firstCompactEdges []boundedstore.Edge
 		hasFirstFallback := false
 		usedResultUnits := 0
@@ -1101,7 +1163,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 
 		for idx := startOffset; idx < len(ordered); idx++ {
 			spec := ordered[idx]
-			baseRes, m, err := s.compactStreaming(ctx, generation, spec.id, spec.score, spec.signals)
+			baseRes, m, prefix514, err := s.compactStreamingWithPrefix(ctx, generation, spec.id, spec.score, spec.signals, 514)
 			if err != nil {
 				if errors.Is(err, boundedstore.ErrNotFound) {
 					continue
@@ -1109,7 +1171,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 				return err
 			}
 			if generation != "" && actualMode != retrievalModeIdentity {
-				if err := s.completeSearchEvidence(ctx, generation, query, &baseRes); err != nil {
+				if err := s.completeSearchEvidenceWithPrefix(ctx, generation, m, prefix514, query, &baseRes); err != nil {
 					return err
 				}
 			}
@@ -1146,13 +1208,14 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 				directRes.UsableDirectly = true
 				directRes.Content = qState.directContent
 				directRes.Basis = qState.directBasis
-				dUnits, fits, sErr := s.appendSearchRecordBounded(ctx, pageArena, itemMark, directRes, generation, spec.id, spec.relationEdges, true, remainingUnits)
+				dUnits, fits, sErr := s.appendSearchRecordBounded(ctx, pageArena, itemMark, directRes, &m, generation, spec.id, spec.relationEdges, true, remainingUnits)
 				if sErr != nil {
 					return sErr
 				}
 				if fits {
 					if len(spans) == 0 {
 						firstCompactFallback = compactRes
+						firstCompactMeta = m
 						firstCompactEdges = spec.relationEdges
 						hasFirstFallback = true
 					}
@@ -1166,13 +1229,14 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 
 			// 2. Attempt full compact locator in place (usable_directly: false, no content, no basis).
 			if remainingUnits > 0 {
-				cUnits, fits, sErr := s.appendSearchRecordBounded(ctx, pageArena, itemMark, compactRes, generation, spec.id, spec.relationEdges, true, remainingUnits)
+				cUnits, fits, sErr := s.appendSearchRecordBounded(ctx, pageArena, itemMark, compactRes, &m, generation, spec.id, spec.relationEdges, true, remainingUnits)
 				if sErr != nil {
 					return sErr
 				}
 				if fits {
 					if len(spans) == 0 {
 						firstCompactFallback = compactRes
+						firstCompactMeta = m
 						firstCompactEdges = spec.relationEdges
 						hasFirstFallback = true
 					}
@@ -1186,11 +1250,12 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 
 			// 3. Budget exhausted: if first item on page, emit bounded <=4,096 minimal locator card in place and advance cursor!
 			if len(spans) == 0 {
-				mUnits, mErr := s.appendMinimalLocatorBounded(ctx, pageArena, itemMark, compactRes, generation)
+				mUnits, mErr := s.appendMinimalLocatorBounded(ctx, pageArena, itemMark, compactRes, &m, generation)
 				if mErr != nil {
 					return mErr
 				}
 				firstCompactFallback = compactRes
+				firstCompactMeta = m
 				firstCompactEdges = spec.relationEdges
 				hasFirstFallback = true
 				spans = append(spans, searchItemSpan{start: itemMark.totalBytes, end: pageArena.totalLen, units: mUnits})
@@ -1273,7 +1338,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 			if totalEnvelopeUnits > MaxSearchResponseChars || pageArena.AllocatedBytes()+cap(tailBytes) > searchPageHardCeilingBytes {
 				exactItemCap := MaxSearchResponseChars - len(envelopePrefix) - hostVisibleUnits(string(tailBytes)) - pendingUnits - 1
 				firstMark := spanPrevMarks[0]
-				cUnits, fits, sErr := s.appendSearchRecordBounded(ctx, pageArena, firstMark, firstCompactFallback, generation, firstCompactFallback.ID, firstCompactEdges, true, exactItemCap)
+				cUnits, fits, sErr := s.appendSearchRecordBounded(ctx, pageArena, firstMark, firstCompactFallback, &firstCompactMeta, generation, firstCompactFallback.ID, firstCompactEdges, true, exactItemCap)
 				if sErr != nil {
 					return sErr
 				}
@@ -1281,7 +1346,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 					spans[0] = searchItemSpan{start: firstMark.totalBytes, end: pageArena.totalLen, units: cUnits}
 					usedResultUnits = cUnits
 				} else {
-					mUnits, mErr := s.appendMinimalLocatorBounded(ctx, pageArena, firstMark, firstCompactFallback, generation)
+					mUnits, mErr := s.appendMinimalLocatorBounded(ctx, pageArena, firstMark, firstCompactFallback, &firstCompactMeta, generation)
 					if mErr != nil {
 						return mErr
 					}
@@ -1335,46 +1400,73 @@ func (s *StreamingAssets) writePendingOrganization(ctx context.Context, w io.Wri
 	}
 	assets := make([]entry, 0, page)
 	total := 0
-	for _, hit := range candidates {
-		m, e := s.Store.ReadAssetMeta(ctx, hit.ID, 0)
-		if e != nil {
-			continue
-		}
-		if s.Embedder == nil {
-			continue
-		}
-		action := ""
-		if v, e := s.Store.CurrentOrganization(ctx, generation, hit.ID); e == nil {
-			r, e := s.Store.RecordHeader(ctx, v)
+	if s.Embedder != nil {
+		for _, hit := range candidates {
+			var (
+				m       contract.AssetMeta
+				haveM   bool
+				v       boundedstore.OrganizationVersion
+				haveOrg bool
+			)
+			if generation != "" {
+				orgVer, e := s.Store.CurrentOrganization(ctx, generation, hit.ID)
+				if e == nil {
+					if orgVer.Status != "pending" {
+						continue
+					}
+					v = orgVer
+					haveOrg = true
+				} else if !errors.Is(e, sql.ErrNoRows) && !errors.Is(e, boundedstore.ErrNotFound) {
+					return e
+				}
+			}
+			if !haveOrg {
+				meta, e := s.Store.ReadAssetMeta(ctx, hit.ID, 0)
+				if e != nil {
+					continue
+				}
+				m = meta
+				haveM = true
+			}
+			if total+1 <= offset || len(assets) >= page {
+				total++
+				continue
+			}
+			if !haveM {
+				meta, e := s.Store.ReadAssetMeta(ctx, hit.ID, 0)
+				if e != nil {
+					continue
+				}
+				m = meta
+			}
+			action := ""
+			if haveOrg {
+				r, e := s.Store.RecordHeader(ctx, v)
+				if e != nil {
+					return e
+				}
+				state := organizationState(r)
+				if state.Status != "pending" {
+					continue
+				}
+				action = state.RequiredAction
+			}
+			if action == "" || action == semanticWorkRequiredAction {
+				if managed, e := s.Store.DeferredOrganization(ctx, hit.ID); e != nil {
+					return e
+				} else if managed {
+					action = "ownward_semantic_jobs"
+				} else if action == "" {
+					action = "ownward_semantic_work"
+				}
+			}
+			total++
+			text, e := s.sourcePrefix(ctx, m, 241)
 			if e != nil {
 				return e
 			}
-			state := organizationState(r)
-			if state.Status != "pending" {
-				continue
-			}
-			action = state.RequiredAction
-		} else if !errors.Is(e, sql.ErrNoRows) && !errors.Is(e, boundedstore.ErrNotFound) {
-			return e
+			assets = append(assets, entry{ID: hit.ID, Kind: string(m.Kind), Revision: m.Revision, Excerpt: truncate(text, 240), Status: "pending", RequiredAction: action})
 		}
-		if action == "" || action == semanticWorkRequiredAction {
-			if managed, e := s.Store.DeferredOrganization(ctx, hit.ID); e != nil {
-				return e
-			} else if managed {
-				action = "ownward_semantic_jobs"
-			} else if action == "" {
-				action = "ownward_semantic_work"
-			}
-		}
-		total++
-		if total <= offset || len(assets) >= page {
-			continue
-		}
-		text, e := s.sourcePrefix(ctx, m, 241)
-		if e != nil {
-			return e
-		}
-		assets = append(assets, entry{ID: hit.ID, Kind: string(m.Kind), Revision: m.Revision, Excerpt: truncate(text, 240), Status: "pending", RequiredAction: action})
 	}
 	if _, e := io.WriteString(w, `,"pending_organization":`); e != nil {
 		return e

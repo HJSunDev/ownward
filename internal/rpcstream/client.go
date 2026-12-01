@@ -116,7 +116,7 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		response.Body = io.NopCloser(bytes.NewReader(body))
 		return response, nil
 	}
-	result, err := streamjson.Parse(req.Context(), t.Scope.Dir, response.Body, t.Scope.Budget, t.Scope.DiskBytes)
+	result, err := streamjson.ParseSized(req.Context(), t.Scope.Dir, response.Body, 192*1024, 256*1024, t.Scope.Budget, t.Scope.DiskBytes)
 	response.Body.Close()
 	if err != nil {
 		return nil, err

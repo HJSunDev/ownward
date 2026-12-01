@@ -608,6 +608,7 @@ func (s *Store) DecideForget(ctx context.Context, opID string, approve bool, con
 				if err := commitForgetTx(ctx, tx, opID, len(sorted), liveTerms, auditBytes, &newRunEpoch); err != nil {
 					return err
 				}
+				s.bumpVectorDepletion()
 				committed = true
 				out = contract.ForgetReceipt{
 					ID:      opID,
@@ -666,6 +667,9 @@ func commitForgetTx(ctx context.Context, tx *sql.Tx, opID string, targetCount in
 	if _, e := tx.ExecContext(ctx, "UPDATE derived_state SET epoch=epoch+1 WHERE singleton=1"); e != nil {
 		return e
 	}
+	if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT DISTINCT 'vector_pack',space,'forget' FROM vector_blocks WHERE state='active'"); e != nil {
+		return e
+	}
 	// D3: Immediately advance source_epochs(B) and enqueue invalidation_jobs(B) for
 	// all outgoing qualifies=1 targets B of forgotten assets C inside the same barrier tx!
 	rows, e := tx.QueryContext(ctx, `SELECT DISTINCT l.target
@@ -702,6 +706,7 @@ func commitForgetTx(ctx context.Context, tx *sql.Tx, opID string, targetCount in
 }
 
 func (s *Store) ForgetStatus(ctx context.Context, opID string) (contract.ForgetReceipt, error) {
+	ctx = workContext(ctx, controlWork)
 	opID = strings.TrimSpace(opID)
 	if opID == "" || len(opID) > 256 {
 		return contract.ForgetReceipt{}, errors.New("遗忘操作身份无效")
@@ -821,6 +826,7 @@ func (s *Store) CommitForget(ctx context.Context, op string) error {
 			if err := commitForgetTx(ctx, tx, op, count, terms, nil, &newRunEpoch); err != nil {
 				return err
 			}
+			s.bumpVectorDepletion()
 			committed = true
 			return nil
 		})
@@ -867,6 +873,7 @@ func (s *Store) forgetBatch(ctx context.Context, tx *sql.Tx) (bool, error) {
 			return false, e
 		}
 	}
+	s.bumpVectorDepletion()
 	return true, nil
 }
 
@@ -958,7 +965,25 @@ func (s *Store) finishForget(ctx context.Context) (bool, error) {
 		s.mu.RUnlock()
 		return false, e
 	}
+	s.readerMu.Lock()
+	beforeSeq := s.readerReleaseSeq
+	s.readerMu.Unlock()
 	ok, e := s.checkpointLocked(ctx, "TRUNCATE")
+	if e == nil && ok {
+		s.walNeedsPassive = false
+		s.readerMu.Lock()
+		s.walRetryPending = false
+		s.forgetTruncatePending = false
+		s.readerMu.Unlock()
+	} else {
+		s.readerMu.Lock()
+		s.forgetTruncatePending = true
+		released := s.readerReleaseSeq != beforeSeq
+		s.readerMu.Unlock()
+		if released {
+			s.wakeMaintenance()
+		}
+	}
 	s.writeMu.Unlock()
 	s.mu.RUnlock()
 	if e != nil {

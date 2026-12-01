@@ -10,10 +10,15 @@ import (
 
 // Build 将生成结果直接落盘，调用方不构造完整的 JSON 字符串。
 func Build(ctx context.Context, dir string, budget *resourcebudget.Budget, maxBytes int64, write func(io.Writer) error) (*Document, error) {
+	return BuildSized(ctx, dir, BufferBytes, BufferBytes, budget, maxBytes, write)
+}
+
+// BuildSized 允许受控放宽协议正文或节点索引的内存暂存窗口（不超过 256 KiB），避免中型响应频繁落盘。
+func BuildSized(ctx context.Context, dir string, dataBufBytes, indexBufBytes int, budget *resourcebudget.Budget, maxBytes int64, write func(io.Writer) error) (*Document, error) {
 	r, w := io.Pipe()
 	done := make(chan error, 1)
 	go func() { err := write(w); _ = w.CloseWithError(err); done <- err }()
-	d, err := Parse(ctx, dir, r, budget, maxBytes)
+	d, err := ParseSized(ctx, dir, r, dataBufBytes, indexBufBytes, budget, maxBytes)
 	_ = r.CloseWithError(err)
 	writerErr := <-done
 	if err != nil {

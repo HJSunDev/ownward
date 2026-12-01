@@ -30,14 +30,14 @@ func (s *StreamingAssets) buildVerifiedRetrieval(ctx context.Context, retryOnDri
 		var doc *streamjson.Document
 		var stamp boundedstore.RetrievalStamp
 		collector := boundedstore.NewDeliveryCollector()
-		snapRootCtx := boundedstore.WithDeliveryCollector(ctx, collector)
+		snapRootCtx := boundedstore.WithDeliveryCollector(resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.Budget)), collector)
 		err := s.Store.WithSnapshot(snapRootCtx, func(snapCtx context.Context) error {
 			var err error
 			stamp, err = s.Store.RetrievalStamp(snapCtx)
 			if err != nil {
 				return err
 			}
-			doc, err = streamjson.Build(snapCtx, s.Scratch, resourcebudget.FromContext(snapCtx, s.Budget), s.DiskBytes, func(w io.Writer) error { return build(snapCtx, w) })
+			doc, err = streamjson.BuildSized(snapCtx, s.Scratch, 192*1024, 256*1024, resourcebudget.FromContext(snapCtx, s.Budget), s.DiskBytes, func(w io.Writer) error { return build(snapCtx, w) })
 			return err
 		})
 		if err != nil {

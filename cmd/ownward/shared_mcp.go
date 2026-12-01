@@ -322,7 +322,7 @@ func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, composi
 		} else if readErr != nil {
 			lastErr = readErr
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("共享 Ownward 内核未在 120 秒内就绪: %w", lastErr)
 }
@@ -355,16 +355,26 @@ func sharedMCPIdentityForExecutable(executable, dataDir, binaryVersion, composit
 	if err != nil {
 		return "", "", err
 	}
-	binary, err := os.ReadFile(executable)
-	if err != nil {
-		return "", "", err
-	}
 	bundleManifest, err := os.ReadFile(filepath.Join(filepath.Dir(executable), "embedding", "manifest.json"))
 	if err != nil {
 		return "", "", fmt.Errorf("识别共享向量能力清单: %w", err)
 	}
-	identity, dataIdentity := sharedMCPIdentityFromArtifacts(dataDir, binaryVersion, binary, bundleManifest, compositionIdentity)
-	return identity, dataIdentity, nil
+	exeFile, err := os.Open(executable)
+	if err != nil {
+		return "", "", err
+	}
+	defer exeFile.Close()
+	dataHash := sha256.Sum256([]byte(dataDir))
+	dataIdentity := "sha256:" + hex.EncodeToString(dataHash[:])
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(binaryVersion))
+	if _, err := io.CopyBuffer(hash, exeFile, make([]byte, 256*1024)); err != nil {
+		return "", "", err
+	}
+	_, _ = hash.Write([]byte(dataIdentity))
+	_, _ = hash.Write(bundleManifest)
+	_, _ = hash.Write([]byte(compositionIdentity))
+	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), dataIdentity, nil
 }
 
 func sharedMCPIdentityFromArtifacts(dataDir, binaryVersion string, binary, bundleManifest []byte, compositionIdentity string) (string, string) {

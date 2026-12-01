@@ -26,7 +26,7 @@ func (s *Store) SemanticCounts(ctx context.Context) (map[string]int, error) {
 			return e
 		}
 		var pending int
-		if e = q.QueryRowContext(ctx, "SELECT count(*) FROM semantic_jobs j JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision").Scan(&pending); e != nil {
+		if e = q.QueryRowContext(ctx, "SELECT count(*) FROM semantic_jobs j CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision").Scan(&pending); e != nil {
 			return e
 		}
 		out["pending_work"] = pending

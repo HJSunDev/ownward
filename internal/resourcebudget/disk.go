@@ -116,6 +116,11 @@ func (f *File) spill() error {
 	if f.File != nil {
 		return nil
 	}
+	if f.dir != "" {
+		if e := os.MkdirAll(f.dir, 0700); e != nil {
+			return e
+		}
+	}
 	v, e := ephemeralFile(f.dir, f.prefix)
 	if e != nil {
 		return e
@@ -225,6 +230,11 @@ func TempFile(ctx context.Context, dir, prefix string, fallback int64) (*File, e
 	if d == nil {
 		d = NewDisk(fallback)
 	}
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+	}
 	f, err := ephemeralFile(dir, prefix)
 	if err != nil {
 		return nil, err
@@ -307,6 +317,9 @@ func (f *File) WriteAt(p []byte, offset int64) (int, error) {
 	return f.File.WriteAt(p, offset)
 }
 func (f *File) Close() error {
+	if f == nil {
+		return nil
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.once.Do(func() {

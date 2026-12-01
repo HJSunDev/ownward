@@ -101,7 +101,7 @@ func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) 
 	e := s.view(ctx, func(q queryer) error {
 		rows, e := q.QueryContext(ctx, `SELECT j.asset
  FROM semantic_jobs j
- JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
  LEFT JOIN derived_state d ON d.singleton=1
  LEFT JOIN organization_execution x ON x.asset=j.asset
  WHERE (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>coalesce(d.generation,'')
@@ -159,15 +159,15 @@ func (s *Store) ShortVectorCandidatesAt(ctx context.Context, maxBytes int64, lim
  coalesce((SELECT organization FROM organization_heads WHERE gen_id=? AND asset=a.id), coalesce(o.id,0)),
  coalesce(o.id,0), coalesce(o.work_id,''), coalesce(o.status,'')
  FROM semantic_jobs j
- JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
- JOIN payloads p ON p.id=a.payload
+ CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ CROSS JOIN payloads p ON p.id=a.payload
  LEFT JOIN organization_execution x ON x.asset=j.asset
  LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active'
- WHERE a.id>? AND p.content_bytes>0 AND p.content_bytes<=?
+ WHERE j.asset>? AND p.content_bytes>0 AND p.content_bytes<=?
   AND (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>?
    OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0))
   AND (o.id IS NULL OR (o.revision=a.revision AND o.work_id='' AND o.status='pending' AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.organization=o.id)))
- ORDER BY a.id LIMIT ?`, genSeq, genSeq, afterAsset, maxBytes, now, genID, limit)
+ ORDER BY j.asset LIMIT ?`, genSeq, genSeq, afterAsset, maxBytes, now, genID, limit)
 		if e != nil {
 			return e
 		}
@@ -234,10 +234,10 @@ func (s *Store) NextShortVectorLeaseWakeAfter(ctx context.Context, maxBytes int6
 			return e
 		}
 		rows, e := q.QueryContext(ctx, `SELECT x.expires, coalesce(o.id,0)
- FROM semantic_jobs j
- JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
- JOIN payloads p ON p.id=a.payload
- JOIN organization_execution x ON x.asset=j.asset
+ FROM organization_execution x
+ CROSS JOIN semantic_jobs j ON j.asset=x.asset
+ CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ CROSS JOIN payloads p ON p.id=a.payload
  LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active'
  WHERE p.content_bytes>0 AND p.content_bytes<=?
   AND x.token<>'' AND x.expires>? AND x.revision=a.revision AND x.generation=?
