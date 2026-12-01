@@ -4575,6 +4575,70 @@ func retireOrgInMigrationTx(ctx context.Context, tx *sql.Tx, orgID int64, ownerA
 	return err
 }
 
+func drainVectorBlockInMigrationTx(ctx context.Context, tx *sql.Tx, blockID int64) error {
+	var space string
+	err := tx.QueryRowContext(ctx, "SELECT space FROM vector_blocks WHERE id=?", blockID).Scan(&space)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if space != "" {
+		// Rescue surviving active neighbor vectors not covered by any other healthy active block
+		// (excluding blocks that are themselves queued for vector_filter / vector_block repair).
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO vector_delta(organization,space)
+ SELECT v.organization,b.space
+ FROM vector_members m
+ JOIN vector_blocks b ON b.id=m.block
+ JOIN vectors v ON v.organization=m.organization
+ JOIN organizations o ON o.id=v.organization AND o.state='active'
+ WHERE m.block=?
+ AND NOT EXISTS(
+  SELECT 1 FROM vector_members m2
+  JOIN vector_blocks b2 ON b2.id=m2.block AND b2.id<>b.id AND b2.state='active'
+  WHERE m2.organization=v.organization
+  AND NOT EXISTS(SELECT 1 FROM derived_reclaim dr WHERE dr.kind IN ('vector_filter','vector_block') AND dr.id=CAST(b2.id AS TEXT))
+ )`, blockID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE vector_blocks SET state='retired' WHERE id=?", blockID); err != nil {
+			return err
+		}
+	}
+	for {
+		more, err := deleteBatch(ctx, tx, "vector_members", "block", blockID, "block,ordinal", 256)
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+	}
+	loKey, hiKey := filterPageKeyBounds(blockID)
+	for {
+		res, err := tx.ExecContext(ctx, "DELETE FROM vector_filter_pages WHERE key IN (SELECT key FROM vector_filter_pages WHERE key>=? AND key<? LIMIT 256)", loKey, hiKey)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM vector_blocks WHERE id=?", blockID); err != nil {
+		return err
+	}
+	if space != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO derived_reclaim(kind,id,reason)
+ SELECT 'vector_pack',?,'filter_repair'
+ WHERE (SELECT count(*) FROM vector_delta WHERE space=?)>=256`, space, space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func drainReclaimInMigrationTx(ctx context.Context, tx *sql.Tx) error {
 	for {
 		rows, err := tx.QueryContext(ctx, "SELECT id, CAST(id AS INTEGER) FROM derived_reclaim WHERE kind='organization' ORDER BY id LIMIT 256")
@@ -4588,9 +4652,15 @@ func drainReclaimInMigrationTx(ctx context.Context, tx *sql.Tx) error {
 		var batch []orgCleanup
 		for rows.Next() {
 			var c orgCleanup
-			if rows.Scan(&c.raw, &c.oid) == nil {
-				batch = append(batch, c)
+			if err := rows.Scan(&c.raw, &c.oid); err != nil {
+				rows.Close()
+				return err
 			}
+			batch = append(batch, c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
 		}
 		rows.Close()
 		if len(batch) == 0 {
@@ -4613,40 +4683,104 @@ func drainReclaimInMigrationTx(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind='organization' AND id=?", c.raw); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind='organization' AND id=?", c.raw); err != nil {
+				return err
+			}
 		}
 	}
-	rRows, err := tx.QueryContext(ctx, "SELECT id FROM vector_blocks WHERE state<>'active'")
-	if err != nil {
-		return err
+	// Take over every pending vector_filter / vector_block task by recorded block ID in bounded batches:
+	// rescue active neighbors, retire & clean block + filter pages, and clear ONLY each completed task.
+	for {
+		vRows, err := tx.QueryContext(ctx, "SELECT kind, id FROM derived_reclaim WHERE kind IN ('vector_filter','vector_block') ORDER BY (kind='vector_block'), kind, id LIMIT 256")
+		if err != nil {
+			return err
+		}
+		type vecTask struct {
+			kind string
+			raw  string
+		}
+		var tasks []vecTask
+		for vRows.Next() {
+			var t vecTask
+			if err := vRows.Scan(&t.kind, &t.raw); err != nil {
+				vRows.Close()
+				return err
+			}
+			tasks = append(tasks, t)
+		}
+		if err := vRows.Err(); err != nil {
+			vRows.Close()
+			return err
+		}
+		vRows.Close()
+		if len(tasks) == 0 {
+			break
+		}
+		for _, task := range tasks {
+			if blockID, pErr := parseIntID(task.raw); pErr == nil && blockID > 0 {
+				if err := drainVectorBlockInMigrationTx(ctx, tx, blockID); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind=? AND id=?", task.kind, task.raw); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind=? AND id=?", task.kind, task.raw); err != nil {
+				return err
+			}
+		}
 	}
-	var retiredBlockIDs []int64
-	for rRows.Next() {
-		var bid int64
-		if err := rRows.Scan(&bid); err != nil {
+	// Clean any remaining non-active vector blocks (staging/ready/retired) in bounded batches.
+	for {
+		rRows, err := tx.QueryContext(ctx, "SELECT id FROM vector_blocks WHERE state<>'active' ORDER BY id LIMIT 256")
+		if err != nil {
+			return err
+		}
+		var retiredBlockIDs []int64
+		for rRows.Next() {
+			var bid int64
+			if err := rRows.Scan(&bid); err != nil {
+				rRows.Close()
+				return err
+			}
+			retiredBlockIDs = append(retiredBlockIDs, bid)
+		}
+		if err := rRows.Err(); err != nil {
 			rRows.Close()
 			return err
 		}
-		retiredBlockIDs = append(retiredBlockIDs, bid)
-	}
-	if err := rRows.Err(); err != nil {
 		rRows.Close()
-		return err
-	}
-	rRows.Close()
-	for _, bid := range retiredBlockIDs {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM vector_members WHERE block=?", bid); err != nil {
-			return err
+		if len(retiredBlockIDs) == 0 {
+			break
 		}
-		loKey, hiKey := filterPageKeyBounds(bid)
-		if _, err := tx.ExecContext(ctx, "DELETE FROM vector_filter_pages WHERE key>=? AND key<?", loKey, hiKey); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM vector_blocks WHERE id=?", bid); err != nil {
-			return err
+		for _, bid := range retiredBlockIDs {
+			if err := drainVectorBlockInMigrationTx(ctx, tx, bid); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind='vector_block' AND id=?", formatIntID(bid)); err != nil {
+				return err
+			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind IN ('vector_filter','vector_block')"); err != nil {
+	// Reconcile vector_pack ledger so spaces below pack threshold with no depleted active block leave no stale no-op task.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM derived_reclaim
+ WHERE kind='vector_pack'
+ AND (SELECT count(*) FROM vector_delta WHERE space=derived_reclaim.id)<256
+ AND NOT EXISTS(
+  SELECT 1 FROM vector_blocks b
+  WHERE b.space=derived_reclaim.id AND b.state='active'
+  AND (SELECT count(*) FROM vector_members m JOIN organizations o ON o.id=m.organization AND o.state='active' WHERE m.block=b.id)*4<=b.members*3
+ )`); err != nil {
 		return err
+	}
+	// Fail-closed invariant: no active vector block may remain with missing member ordinals after migration drain.
+	var brokenActiveBlocks int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_blocks b
+ WHERE b.state='active' AND (SELECT count(*) FROM vector_members m WHERE m.block=b.id)<>b.members`).Scan(&brokenActiveBlocks); err != nil {
+		return err
+	}
+	if brokenActiveBlocks > 0 {
+		return fmt.Errorf("迁移后仍存在 %d 个成员序号缺失的活动向量块", brokenActiveBlocks)
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind='organization'"); err != nil {
 		return err
@@ -4666,9 +4800,17 @@ func drainReclaimInMigrationTx(ctx context.Context, tx *sql.Tx) error {
 		var pIDs []string
 		for pRows.Next() {
 			var pid string
-			if pRows.Scan(&pid) == nil && pid != "" {
+			if err := pRows.Scan(&pid); err != nil {
+				pRows.Close()
+				return err
+			}
+			if pid != "" {
 				pIDs = append(pIDs, pid)
 			}
+		}
+		if err := pRows.Err(); err != nil {
+			pRows.Close()
+			return err
 		}
 		pRows.Close()
 		if len(pIDs) == 0 {

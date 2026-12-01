@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -472,4 +473,443 @@ func TestUnit3PackedBlockMemberReclaimAtomicNoErrNoRows(t *testing.T) {
 	if countTest(t, s, "SELECT count(*) FROM vectors") != 5 {
 		t.Fatalf("expected all 5 active exact vectors preserved, got %d", countTest(t, s, "SELECT count(*) FROM vectors"))
 	}
+}
+
+func sameTopicTestVec(idx int) []float32 {
+	v := make([]float32, vectorDimensions)
+	v[0] = 1.0
+	v[1+(idx%(vectorDimensions-1))] = 0.35
+	return v
+}
+
+func buildPacked6MemberV1Fixture(t *testing.T, root, storeID, space string) (dbPath string, gen string, assetIDs []string, vecs [][]float32) {
+	t.Helper()
+	ctx := context.Background()
+	seedDir := t.TempDir()
+	seedStore, err := Open(ctx, filepath.Join(seedDir, "seed.sqlite"), Options{Budget: deploymentOptions().Budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopMaintenance(seedStore)
+
+	gen, err = seedStore.InitializeGeneration(ctx, space)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = make([]string, 6)
+	vecs = make([][]float32, 6)
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("v1-packed-%d", i+1)
+		assetIDs[i] = id
+		op := contract.OperationIdentity{ID: "op-" + id, System: "sys-v1-vec", Principal: "owner-v1", Generation: 1, Kind: "ownward_create", Digest: "dig-" + id}
+		p, sErr := seedStore.Stage(ctx, operationKey(op), StringSource(fmt.Sprintf("v1 packed neighbor content #%d", i+1)), nil)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		now := time.Unix(300+int64(i), 0).UTC()
+		w := AssetWrite{
+			Meta:             contract.AssetMeta{ID: id, Revision: 1, CreatedAt: now, UpdatedAt: now, Kind: domain.KindKnowledge},
+			Payload:          p,
+			ExpectedRevision: 0,
+		}
+		rec := contract.MutationReceipt{
+			Operation: op,
+			Results:   []contract.MutationOutcome{{Asset: contract.AssetVersion{ID: id, Revision: 1}}},
+		}
+		if pErr := seedStore.Publish(ctx, rec, []AssetWrite{w}); pErr != nil {
+			t.Fatal(pErr)
+		}
+		vecs[i] = sameTopicTestVec(i)
+		orgRec := derived.Record{
+			Schema:         CurrentDerivedSchema,
+			AssetID:        id,
+			AssetRevision:  1,
+			SourceEpoch:    1,
+			GeneratedAt:    time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
+			Provider:       "test-vec",
+			Status:         "pending",
+			InputsKnown:    true,
+			EmbeddingSpace: space,
+			Embedding:      vecs[i],
+			Analysis:       semantics.Analysis{Summary: id},
+		}
+		rawOrg, mErr := json.Marshal(orgRec)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		ov, stErr := seedStore.StageOrganization(ctx, gen, StringSource(rawOrg))
+		if stErr != nil {
+			t.Fatal(stErr)
+		}
+		if pErr := seedStore.PublishOrganization(ctx, ov); pErr != nil {
+			t.Fatal(pErr)
+		}
+	}
+	packed, err := seedStore.PackVectors(ctx, space, true)
+	if err != nil || packed != 6 {
+		t.Fatalf("expected 6 packed vectors, got packed=%d err=%v", packed, err)
+	}
+	drainTest(t, seedStore)
+	if got := countTest(t, seedStore, "SELECT count(*) FROM vector_blocks WHERE state='active' AND members=6"); got != 1 {
+		t.Fatalf("expected 1 active 6-member block, got %d", got)
+	}
+	seedPath := seedStore.path
+	if err := seedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dbDir := filepath.Join(root, "stores", storeID)
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath = filepath.Join(dbDir, "ownward.sqlite")
+	if err := copyRegularFile(ctx, seedPath, dbPath); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	if _, err := db.Exec(`PRAGMA foreign_keys=OFF;
+		DELETE FROM store_meta WHERE key='instance_id';
+		UPDATE store_meta SET value=1 WHERE key='format';
+		INSERT OR REPLACE INTO store_meta(key,value) VALUES('owner_work_epoch',3);
+		DELETE FROM storage_migration;
+
+		CREATE TABLE control_records(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
+		CREATE TABLE authority_items(kind TEXT NOT NULL, id TEXT NOT NULL, sequence INTEGER NOT NULL, state TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(kind,id)) WITHOUT ROWID;
+		CREATE TABLE access_principals(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, digest TEXT NOT NULL, permissions INTEGER NOT NULL) WITHOUT ROWID;
+		CREATE TABLE owner_drafts(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, target TEXT NOT NULL DEFAULT '', target_revision INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
+		CREATE TABLE upgrade_sessions(id TEXT PRIMARY KEY, target_store TEXT NOT NULL, phase TEXT NOT NULL) WITHOUT ROWID;
+		CREATE TABLE precomputed_vectors(payload TEXT NOT NULL, space TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(payload,space)) WITHOUT ROWID;
+
+		DROP VIEW IF EXISTS live_assets;
+		DROP TABLE IF EXISTS forget_targets;
+		DROP TABLE IF EXISTS forget_operations;
+		CREATE TABLE forget_operations(id TEXT PRIMARY KEY, principal TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, targets INTEGER NOT NULL DEFAULT 0, terms INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+		CREATE TABLE forget_targets(operation TEXT NOT NULL REFERENCES forget_operations(id), asset TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(operation,asset)) WITHOUT ROWID;
+		CREATE VIEW live_assets AS SELECT a.* FROM assets a WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state!='staging');
+
+		DROP TABLE IF EXISTS access_header;
+		CREATE TABLE access_header(singleton INTEGER PRIMARY KEY CHECK(singleton=1), system TEXT NOT NULL, revision INTEGER NOT NULL, deletion_epoch INTEGER NOT NULL, frozen INTEGER NOT NULL DEFAULT 0, retired INTEGER NOT NULL DEFAULT 0, stopping INTEGER NOT NULL DEFAULT 0);
+
+		CREATE TABLE org_v1_tmp(
+			id INTEGER PRIMARY KEY AUTOINCREMENT, gen_id INTEGER NOT NULL, asset TEXT NOT NULL, revision INTEGER NOT NULL,
+			snapshot TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, status TEXT NOT NULL, work_id TEXT NOT NULL DEFAULT '',
+			expected INTEGER NOT NULL DEFAULT 0, pub_seq INTEGER NOT NULL DEFAULT 0
+		);
+		INSERT INTO org_v1_tmp(id,gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq)
+			SELECT id,gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq FROM organizations;
+		DROP TABLE organizations;
+		ALTER TABLE org_v1_tmp RENAME TO organizations;
+
+		CREATE TABLE dep_v1_tmp(organization INTEGER NOT NULL, asset TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL DEFAULT '', PRIMARY KEY(organization,asset,revision,snapshot)) WITHOUT ROWID;
+		INSERT INTO dep_v1_tmp(organization,asset,revision,snapshot) SELECT organization,asset,revision,snapshot FROM dependencies;
+		DROP TABLE dependencies;
+		ALTER TABLE dep_v1_tmp RENAME TO dependencies;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO storage_migration(id,activated) VALUES(?,1)", storeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO access_header VALUES(1,'sys-v1-vec',1,0,0,0,0)"); err != nil {
+		t.Fatal(err)
+	}
+	csBytes, _ := json.Marshal(contract.ControlState{
+		Schema:                 contract.UserControlStateSchema,
+		Revision:               1,
+		ActiveComposition:      "v1-comp",
+		ActiveKernelGeneration: "v1-kern",
+		InformationControl: &contract.InformationControlState{
+			SystemID:         "sys-v1-vec",
+			OwnerID:          "owner-v1",
+			DeletionRevision: 0,
+		},
+	})
+	if _, err := db.Exec("DELETE FROM authority_header; INSERT INTO authority_header VALUES(1,?)", csBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA foreign_keys=ON; PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDurableJSON(filepath.Join(root, "assets", "manifest.json"), storagePointer{Format: ActiveMarkerFormat, ID: storeID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDurableJSON(filepath.Join(root, "storage.json"), storagePointer{Format: StorageFormatV1, ID: storeID}); err != nil {
+		t.Fatal(err)
+	}
+	ins, err := InspectDeployment(ctx, root)
+	if err != nil || !ins.StructureValid || ins.SQLiteFormat != 1 {
+		t.Fatalf("constructed v1 packed fixture failed InspectDeployment: err=%v ins=%+v", err, ins)
+	}
+	return dbPath, gen, assetIDs, vecs
+}
+
+func TestUnit3MigrateV1PendingVectorFilterRepairNoErrNoRows(t *testing.T) {
+	ctx := context.Background()
+	const space = "space-v1-mig"
+
+	t.Run("intact_block_6_6_0", func(t *testing.T) {
+		root := t.TempDir()
+		_, gen, assetIDs, vecs := buildPacked6MemberV1Fixture(t, root, "555555555555555555555555555555555555555555555551", space)
+		if _, err := MigrateDeployment(ctx, root, MigrateOptions{Budget: deploymentOptions().Budget}); err != nil {
+			t.Fatalf("MigrateDeployment(intact) failed: %v", err)
+		}
+		st, err := OpenDeployment(ctx, root, deploymentOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if got := countTest(t, st, "SELECT count(*) FROM vector_blocks WHERE state='active' AND members=6"); got != 1 {
+			t.Fatalf("expected intact 6-member active block preserved, got %d", got)
+		}
+		if got := countTest(t, st, "SELECT count(*) FROM vector_members"); got != 6 {
+			t.Fatalf("expected 6 vector_members, got %d", got)
+		}
+		if got := countTest(t, st, "SELECT count(*) FROM derived_reclaim"); got != 0 {
+			t.Fatalf("expected 0 derived_reclaim, got %d", got)
+		}
+		hits, _, err := st.VectorSearch(ctx, gen, space, vecs[0], nil, 10)
+		if err != nil || len(hits) != 6 {
+			t.Fatalf("intact post-migrate VectorSearch expected 6 hits, got len=%d err=%v", len(hits), err)
+		}
+		for _, id := range assetIDs {
+			if _, err := st.ReadAssetMeta(ctx, id, 0); err != nil {
+				t.Fatalf("intact asset %s unreadable: %v", id, err)
+			}
+		}
+	})
+
+	t.Run("legacy_partial_reclaim_deleted_ordinal0_6_5_1", func(t *testing.T) {
+		root := t.TempDir()
+		dbPath, gen, assetIDs, vecs := buildPacked6MemberV1Fixture(t, root, "555555555555555555555555555555555555555555555552", space)
+
+		// Simulate exact legacy v1 partial-reclaim cutpoint: ordinal 0 org retired, vector_members deleted
+		// up through ordinal 0, derived_reclaim('organization', org0) & ('vector_filter', blockID) queued,
+		// while vector_blocks remains state='active' with declared members=6 and 5 remaining members!
+		var retiredAsset string
+		{
+			raw, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw.SetMaxOpenConns(1)
+			tx, err := raw.Begin()
+			if err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			var blockID, org0 int64
+			if err := tx.QueryRow("SELECT block, organization FROM vector_members WHERE ordinal=0 LIMIT 1").Scan(&blockID, &org0); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow("SELECT asset FROM organizations WHERE id=?", org0).Scan(&retiredAsset); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("UPDATE organizations SET state='retired' WHERE id=?", org0); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("DELETE FROM organization_heads WHERE organization=?", org0); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'replaced'),('vector_filter',?,'member_retired')", formatIntID(org0), formatIntID(blockID)); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			for _, tbl := range []string{"organization_chunks", "graph_links", "graph_units", "graph_names", "graph_explicit", "organization_contexts", "organization_headers", "vector_members"} {
+				if _, err := tx.Exec("DELETE FROM "+tbl+" WHERE organization=?", org0); err != nil {
+					_ = tx.Rollback()
+					raw.Close()
+					t.Fatal(err)
+				}
+			}
+			var declMembers, actualMembers, filterTasks int
+			if err := tx.QueryRow("SELECT members FROM vector_blocks WHERE id=? AND state='active'", blockID).Scan(&declMembers); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow("SELECT count(*) FROM vector_members WHERE block=?", blockID).Scan(&actualMembers); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow("SELECT count(*) FROM derived_reclaim WHERE kind='vector_filter'").Scan(&filterTasks); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if declMembers != 6 || actualMembers != 5 || filterTasks != 1 {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatalf("pre-migration fixture mismatch: want 6/5/1 got %d/%d/%d", declMembers, actualMembers, filterTasks)
+			}
+			if err := tx.Commit(); err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			_, _ = raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+			_ = raw.Close()
+		}
+
+		if _, err := MigrateDeployment(ctx, root, MigrateOptions{Budget: deploymentOptions().Budget}); err != nil {
+			t.Fatalf("MigrateDeployment(6/5/1) failed: %v", err)
+		}
+
+		// Verify immediate non-degraded search + ledger consistency on first open and on reopen!
+		for pass := 1; pass <= 2; pass++ {
+			st, err := OpenDeployment(ctx, root, deploymentOptions())
+			if err != nil {
+				t.Fatalf("pass %d OpenDeployment failed: %v", pass, err)
+			}
+			stopMaintenance(st)
+			if got := countTest(t, st, "SELECT count(*) FROM vector_blocks"); got != 0 {
+				st.Close()
+				t.Fatalf("pass %d expected damaged block cleaned (0 vector_blocks), got %d", pass, got)
+			}
+			if got := countTest(t, st, "SELECT count(*) FROM vector_filter_pages"); got != 0 {
+				st.Close()
+				t.Fatalf("pass %d expected old filter pages cleaned (0), got %d", pass, got)
+			}
+			if got := countTest(t, st, "SELECT count(*) FROM vector_members"); got != 0 {
+				st.Close()
+				t.Fatalf("pass %d expected 0 vector_members, got %d", pass, got)
+			}
+			if got := countTest(t, st, "SELECT count(*) FROM derived_reclaim"); got != 0 {
+				st.Close()
+				t.Fatalf("pass %d expected 0 pending derived_reclaim tasks, got %d", pass, got)
+			}
+			if got := countTest(t, st, "SELECT count(*) FROM vector_delta WHERE space=?", space); got != 5 {
+				st.Close()
+				t.Fatalf("pass %d expected 5 rescued active neighbors in vector_delta, got %d", pass, got)
+			}
+			queryVec := vecs[pass]
+			hits, _, err := st.VectorSearch(ctx, gen, space, queryVec, nil, 20)
+			if err != nil {
+				st.Close()
+				t.Fatalf("pass %d VectorSearch failed after migration: %v", pass, err)
+			}
+			if len(hits) != 5 {
+				st.Close()
+				t.Fatalf("pass %d expected all 5 surviving neighbors recalled, got %d (%+v)", pass, len(hits), hits)
+			}
+			for _, h := range hits {
+				if h.ID == retiredAsset {
+					st.Close()
+					t.Fatalf("pass %d recalled retired org asset %s unexpectedly", pass, retiredAsset)
+				}
+			}
+			for _, id := range assetIDs {
+				if _, err := st.ReadAssetMeta(ctx, id, 0); err != nil {
+					st.Close()
+					t.Fatalf("pass %d asset %s unreadable after migration: %v", pass, id, err)
+				}
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("neighbor_covered_by_second_healthy_block_not_duplicated", func(t *testing.T) {
+		root := t.TempDir()
+		dbPath, gen, _, vecs := buildPacked6MemberV1Fixture(t, root, "555555555555555555555555555555555555555555555553", space)
+		{
+			raw, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw.SetMaxOpenConns(1)
+			tx, err := raw.Begin()
+			if err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			var org0, org1 int64
+			if err := tx.QueryRow("SELECT organization FROM vector_members WHERE block=1 AND ordinal=0").Scan(&org0); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow("SELECT organization FROM vector_members WHERE block=1 AND ordinal=1").Scan(&org1); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			// Create a healthy 1-member active block #2 covering org1, while block #1 has ordinal 0 removed + vector_filter queued.
+			if _, err := tx.Exec(`INSERT INTO vector_blocks(id,space,dimensions,state,header,digest,members)
+ SELECT 2,space,dimensions,'active',header,digest,1 FROM vector_blocks WHERE id=1`); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("INSERT INTO vector_members(block,ordinal,organization) VALUES(2,0,?)", org1); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("UPDATE organizations SET state='retired' WHERE id=?", org0); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("DELETE FROM organization_heads WHERE organization=?", org0); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("DELETE FROM vector_members WHERE block=1 AND ordinal=0"); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec("INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'replaced'),('vector_filter','1','member_retired')", formatIntID(org0)); err != nil {
+				_ = tx.Rollback()
+				raw.Close()
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			_, _ = raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+			_ = raw.Close()
+		}
+
+		if _, err := MigrateDeployment(ctx, root, MigrateOptions{Budget: deploymentOptions().Budget}); err != nil {
+			t.Fatalf("MigrateDeployment(covered neighbor) failed: %v", err)
+		}
+		st, err := OpenDeployment(ctx, root, deploymentOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		// org1 is covered by healthy active block #2 -> only the other 4 surviving neighbors go to vector_delta!
+		if got := countTest(t, st, "SELECT count(*) FROM vector_delta WHERE space=?", space); got != 4 {
+			t.Fatalf("expected 4 uncovered neighbors in vector_delta (org1 covered by block 2), got %d", got)
+		}
+		if got := countTest(t, st, "SELECT count(*) FROM vector_blocks WHERE id=2 AND state='active'"); got != 1 {
+			t.Fatalf("expected healthy block 2 preserved active, got %d", got)
+		}
+		hits, _, err := st.VectorSearch(ctx, gen, space, vecs[2], nil, 20)
+		if err != nil || len(hits) != 5 {
+			t.Fatalf("expected 5 total hits (1 in block 2 + 4 in delta), got len=%d err=%v", len(hits), err)
+		}
+	})
 }
