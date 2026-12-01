@@ -96,7 +96,7 @@ bin/ownward create --content "User coffee preference: iced Americano, no sugar, 
 bin/ownward search --query "coffee preference"
 bin/ownward read --id <asset-id>
 bin/ownward update --id <asset-id> --revision 1 --content "Updated preference..." --keep-original
-bin/ownward check --basis <basis-token>
+bin/ownward check --bases '["<basis-token>"]'
 bin/ownward maintain
 bin/ownward rebuild
 bin/ownward backup --output ownward-backup.zip
@@ -106,7 +106,7 @@ bin/ownward restore --data-dir <new-empty-dir> --backup ownward-backup.zip
 ### Auditable two-phase forgetting
 
 Permanent whole-asset deletion never executes from an unverified agent tool call alone:
-1. An agent calls `ownward_forget_request` with verified `(id, expected_revision)` targets, recording a non-destructive proposal (`awaiting_owner_confirmation`) and returning an authoritative content preview. Proposed assets remain 100% live and readable.
+1. An agent calls `ownward_forget_request` with verified `(id, revision)` targets, recording a non-destructive proposal (`awaiting_owner_confirmation`) and returning an authoritative content preview. Proposed assets remain 100% live and readable.
 2. The user reviews the authoritative preview and enters the printed verification code in a real interactive terminal (TTY):
    ```sh
    bin/ownward forget --data-dir <data-directory> --approve <operation-id>

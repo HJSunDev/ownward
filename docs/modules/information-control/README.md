@@ -36,7 +36,7 @@
 
 遗忘采用由 `forget_operations` 统一承载的可恢复状态机（存储态 `proposed → declined | cleaning → complete`，映射公共状态 `awaiting_owner_confirmation → declined | stopping → cleaning → completed`）：
 
-1. **阶段一：纯提议与幂等核对（`ownward_forget_request`）。** 校验目标集合非空（单次最多 64 条）且每项 `(id, expected_revision)` 与当前存活资产精确匹配后，登记 `proposed` 记录并返回服务端生成的权威正文预览与 CLI 确认指令。对同 `<op_id>` 同参数的重复调用（无论处于 `proposed`、`declined`、`cleaning` 还是 `completed`）直接幂等返回当前真实回执；同 `<op_id>` 不同参数一律冲突拒绝。处于 `proposed` 或 `declined` 的资产在检索、读取及全量 `ownward rebuild` 下均保持 100% 完好。
+1. **阶段一：纯提议与幂等核对（`ownward_forget_request`）。** 校验目标集合非空（单次最多 64 条）且每项 `(id, revision)` 与当前存活资产精确匹配后，登记 `proposed` 记录并返回服务端生成的权威正文预览与 CLI 确认指令。对同 `<op_id>` 同参数的重复调用（无论处于 `proposed`、`declined`、`cleaning` 还是 `completed`）直接幂等返回当前真实回执；同 `<op_id>` 不同参数一律冲突拒绝。处于 `proposed` 或 `declined` 的资产在检索、读取及全量 `ownward rebuild` 下均保持 100% 完好。
 2. **阶段二：后台守护接手前置核实与交互式 TTY 提交屏障（`ownward forget --approve`）。**
    - 终端强制检测真实交互式 TTY（拒绝管道与重定向输入），从服务端拉取目标真实正文预览并打印由 `HMAC(confirm_secret, instance_id || op_id || targets_digest)` 派生的短核验码，要求用户核对输入。
    - **守护接手硬前置：** 在向数据库提交不可逆 `CommitForget` 屏障之前，CLI 先验证或自动拉起后台 `ownward mcp-http` 守护就绪接手；若守护启动失败或目录锁被其他进程独占，绝不提交屏障，保持 `proposed` 状态并明确报告尚未执行。
