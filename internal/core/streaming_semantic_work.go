@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -47,8 +48,12 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		return boundedstore.OrganizationVersion{}, errors.New("外部语义协作未配置向量能力")
 	}
 	generation, space, e := s.Store.Generation(ctx)
+	if errors.Is(e, sql.ErrNoRows) {
+		space = s.Embedder.Space().ID
+		generation, e = s.Store.InitializeGeneration(ctx, space)
+	}
 	if e != nil {
-		return boundedstore.OrganizationVersion{}, e
+		return boundedstore.OrganizationVersion{}, fmt.Errorf("semantic_work %s (generation): %w", id, e)
 	}
 	if space != s.Embedder.Space().ID {
 		return boundedstore.OrganizationVersion{}, errors.New("向量空间与当前世代不一致")
@@ -58,11 +63,11 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		return current, nil
 	}
 	if e != nil && !errors.Is(e, sql.ErrNoRows) && !errors.Is(e, boundedstore.ErrNotFound) {
-		return current, e
+		return current, fmt.Errorf("semantic_work %s (current_org): %w", id, e)
 	}
 	m, e := s.Store.ReadAssetMeta(ctx, id, 0)
 	if e != nil {
-		return current, e
+		return current, fmt.Errorf("semantic_work %s (read_meta): %w", id, e)
 	}
 	var vector []float32
 	var embeddingError string
@@ -176,7 +181,7 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		source := currentPart{store: s.Store, id: m.ID, revision: m.Revision}
 		names, e := s.Store.NameSource(ctx, generation, source, 6)
 		if e != nil {
-			return e
+			return fmt.Errorf("semantic_work %s (name_source): %w", m.ID, e)
 		}
 		for _, hit := range names {
 			if e = appendRef(hit.ID, 0); e != nil {
@@ -185,7 +190,7 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		}
 		lexical, e := s.Store.LexicalSource(ctx, source, "", nil, 24)
 		if e != nil {
-			return e
+			return fmt.Errorf("semantic_work %s (lexical_source): %w", m.ID, e)
 		}
 		for _, hit := range lexical {
 			if e = appendRef(hit.ID, 0); e != nil {
@@ -198,7 +203,7 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		if len(vector) > 0 {
 			hits, _, e := s.Store.VectorSearch(ctx, generation, space, vector, nil, 24)
 			if e != nil {
-				return e
+				return fmt.Errorf("semantic_work %s (vector_search): %w", m.ID, e)
 			}
 			for _, hit := range hits {
 				if e = appendRef(hit.ID, hit.Score); e != nil {
@@ -231,7 +236,11 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		return current, e
 	}
 	record := derived.Record{AssetID: m.ID, AssetRevision: m.Revision, SourceEpoch: targetSourceEpoch, GeneratedAt: ref.CreatedAt, Provider: s.Embedder.Name(), Status: "pending", Error: embeddingError, SemanticWorkReference: &ref, InputsKnown: true, InputAssets: refs, EmbeddingSpace: space, Embedding: vector}
-	return s.publishRecord(ctx, generation, record)
+	v, e := s.publishRecord(ctx, generation, record)
+	if e != nil {
+		return v, fmt.Errorf("semantic_work %s (publish_work): %w", m.ID, e)
+	}
+	return v, nil
 }
 
 func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.Node) (*contract.StreamResult, error) {
@@ -401,7 +410,7 @@ func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.
 		return e
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("semantic_work (build_retrieval): %w", err)
 	}
 	if input.Lease != "" && len(works) > 0 {
 		check := result.Check

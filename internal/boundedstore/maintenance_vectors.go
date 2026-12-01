@@ -77,7 +77,8 @@ func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
  JOIN vector_blocks b ON b.id=m.block
  JOIN vectors v ON v.organization=m.organization
  JOIN organizations o ON o.id=v.organization AND o.state='active'
- WHERE m.block=?`, blockID); e != nil {
+ WHERE m.block=?
+ AND NOT EXISTS(SELECT 1 FROM vector_members m2 JOIN vector_blocks b2 ON b2.id=m2.block AND b2.id<>b.id AND b2.state='active' WHERE m2.organization=v.organization)`, blockID); e != nil {
 					return e
 				}
 				if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_pack',space,'filter_repair' FROM vector_blocks WHERE id=?", blockID); e != nil {

@@ -234,14 +234,14 @@
       "dependencies": [
         {
           "role": "kernel",
-          "identity": "1ea388823beab9138e7d720777f6efbfcb0aeb0e293e5eacc455fcaa1ff3ec00"
+          "identity": "3347008c4a2a0a11d387a63e6c9323c3ff0225bc2c1b9be64c342c12ed3ea7d9"
         },
         {
           "role": "product-rules",
           "identity": "f07b0a0bcd413d5f446daf60a53a2c13f7a60aa7f29bea89e3a7ad8bb4f42c67"
         }
       ],
-      "identity": "86ec2953697b62d1fe457edcb23e0072f78362ed2e3692c5c6c5245b438c8c44"
+      "identity": "14e63a2df1bb28cbe1bc678566b26e1b52c418eb4e48ef16867c0b3d62943a14"
     },
     {
       "role": "assembly",
@@ -334,15 +334,15 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "86ec2953697b62d1fe457edcb23e0072f78362ed2e3692c5c6c5245b438c8c44"
+          "identity": "14e63a2df1bb28cbe1bc678566b26e1b52c418eb4e48ef16867c0b3d62943a14"
         },
         {
           "role": "authority-substrate",
-          "identity": "57291ba95ac0f7e6deb5c3d24e4de859596d278d7bcba099d638a6e75e5ee37b"
+          "identity": "f8bd8c7015425b6ef048849ef2ae5c85ed10586e0282ba6d47b7ee975a3a8984"
         },
         {
           "role": "kernel",
-          "identity": "1ea388823beab9138e7d720777f6efbfcb0aeb0e293e5eacc455fcaa1ff3ec00"
+          "identity": "3347008c4a2a0a11d387a63e6c9323c3ff0225bc2c1b9be64c342c12ed3ea7d9"
         },
         {
           "role": "product-rules",
@@ -357,7 +357,7 @@
           "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
         }
       ],
-      "identity": "ed8a78a1a269d826c27a532959e3c4ea2068fa5949e03088866ad1054fee2a21"
+      "identity": "a852475b83eee5c3bf060428f30e26f03b5a87be929748d8afc89de79654e346"
     },
     {
       "role": "authority-substrate",
@@ -502,7 +502,7 @@
         {
           "name": "internal-boundedstore-maintenance-go",
           "path": "internal/boundedstore/maintenance.go",
-          "sha256": "7d6c1e30b47a15ee9b260fcd7a65445a35c143393d3de8b33b0f4e60181b0a17"
+          "sha256": "23d4525f6334cce7bfb93f249d9123ef4356e255fdc2f9199df1f0c5a051656c"
         },
         {
           "name": "internal-boundedstore-maintenance_schema-go",
@@ -512,12 +512,12 @@
         {
           "name": "internal-boundedstore-maintenance_vectors-go",
           "path": "internal/boundedstore/maintenance_vectors.go",
-          "sha256": "13a4cf43960a69320c356245c980bc7cbc5358162f2d296a6f97c4b814dfc478"
+          "sha256": "e9790e3199460a2688b6742df1e91466059518175aca8450c457ed9c7561f0bb"
         },
         {
           "name": "internal-boundedstore-migrate-go",
           "path": "internal/boundedstore/migrate.go",
-          "sha256": "2398c34cc574d9bea61e5efaaed7a7abef0eab56701feb747bb4963773f24546"
+          "sha256": "e138020892615ce1a474dcd3c8265723f77f1685bb404d31798230f73124af67"
         },
         {
           "name": "internal-boundedstore-name_source-go",
@@ -754,7 +754,7 @@
         "storage_format": "ownward.sqlite-storage/v1"
       },
       "dependencies": [],
-      "identity": "57291ba95ac0f7e6deb5c3d24e4de859596d278d7bcba099d638a6e75e5ee37b"
+      "identity": "f8bd8c7015425b6ef048849ef2ae5c85ed10586e0282ba6d47b7ee975a3a8984"
     },
     {
       "role": "kernel",
@@ -879,7 +879,7 @@
         {
           "name": "internal-core-streaming_semantic_work-go",
           "path": "internal/core/streaming_semantic_work.go",
-          "sha256": "5e124a33d9e0fe8e17abf3f86196ee979d33e2d96b02d4c08d00ba95e48dcaee"
+          "sha256": "f5d9a56d3b3f2d0af44b4c24500a8e61f45c9e6aef4a1018ea584b71a30bc172"
         },
         {
           "name": "internal-core-streaming_short_vectors-go",
@@ -937,7 +937,7 @@
       "dependencies": [
         {
           "role": "authority-substrate",
-          "identity": "57291ba95ac0f7e6deb5c3d24e4de859596d278d7bcba099d638a6e75e5ee37b"
+          "identity": "f8bd8c7015425b6ef048849ef2ae5c85ed10586e0282ba6d47b7ee975a3a8984"
         },
         {
           "role": "product-rules",
@@ -952,7 +952,7 @@
           "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
         }
       ],
-      "identity": "1ea388823beab9138e7d720777f6efbfcb0aeb0e293e5eacc455fcaa1ff3ec00"
+      "identity": "3347008c4a2a0a11d387a63e6c9323c3ff0225bc2c1b9be64c342c12ed3ea7d9"
     },
     {
       "role": "product-rules",
@@ -1231,7 +1231,7 @@
       "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
     }
   ],
-  "identity": "0f3188429b20866f3f5d02dbef24548667a28a1315f43b3f723a9f4abf29522b",
+  "identity": "a10a6d8d2ed58e4b780b82351a3b8c33e5127f223aa8af82f501e0baf345a5b8",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8",
     "migration_source_git": "dc2c7a09e67f06cfaacbe0a201c7ff27b20d6182"

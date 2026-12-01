@@ -2,16 +2,21 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/embedding"
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
 type gatedPauseEmbedder struct {
@@ -334,4 +339,238 @@ func TestUnit3ForegroundSearchBurstGraceAndFairness(t *testing.T) {
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected background worker to drain all 12 items after burst ended, rem=%d err=%v", len(rem), err)
 	}
+}
+
+func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
+	vec := embedding.HashForTesting{Dimensions: 512}
+	makeSub := func(w semantics.Work) semantics.Submission {
+		return semantics.Submission{
+			Schema:     semantics.SubmissionSchema,
+			WorkID:     w.ID,
+			AssetID:    w.Asset.ID,
+			Revision:   w.Asset.Revision,
+			Capability: semantics.Capability{ID: "offline-unit3", Version: "1"},
+			Status:     semantics.SubmissionComplete,
+			Analysis:   semantics.Analysis{Summary: w.Asset.Content},
+		}
+	}
+	makeStreaming := func(st *boundedstore.Store, v contract.VectorCapability, dir string, b *resourcebudget.Budget) *StreamingAssets {
+		sa := &StreamingAssets{
+			Store:            st,
+			Budget:           b,
+			Scratch:          dir,
+			DiskBytes:        256 * resourcebudget.MiB,
+			Embedder:         v,
+			KernelGeneration: "kern-u3",
+		}
+		sa.BindRelatedCleanup()
+		return sa
+	}
+
+	// 1. Packed-block B1 -> B2 sequential semantic organization (exact Sample C blocker repro):
+	t.Run("packed_block_B1_then_B2", func(t *testing.T) {
+		s, _, _, ctx := openUnit2ProductionBudgetCore(t, vec)
+		a1, err := s.Create(ctx, contract.CreateInput{Content: "用户咖啡偏好：冰美式不加糖奶，15:00 后禁咖啡因。"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = a1
+		a2, err := s.Create(ctx, contract.CreateInput{Content: "生产数据库连接配置 portcfgx：主库监听端口为 5432。"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Create(ctx, contract.CreateInput{
+			Content:   "端口更正 portcfgx：原记录 5432 已停用，现统一迁移至新端口 5433。",
+			Relations: []domain.ExplicitRelation{{Type: "qualifies", TargetID: a2.Information.ID}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		b1, err := s.Create(ctx, contract.CreateInput{Content: "星海集群网关策略 deeptopicz：入口熔断策略参见仲裁手册与核心阈值规范文档。"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := s.Create(ctx, contract.CreateInput{
+			Content:   "星海集群仲裁节点联动手册 B2 deeptopicz：与网关策略协同工作。",
+			Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: b1.Information.ID}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Maintain(ctx, false); err != nil {
+			t.Fatalf("Maintain(false) failed: %v", err)
+		}
+		for _, id := range []string{b1.Information.ID, b2.Information.ID} {
+			works, wErr := s.SemanticWorkFor(ctx, []string{id})
+			if wErr != nil || len(works) != 1 {
+				t.Fatalf("SemanticWorkFor(%s) failed: err=%v len=%d", id, wErr, len(works))
+			}
+			st, sErr := s.SubmitSemantic(ctx, makeSub(works[0]))
+			if sErr != nil || st.Status != "ready" {
+				t.Fatalf("SubmitSemantic(%s) failed: err=%v st=%+v", id, sErr, st)
+			}
+			// Step partial maintenance between B1 and B2 to exercise staged reclaim window.
+			_, _ = s.Store.Maintain(ctx)
+		}
+	})
+
+	// 2. Fresh store WITHOUT maintain positive control:
+	t.Run("fresh_store_without_maintain", func(t *testing.T) {
+		s, _, _, ctx := openUnit2ProductionBudgetCore(t, vec)
+		b1, err := s.Create(ctx, contract.CreateInput{Content: "新鲜库直接组织 B1：策略说明。"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := s.Create(ctx, contract.CreateInput{
+			Content:   "新鲜库直接组织 B2：协同说明。",
+			Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: b1.Information.ID}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{b1.Information.ID, b2.Information.ID} {
+			works, wErr := s.SemanticWorkFor(ctx, []string{id})
+			if wErr != nil || len(works) != 1 {
+				t.Fatalf("SemanticWorkFor(%s) without maintain failed: err=%v len=%d", id, wErr, len(works))
+			}
+			st, sErr := s.SubmitSemantic(ctx, makeSub(works[0]))
+			if sErr != nil || st.Status != "ready" {
+				t.Fatalf("SubmitSemantic(%s) failed: err=%v st=%+v", id, sErr, st)
+			}
+		}
+	})
+
+	// 3. Ordinary backup restore positive control (derived_state_mode='empty', 0 generations,
+	//    no prior write and no short-vector worker): SemanticWorkFor bootstraps generation cleanly.
+	t.Run("ordinary_restore_immediate_semantic_work", func(t *testing.T) {
+		ctx := context.Background()
+		srcDir := t.TempDir()
+		budget, err := resourcebudget.NewWithBackground(20*resourcebudget.MiB, 4*resourcebudget.MiB, 3840*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		initial := contract.ControlState{
+			Schema:                 contract.UserControlStateSchema,
+			Revision:               1,
+			ActiveComposition:      "comp-u3",
+			ActiveKernelGeneration: "kern-u3",
+			InformationControl:     &contract.InformationControlState{SystemID: "sys-restore-u3"},
+		}
+		dc := boundedstore.CurrentDataContract("hash-test", vec.Space().ID, vec.Space().Dimensions)
+		srcStore, err := boundedstore.OpenDeployment(ctx, srcDir, boundedstore.DeploymentOptions{
+			Options:      boundedstore.Options{Budget: budget, PauseMaintenance: true},
+			VectorSpace:  vec.Space().ID,
+			DataContract: &dc,
+			Initialize: func(ctx context.Context, st *boundedstore.Store, _ string) error {
+				if _, e := st.OpenControlAuthority(ctx, initial, boundedstore.ControlOpenPolicy{AcceptCompatible: true, DataContract: &dc}); e != nil {
+					return e
+				}
+				return st.InitializeDeploymentSpace(ctx, vec.Space().ID)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srcStore.Close()
+		authSrc, err := srcStore.BeginAccess(contract.WithInformationSystem(ctx, "sys-restore-u3"), "", contract.ManagePermission)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcSvc := makeStreaming(srcStore, vec, filepath.Join(srcDir, "scratch"), budget)
+		created, err := srcSvc.Create(authSrc, contract.CreateInput{Content: strings.Repeat("长资料备份恢复后直接语义组织验证内容。", 24)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		archivePath := filepath.Join(t.TempDir(), "ordinary-backup.zip")
+		if err := srcStore.ExportArchive(authSrc, archivePath); err != nil {
+			t.Fatalf("ExportArchive failed: %v", err)
+		}
+
+		dstDir := t.TempDir()
+		dstBudget, err := resourcebudget.NewWithBackground(20*resourcebudget.MiB, 4*resourcebudget.MiB, 3840*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := boundedstore.RestoreArchive(ctx, archivePath, dstDir, boundedstore.Options{Budget: dstBudget, PauseMaintenance: true}); err != nil {
+			t.Fatalf("RestoreArchive failed: %v", err)
+		}
+		dstStore, err := boundedstore.OpenDeployment(ctx, dstDir, boundedstore.DeploymentOptions{
+			Options:      boundedstore.Options{Budget: dstBudget, PauseMaintenance: true},
+			VectorSpace:  vec.Space().ID,
+			DataContract: &dc,
+		})
+		if err != nil {
+			t.Fatalf("OpenDeployment on restored store failed: %v", err)
+		}
+		defer dstStore.Close()
+		authDst, err := dstStore.BeginAccess(contract.WithInformationSystem(ctx, "sys-restore-u3"), "", contract.ManagePermission)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, gErr := dstStore.Generation(authDst); gErr == nil {
+			t.Fatal("expected restored store to start with zero active generation before first SemanticWorkFor")
+		}
+		dstSvc := makeStreaming(dstStore, vec, filepath.Join(dstDir, "scratch"), dstBudget)
+		works, err := dstSvc.SemanticWorkFor(authDst, []string{created.Information.ID})
+		if err != nil || len(works) != 1 {
+			t.Fatalf("expected restored store SemanticWorkFor to initialize generation and return work, got err=%v len=%d", err, len(works))
+		}
+		st, err := dstSvc.SubmitSemantic(authDst, makeSub(works[0]))
+		if err != nil || st.Status != "ready" {
+			t.Fatalf("SubmitSemantic on restored store failed: err=%v st=%+v", err, st)
+		}
+	})
+
+	// 4. Abnormal store missing derived_state_mode with live_assets > 0 MUST fail closed:
+	t.Run("abnormal_store_missing_derived_state_mode_fails_closed", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		budget, err := resourcebudget.NewWithBackground(20*resourcebudget.MiB, 4*resourcebudget.MiB, 3840*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(root, "ownward.sqlite")
+		db, err := boundedstore.Open(ctx, dbPath, boundedstore.Options{Budget: budget, PauseMaintenance: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PublishAccess(ctx, boundedstore.AccessHeader{System: "sys-abn", Revision: 1, DeletionEpoch: 1}, 0); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		authCtx, err := db.BeginAccess(contract.WithInformationSystem(ctx, "sys-abn"), "", contract.ManagePermission)
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		// Write one asset without embedder so no generation is created.
+		noVecSvc := makeStreaming(db, nil, filepath.Join(root, "scratch"), budget)
+		created, err := noVecSvc.Create(authCtx, contract.CreateInput{Content: "异常库无 derived_state_mode 拒建反例"})
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		_ = db.Close()
+
+		// Explicitly verify store_compat has no derived_state_mode row.
+		rawDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = rawDB.ExecContext(ctx, "DELETE FROM store_compat WHERE key='derived_state_mode'")
+		_ = rawDB.Close()
+
+		db2, err := boundedstore.Open(ctx, dbPath, boundedstore.Options{Budget: budget, PauseMaintenance: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db2.Close()
+		authCtx2, err := db2.BeginAccess(contract.WithInformationSystem(ctx, "sys-abn"), "", contract.ManagePermission)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc2 := makeStreaming(db2, vec, filepath.Join(root, "scratch"), budget)
+		if _, err := svc2.SemanticWorkFor(authCtx2, []string{created.Information.ID}); err == nil || !strings.Contains(err.Error(), "已有资产需通过派生世代构建接入") {
+			t.Fatalf("expected abnormal store missing derived_state_mode to fail closed, got err=%v", err)
+		}
+	})
 }

@@ -402,3 +402,74 @@ func TestUnit3VectorPackDepletionEpochAndExact25PercentBoundary(t *testing.T) {
 		t.Fatalf("expected 255->256 threshold crossing to pack vector_delta to 0, got %d remaining", rem)
 	}
 }
+
+func TestUnit3PackedBlockMemberReclaimAtomicNoErrNoRows(t *testing.T) {
+	ctx := context.Background()
+	s := retrievalStore(t)
+	stopMaintenance(s)
+
+	gen, err := s.InitializeGeneration(ctx, "space-reclaim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"item-1", "item-2", "item-3", "item-4", "item-5"}
+	vecs := make([][]float32, len(ids))
+	for i, id := range ids {
+		putRetrievalAsset(t, s, domain.Information{ID: id, Revision: 1, Content: fmt.Sprintf("packed member content %s", id)})
+		stageAndPublishTestVector(t, ctx, s, gen, "space-reclaim", id, 1, 50+i)
+		vecs[i] = deterministicTestVec(50 + i)
+	}
+	packed, err := s.PackVectors(ctx, "space-reclaim", true)
+	if err != nil || packed != 5 {
+		t.Fatalf("expected 5 packed vectors, got packed=%d err=%v", packed, err)
+	}
+	drainTest(t, s)
+
+	// Replace item-4 with a new organization version (exact scenario of B1 semantic_work -> semantic_submit),
+	// retiring the old packed organization and queueing derived_reclaim('organization', oldOrgID).
+	stageAndPublishTestVector(t, ctx, s, gen, "space-reclaim", "item-4", 1, 999)
+
+	// Step Maintain one batch at a time: on EVERY intermediate step (including right when
+	// derived_reclaim has kind='vector_filter' and BEFORE maintainVectors runs!),
+	// VectorSearch MUST NEVER return sql.ErrNoRows and MUST keep full recall of all 5 active vectors!
+	sawFilterQueued := false
+	for step := 0; step < 64; step++ {
+		more, mErr := s.Maintain(ctx)
+		if mErr != nil {
+			t.Fatalf("Maintain step %d failed: %v", step, mErr)
+		}
+		if countTest(t, s, "SELECT count(*) FROM derived_reclaim WHERE kind='vector_filter'") > 0 {
+			sawFilterQueued = true
+		}
+		// Check invariant: no active vector_block may ever have missing vector_members rows.
+		var badBlocks int
+		if err := s.view(ctx, func(q queryer) error {
+			return q.QueryRowContext(ctx, `SELECT count(*) FROM vector_blocks b
+ WHERE b.state='active' AND (SELECT count(*) FROM vector_members m WHERE m.block=b.id)<>b.members`).Scan(&badBlocks)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if badBlocks != 0 {
+			t.Fatalf("step %d: found %d active vector_blocks with missing member ordinals!", step, badBlocks)
+		}
+		hits, _, vErr := s.VectorSearch(ctx, gen, "space-reclaim", vecs[4], nil, 10)
+		if vErr != nil {
+			t.Fatalf("step %d: VectorSearch failed during staged reclaim: %v", step, vErr)
+		}
+		if len(hits) == 0 || hits[0].ID != "item-5" {
+			t.Fatalf("step %d: expected item-5 top hit during staged reclaim, got %+v", step, hits)
+		}
+		if !more {
+			break
+		}
+	}
+	if !sawFilterQueued {
+		t.Fatal("expected derived_reclaim(kind='vector_filter') to be durably queued during member reclaim")
+	}
+	if countTest(t, s, "SELECT count(*) FROM vector_blocks") != 0 || countTest(t, s, "SELECT count(*) FROM vector_filter_pages") != 0 {
+		t.Fatalf("expected retired block & filter pages cleaned after drain")
+	}
+	if countTest(t, s, "SELECT count(*) FROM vectors") != 5 {
+		t.Fatalf("expected all 5 active exact vectors preserved, got %d", countTest(t, s, "SELECT count(*) FROM vectors"))
+	}
+}

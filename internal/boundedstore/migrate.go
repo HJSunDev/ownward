@@ -4598,6 +4598,9 @@ func drainReclaimInMigrationTx(ctx context.Context, tx *sql.Tx) error {
 		}
 		for _, c := range batch {
 			if c.oid > 0 {
+				if _, err := retireContainingVectorBlocksTx(ctx, tx, c.oid); err != nil {
+					return err
+				}
 				for _, tbl := range []string{"organization_chunks", "graph_links", "graph_units", "graph_names", "graph_explicit", "organization_contexts", "organization_headers", "vector_members", "vector_delta", "vectors", "dependencies"} {
 					if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE organization=?", c.oid); err != nil {
 						return err
@@ -4611,6 +4614,39 @@ func drainReclaimInMigrationTx(ctx context.Context, tx *sql.Tx) error {
 				return err
 			}
 		}
+	}
+	rRows, err := tx.QueryContext(ctx, "SELECT id FROM vector_blocks WHERE state<>'active'")
+	if err != nil {
+		return err
+	}
+	var retiredBlockIDs []int64
+	for rRows.Next() {
+		var bid int64
+		if err := rRows.Scan(&bid); err != nil {
+			rRows.Close()
+			return err
+		}
+		retiredBlockIDs = append(retiredBlockIDs, bid)
+	}
+	if err := rRows.Err(); err != nil {
+		rRows.Close()
+		return err
+	}
+	rRows.Close()
+	for _, bid := range retiredBlockIDs {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM vector_members WHERE block=?", bid); err != nil {
+			return err
+		}
+		loKey, hiKey := filterPageKeyBounds(bid)
+		if _, err := tx.ExecContext(ctx, "DELETE FROM vector_filter_pages WHERE key>=? AND key<?", loKey, hiKey); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM vector_blocks WHERE id=?", bid); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM derived_reclaim WHERE kind IN ('vector_filter','vector_block')"); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind='organization'"); err != nil {
 		return err

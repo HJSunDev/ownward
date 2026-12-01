@@ -432,6 +432,40 @@ func (s *Store) retireOrganization(ctx context.Context, tx *sql.Tx, id int64) er
 	return e
 }
 
+// retireContainingVectorBlocksTx atomically rescues surviving active neighbor vectors
+// into vector_delta, durably queues filter/pack cleanup, and retires any containing
+// active vector_blocks BEFORE vector_members rows for orgID are physically deleted.
+func retireContainingVectorBlocksTx(ctx context.Context, tx *sql.Tx, orgID int64) (bool, error) {
+	if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_filter',CAST(block AS TEXT),'member_retired' FROM vector_members WHERE organization=?", orgID); e != nil {
+		return false, e
+	}
+	if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO vector_delta(organization,space)
+ SELECT v.organization,b.space
+ FROM vector_members target
+ JOIN vector_blocks b ON b.id=target.block AND b.state='active'
+ JOIN vector_members m ON m.block=b.id AND m.organization<>target.organization
+ JOIN vectors v ON v.organization=m.organization
+ JOIN organizations o ON o.id=v.organization AND o.state='active'
+ WHERE target.organization=?
+ AND NOT EXISTS(SELECT 1 FROM vector_members m2 JOIN vector_blocks b2 ON b2.id=m2.block AND b2.id<>b.id AND b2.state='active' WHERE m2.organization=v.organization)`, orgID); e != nil {
+		return false, e
+	}
+	if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO derived_reclaim(kind,id,reason)
+ SELECT 'vector_pack',b.space,'member_retired'
+ FROM vector_members target
+ JOIN vector_blocks b ON b.id=target.block AND b.state='active'
+ WHERE target.organization=?`, orgID); e != nil {
+		return false, e
+	}
+	res, e := tx.ExecContext(ctx, `UPDATE vector_blocks SET state='retired'
+ WHERE id IN (SELECT block FROM vector_members WHERE organization=?) AND state='active'`, orgID)
+	if e != nil {
+		return false, e
+	}
+	n, e := res.RowsAffected()
+	return n > 0, e
+}
+
 func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 	var kind, id string
 	e := tx.QueryRowContext(ctx, "SELECT kind,id FROM derived_reclaim WHERE kind IN ('organization','generation','vector_block') ORDER BY (kind='generation'),kind,id LIMIT 1").Scan(&kind, &id)
@@ -452,9 +486,11 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 			if current {
 				return false, errors.New("回收任务仍引用当前组织结果")
 			}
-			// 块头和筛选页也包含成员信息；删除成员前登记清理，不能依赖占用率阈值。
-			if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_filter',CAST(block AS TEXT),'member_retired' FROM vector_members WHERE organization=?", orgID); e != nil {
-				return false, e
+			// 块头和筛选页也包含成员信息；删除成员前原子救援存活邻居并退役该块，杜绝活动块缺成员序号。
+			if retiredBlocks, rErr := retireContainingVectorBlocksTx(ctx, tx, orgID); rErr != nil {
+				return false, rErr
+			} else if retiredBlocks {
+				s.bumpVectorDepletion()
 			}
 			for _, v := range []struct {
 				table, keys string
