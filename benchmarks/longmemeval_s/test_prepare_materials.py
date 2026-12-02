@@ -174,6 +174,89 @@ class PreparationProtocolTests(unittest.TestCase):
             protocol["reader"]["model"] = "second"
             subject.freeze_preparation_protocol(path, protocol)
 
+    def test_resolve_preparation_execution_supports_default_driver_and_roles_without_explicit_keys(self):
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "client.py"
+            cred = root / "services.json"
+            binary.write_text("# client\n", encoding="utf-8")
+            cred.write_text("{}\n", encoding="utf-8")
+            # execution.example.json shape: omits driver and roles
+            settings = {
+                "community": {
+                    "external_intelligence": {
+                        "binary": str(binary),
+                        "credential_file": str(cred),
+                    }
+                }
+            }
+            fake_roles = {
+                "generator": {"model": "m-gen", "reasoning_effort": "medium"},
+                "quality_admission": {"model": "m-qa", "reasoning_effort": "xhigh"},
+                "semantic": {"model": "m-sem", "reasoning_effort": "medium"},
+                "reader": {"model": "m-read", "reasoning_effort": "medium"},
+                "judge": {"model": "m-judge", "reasoning_effort": "xhigh"},
+            }
+            with mock.patch.object(subject.runtime_config, "role_profile_from_execution", return_value=fake_roles):
+                ext_config, roles, protocol = subject.resolve_preparation_execution(settings, repo)
+            self.assertEqual(subject.runtime_config.CURRENT_DRIVER, ext_config.driver)
+            self.assertEqual(binary.resolve(), ext_config.binary)
+            self.assertEqual("m-sem", protocol["memory"]["semantic_model"])
+            self.assertEqual("medium", protocol["memory"]["semantic_reasoning_effort"])
+            self.assertEqual("m-judge", roles["judge"]["model"])
+
+    def test_preparation_dependencies_bind_protocol_implementation_without_invalidating_on_concurrency(self):
+        repo = Path(__file__).resolve().parents[2]
+        contract_path = repo / "manifests/kernel-candidates/v2/source-ownership/semantic-representation.json"
+        protocol = subject.product.load_json(repo / "benchmarks/longmemeval_s/protocol.json")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ownward_bin = root / "ownward.exe"
+            ownward_bin.write_bytes(b"bin")
+            embedding = root / "embedding"
+            embedding.mkdir()
+            (embedding / "model.gguf").write_bytes(b"model")
+            client_bin = root / "lightweight.py"
+            client_bin.write_text("# entry\n", encoding="utf-8")
+            cred = root / "services.json"
+            cred.write_text("{}\n", encoding="utf-8")
+            ext_config = subject.runtime_config.RuntimeConfiguration(
+                driver="lightweight-api/v1", binary=client_bin, credential_file=cred,
+            )
+            with (
+                mock.patch.object(subject.runtime_config, "preparation_uses_entry_identity", return_value=True),
+                mock.patch.object(subject.runtime_config, "adapter_implementation_sha256", return_value="1" * 64),
+            ):
+                dep_a = subject.build_preparation_dependencies(
+                    dataset_hash="d" * 64, ownward_binary=ownward_bin, embedding=embedding,
+                    contract_path=contract_path, protocol=protocol, ext_config=ext_config,
+                    external_slots=8, worker_processes=1,
+                )
+                dep_b = subject.build_preparation_dependencies(
+                    dataset_hash="d" * 64, ownward_binary=ownward_bin, embedding=embedding,
+                    contract_path=contract_path, protocol=protocol, ext_config=ext_config,
+                    external_slots=16, worker_processes=1,
+                )
+            # Pure concurrency change preserves material reuse when preparation_uses_entry_identity is True
+            self.assertEqual(dep_a, dep_b)
+            self.assertEqual("1" * 64, dep_a["transport_implementation"])
+            self.assertNotIn("external_runtime", dep_a)
+
+            # Protocol layer (streaming_protocols.py) change invalidates dependencies even with unchanged entry file
+            with (
+                mock.patch.object(subject.runtime_config, "preparation_uses_entry_identity", return_value=True),
+                mock.patch.object(subject.runtime_config, "adapter_implementation_sha256", return_value="2" * 64),
+            ):
+                dep_c = subject.build_preparation_dependencies(
+                    dataset_hash="d" * 64, ownward_binary=ownward_bin, embedding=embedding,
+                    contract_path=contract_path, protocol=protocol, ext_config=ext_config,
+                    external_slots=8, worker_processes=1,
+                )
+            self.assertNotEqual(subject.product.canonical_sha256(dep_a), subject.product.canonical_sha256(dep_c))
+            self.assertEqual(dep_a["transport_driver"], dep_c["transport_driver"])
+            self.assertNotEqual(dep_a["transport_implementation"], dep_c["transport_implementation"])
+
 
 if __name__ == "__main__":
     unittest.main()

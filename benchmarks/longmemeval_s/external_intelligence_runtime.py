@@ -170,9 +170,23 @@ def implementation_files(driver: str) -> tuple[Path, ...]:
     return tuple(_adapter(driver).identity_files())
 
 
+def adapter_implementation_sha256(driver: str) -> str:
+    """Return the selected external adapter's full semantic/protocol implementation SHA-256."""
+    return str(_adapter(driver).implementation_sha256())
+
+
 def preparation_uses_entry_identity(driver: str) -> bool:
     """Keep an installed adapter's existing material-identity convention."""
     return bool(getattr(_adapter(driver), "PREPARATION_ENTRY_IDENTITY", False))
+
+
+def driver_is_in_process(driver: str | None = None) -> bool:
+    """Return True when the configured external-intelligence driver runs in-process without worker subprocesses."""
+    target = driver or CURRENT_DRIVER
+    try:
+        return bool(getattr(_adapter(target), "IN_PROCESS", False))
+    except ExternalIntelligenceError:
+        return False
 
 
 def validate_configuration(configuration: RuntimeConfiguration) -> None:

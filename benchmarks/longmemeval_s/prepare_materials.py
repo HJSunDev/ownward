@@ -13,11 +13,70 @@ import sys
 import time
 
 import run as product
+import external_intelligence_runtime as runtime_config
 
 
 SEED = "ownward-longmemeval-s-stratified-100-v1-20260914"
 QUESTION_WORKERS = 6
 EXTERNAL_SLOTS = 8
+
+
+def resolve_preparation_execution(settings: dict, repo: Path):
+    """Resolve external-intelligence config, role profile, and protocol using the shared execution parser."""
+    community = settings.get("community")
+    product.require(isinstance(community, dict), "execution config is missing the community section")
+    try:
+        ext_config = runtime_config.configuration_from_execution(community)
+        roles = runtime_config.role_profile_from_execution(community)
+    except product.ExternalIntelligenceError as error:
+        raise product.AdapterError(str(error)) from error
+    for role in ("semantic", "reader", "judge"):
+        product.require(role in roles, f"external-intelligence {role} role configuration is missing")
+    protocol = product.apply_external_intelligence_roles(
+        product.load_json(repo / "benchmarks/longmemeval_s/protocol.json"),
+        {k: roles[k] for k in ("semantic", "reader", "judge")},
+    )
+    product.require(
+        bool(str(protocol["memory"].get("semantic_model", "")).strip())
+        and bool(str(protocol["memory"].get("semantic_reasoning_effort", "")).strip()),
+        "semantic role configuration is missing",
+    )
+    return ext_config, roles, protocol
+
+
+def build_preparation_dependencies(
+    *,
+    dataset_hash: str,
+    ownward_binary: Path,
+    embedding: Path,
+    contract_path: Path,
+    protocol: dict,
+    ext_config: runtime_config.RuntimeConfiguration,
+    external_slots: int,
+    worker_processes: int,
+) -> dict:
+    """Build preparation material dependencies, binding semantic/protocol implementation digests without leaking pure scheduling."""
+    dependencies = {
+        "dataset_sha256": dataset_hash,
+        "binary_sha256": product.sha256(ownward_binary),
+        "embedding_files": hash_tree(embedding),
+        "memory": protocol["memory"],
+        "representation": product.load_json(contract_path),
+        "organization_contract": product.semantic_representation.organization_contract(),
+        "source_import": hashlib.sha256(inspect.getsource(source_only).encode()).hexdigest(),
+        "preparation_implementation": product.semantic_implementation_identity(),
+        "transport_driver": product.sha256(ext_config.binary),
+        "transport_implementation": runtime_config.adapter_implementation_sha256(ext_config.driver),
+    }
+    if not runtime_config.preparation_uses_entry_identity(ext_config.driver):
+        dependencies["external_runtime"] = product.current_runtime_identity(
+            driver=ext_config.driver,
+            binary=ext_config.binary,
+            credential_file=ext_config.credential_file,
+            max_active=external_slots,
+            worker_processes=worker_processes,
+        )
+    return dependencies
 
 
 def failure_scope(error):
@@ -133,6 +192,8 @@ def main():
     parser.add_argument("--selection-only", action="store_true")
     parser.add_argument("--rebuild-changed", action="store_true",
                         help="prepare a new state after reviewing changed ingestion dependencies")
+    parser.add_argument("--question-workers", type=int, default=QUESTION_WORKERS)
+    parser.add_argument("--external-slots", type=int)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     environment = args.environment_root.resolve()
@@ -153,31 +214,31 @@ def main():
     if args.selection_only:
         return
     settings = product.load_json(args.execution_config)
-    external = settings["community"]["external_intelligence"]
-    protocol = product.apply_external_intelligence_roles(product.load_json(repo / "benchmarks/longmemeval_s/protocol.json"),
-        {k: external["roles"][k] for k in ("semantic", "reader", "judge")})
-    assert protocol["memory"]["semantic_model"] == "qwen3.8-flash"
-    assert protocol["memory"]["semantic_reasoning_effort"] == "medium"
+    ext_config, _roles, protocol = resolve_preparation_execution(settings, repo)
+    in_process_driver = product.driver_is_in_process(ext_config.driver)
+    requested_slots = args.external_slots if args.external_slots is not None else (16 if in_process_driver else EXTERNAL_SLOTS)
+    host_budget = product.plan_host_execution_budget(
+        requested_local_workers=args.question_workers,
+        requested_external_max_active=requested_slots,
+        in_process_external=in_process_driver,
+    )
+    local_workers = host_budget.local_workers
+    planned_slots = host_budget.external_max_active
+    worker_processes = 1 if in_process_driver else planned_slots
     contract_path = repo / "manifests/kernel-candidates/v2/source-ownership/semantic-representation.json"
     contract = product.semantic_representation.load_contract(contract_path)
     embedding = Path(settings["candidate"]["embedding_bundle_dir"])
-    driver = Path(external["binary"]).resolve()
     # The preparation identity excludes the sample, task question, Reader and Judge.
-    dependencies = {
-        "dataset_sha256": dataset_hash, "binary_sha256": product.sha256(args.binary),
-        "embedding_files": hash_tree(embedding), "memory": protocol["memory"],
-        "representation": product.load_json(contract_path),
-        "organization_contract": product.semantic_representation.organization_contract(),
-        "source_import": hashlib.sha256(inspect.getsource(source_only).encode()).hexdigest(),
-        "preparation_implementation": product.semantic_implementation_identity(),
-        "transport_driver": product.sha256(driver),
-    }
-    from external_intelligence_runtime import preparation_uses_entry_identity
-    if not preparation_uses_entry_identity(external["driver"]):
-        dependencies["external_runtime"] = product.current_runtime_identity(
-            driver=external["driver"], binary=driver,
-            credential_file=Path(external["credential_file"]), max_active=EXTERNAL_SLOTS,
-            worker_processes=EXTERNAL_SLOTS)
+    dependencies = build_preparation_dependencies(
+        dataset_hash=dataset_hash,
+        ownward_binary=args.binary,
+        embedding=embedding,
+        contract_path=contract_path,
+        protocol=protocol,
+        ext_config=ext_config,
+        external_slots=planned_slots,
+        worker_processes=worker_processes,
+    )
     dependency_id = product.canonical_sha256(dependencies)
     check_preparation_dependencies(materials / "states", dependencies,
                                    rebuild_changed=args.rebuild_changed)
@@ -186,13 +247,6 @@ def main():
     freeze_preparation_protocol(state / "protocol.json", protocol)
     receipt_root = materials / "preparation-runs" / time.strftime("%Y%m%d-%H%M%S")
     receipt_root.mkdir(parents=True)
-    product.write_json(receipt_root / "identity.json", {
-        "selection": selected_path.relative_to(materials).as_posix(), "dependency_id": dependency_id,
-        "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip(),
-        "runner_sha256": product.sha256(Path(__file__)), "formal_entry_sha256": product.sha256(Path(product.__file__)),
-        "mode": "prepare_only", "question_workers": QUESTION_WORKERS, "external_slots": EXTERNAL_SLOTS,
-        "reader_calls": 0, "judge_calls": 0,
-    })
     pending = []
     rows = []
     for item in selected["questions"]:
@@ -211,10 +265,29 @@ def main():
     started = time.monotonic()
     import os
     product.write_json(receipt_root / "process.json", {"pid": os.getpid(), "state": "running", "started": time.time()})
-    with product.ExternalIntelligenceScheduler(EXTERNAL_SLOTS) as scheduler:
-        with product.open_external_intelligence_runtime(driver=external["driver"], binary=driver,
-                credential_file=Path(external["credential_file"]), max_active=EXTERNAL_SLOTS, worker_processes=EXTERNAL_SLOTS,
-                runtime_parent=receipt_root / ".runtime") as transport:
+    with product.open_external_intelligence_runtime(driver=ext_config.driver, binary=ext_config.binary,
+            credential_file=ext_config.credential_file, max_active=planned_slots, worker_processes=worker_processes,
+            runtime_parent=receipt_root / ".runtime") as transport:
+        live_diag = transport.diagnostics() if hasattr(transport, "diagnostics") else {}
+        live_diag = live_diag if isinstance(live_diag, dict) else {}
+        external_slots = int(
+            live_diag.get("effective_max_active", planned_slots)
+            if live_diag.get("effective_max_active") is not None
+            else planned_slots
+        )
+        product.write_json(receipt_root / "identity.json", {
+            "selection": selected_path.relative_to(materials).as_posix(), "dependency_id": dependency_id,
+            "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip(),
+            "runner_sha256": product.sha256(Path(__file__)), "formal_entry_sha256": product.sha256(Path(product.__file__)),
+            "mode": "prepare_only", "question_workers": local_workers,
+            "external_slots": external_slots,
+            "requested_external_slots": requested_slots,
+            "configured_external_slots": live_diag.get("configured_max_active"),
+            "effective_external_slots": external_slots,
+            "host_resource_budget": host_budget.as_dict(),
+            "reader_calls": 0, "judge_calls": 0,
+        })
+        with product.ExternalIntelligenceScheduler(external_slots) as scheduler:
             def one(item):
                 qid = item["question_id"]
                 product.write_json(receipt_root / (qid + ".json"), {"state": "running", **item, "started": time.time()})
@@ -226,7 +299,8 @@ def main():
                 try:
                     value = product.process_question(q, state, dependency_id, args.binary, embedding,
                         protocol, environment / "unused-evaluator", lambda: product.ExternalIntelligenceCapability(transport, contract),
-                        scheduler, prepare_only=True, runtime_workers=min(QUESTION_WORKERS, len(pending)))
+                        scheduler, prepare_only=True, runtime_workers=min(local_workers, max(1, len(pending))),
+                        per_runtime_gomaxprocs=host_budget.per_runtime_gomaxprocs)
                     root = state / "questions" / qid
                     assert not any((root / name).exists() for name in ("reader", "judge", "answer.json", "result.json"))
                     checkpoint = product.load_json(root / "checkpoint.json")
@@ -248,7 +322,8 @@ def main():
                 print(json.dumps({"event": "finished", **row}, ensure_ascii=False), flush=True)
                 return row
             stop_reason = prepare_pending(pending, one, rows,
-                lambda value: product.write_json(receipt_root / "progress.json", value))
+                lambda value: product.write_json(receipt_root / "progress.json", value),
+                workers=local_workers)
     failed = any(not row["prepared"] for row in rows)
     summary = {"prepared": sum(r["prepared"] for r in rows), "failed": sum(not r["prepared"] for r in rows),
                "selected": 100, "elapsed_seconds": time.monotonic() - started,

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Protocol
@@ -24,6 +28,11 @@ class ExternalIntelligenceError(RuntimeError):
 
 
 class ExternalIntelligenceTimeout(ExternalIntelligenceError):
+    pass
+
+
+class HostResourceHeadroomError(ExternalIntelligenceError):
+    """Raised when host/container CPU or physical memory cannot safely fit requested work with headroom."""
     pass
 
 
@@ -385,7 +394,9 @@ def _load_json(path: Path) -> Any:
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
     temporary.replace(path)
 
 
@@ -688,3 +699,290 @@ class BoundedScheduler:
 
     def __exit__(self, *_args: object) -> None:
         self._pool.shutdown(wait=True, cancel_futures=False)
+
+
+@dataclass(frozen=True)
+class HostResources:
+    logical_cpus: int
+    total_memory_mib: int
+    available_memory_mib: int
+
+
+@dataclass(frozen=True)
+class HostExecutionBudget:
+    logical_cpus: int
+    reserved_cpus: int
+    usable_cpus: int
+    total_memory_mib: int
+    available_memory_mib: int
+    reserved_memory_mib: int
+    usable_memory_mib: int
+    local_workers: int
+    per_runtime_gomaxprocs: int
+    external_max_active: int
+    in_process_external: bool
+    memory_throttled: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "logical_cpus": self.logical_cpus,
+            "reserved_cpus": self.reserved_cpus,
+            "usable_cpus": self.usable_cpus,
+            "total_memory_mib": self.total_memory_mib,
+            "available_memory_mib": self.available_memory_mib,
+            "reserved_memory_mib": self.reserved_memory_mib,
+            "usable_memory_mib": self.usable_memory_mib,
+            "local_workers": self.local_workers,
+            "per_runtime_gomaxprocs": self.per_runtime_gomaxprocs,
+            "external_max_active": self.external_max_active,
+            "in_process_external": self.in_process_external,
+            "memory_throttled": self.memory_throttled,
+        }
+
+
+def _host_logical_cpus(
+    *,
+    cpu_count_reader: Callable[[], int | None] | None = None,
+    affinity_reader: Callable[[], set[int]] | None = None,
+) -> int:
+    reader = cpu_count_reader or getattr(os, "process_cpu_count", os.cpu_count)
+    cpu_count = max(1, int(reader() or 1))
+    if affinity_reader is not None:
+        try:
+            cpu_count = min(cpu_count, max(1, len(affinity_reader())))
+        except OSError:
+            pass
+    elif hasattr(os, "sched_getaffinity"):
+        try:
+            cpu_count = min(cpu_count, max(1, len(os.sched_getaffinity(0))))
+        except OSError:
+            pass
+    return max(1, cpu_count)
+
+
+def _host_memory_mib(
+    *,
+    os_name: str | None = None,
+    meminfo_path: Path = Path("/proc/meminfo"),
+    sysconf_reader: Callable[[str], int] | None = None,
+) -> tuple[int, int]:
+    platform_name = os.name if os_name is None else os_name
+    if platform_name == "nt":
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_ulong),
+                ("memory_load", ctypes.c_ulong),
+                ("total_physical", ctypes.c_ulonglong),
+                ("available_physical", ctypes.c_ulonglong),
+                ("total_page_file", ctypes.c_ulonglong),
+                ("available_page_file", ctypes.c_ulonglong),
+                ("total_virtual", ctypes.c_ulonglong),
+                ("available_virtual", ctypes.c_ulonglong),
+                ("available_extended_virtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoryStatusEx()
+        status.length = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            mib = 1024 * 1024
+            return max(1, int(status.total_physical // mib)), max(0, int(status.available_physical // mib))
+        raise HostResourceHeadroomError("unable to probe Windows physical memory via GlobalMemoryStatusEx")
+
+    if meminfo_path.is_file():
+        values: dict[str, int] = {}
+        try:
+            for line in meminfo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":") and parts[1].isdigit():
+                    values[parts[0][:-1]] = int(parts[1])
+        except OSError as error:
+            raise HostResourceHeadroomError(f"unable to read {meminfo_path}: {error}") from error
+        if "MemTotal" not in values:
+            raise HostResourceHeadroomError(f"{meminfo_path} does not report MemTotal")
+        if "MemAvailable" in values:
+            avail_kb = values["MemAvailable"]
+        elif "MemFree" in values:
+            avail_kb = values["MemFree"] + values.get("Buffers", 0) + values.get("Cached", 0)
+        else:
+            raise HostResourceHeadroomError(f"{meminfo_path} does not report MemAvailable or MemFree")
+        total_mib = max(1, values["MemTotal"] // 1024)
+        avail_mib = max(0, min(total_mib, avail_kb // 1024))
+        return total_mib, avail_mib
+
+    read_sysconf = sysconf_reader or getattr(os, "sysconf", None)
+    if callable(read_sysconf):
+        try:
+            page_size = read_sysconf("SC_PAGE_SIZE")
+            total_pages = read_sysconf("SC_PHYS_PAGES")
+            avail_pages = read_sysconf("SC_AVPHYS_PAGES")
+            if page_size > 0 and total_pages > 0 and avail_pages >= 0:
+                mib = 1024 * 1024
+                return max(1, int((page_size * total_pages) // mib)), max(0, int((page_size * avail_pages) // mib))
+        except (AttributeError, ValueError, OSError):
+            pass
+
+    raise HostResourceHeadroomError("unable to determine available host physical memory; refusing to guess capacity")
+
+
+def probe_host_resources() -> HostResources:
+    total_mib, avail_mib = _host_memory_mib()
+    return HostResources(
+        logical_cpus=_host_logical_cpus(),
+        total_memory_mib=total_mib,
+        available_memory_mib=avail_mib,
+    )
+
+
+def usable_cpu_budget(logical_cpus: int) -> tuple[int, int]:
+    """Reserve CPU headroom for the OS and foreground work: returns (usable_cpus, reserved_cpus)."""
+    cpus = max(1, int(logical_cpus))
+    if cpus >= 4:
+        reserved = max(2, math.ceil(cpus * 0.25))
+    elif cpus >= 2:
+        reserved = 1
+    else:
+        reserved = 0
+    return max(1, cpus - reserved), reserved
+
+
+def _compute_host_execution_budget(
+    *,
+    res: HostResources,
+    requested_local_workers: int,
+    requested_external_max_active: int,
+    in_process_external: bool,
+    per_runtime_memory_mib: int,
+    per_in_process_turn_mib: int,
+    per_process_worker_memory_mib: int,
+    explicit_gomaxprocs: int | None,
+    require_exact_concurrency: bool,
+) -> HostExecutionBudget:
+    if res.logical_cpus < 1 or res.total_memory_mib < 1 or res.available_memory_mib < 0:
+        raise HostResourceHeadroomError("probed host resource metrics are invalid")
+    usable_cpus, reserved_cpus = usable_cpu_budget(res.logical_cpus)
+    reserved_memory_mib = min(
+        max(2048, int(res.total_memory_mib * 0.20)),
+        max(1, int(res.total_memory_mib * 0.50)),
+    )
+    usable_memory_mib = max(0, res.available_memory_mib - reserved_memory_mib)
+    per_runtime_mib = max(1, int(per_runtime_memory_mib))
+    unit_ext_mib = max(1, int(per_in_process_turn_mib if in_process_external else per_process_worker_memory_mib))
+
+    if require_exact_concurrency:
+        required_memory_mib = (
+            requested_local_workers * per_runtime_mib
+            + requested_external_max_active * unit_ext_mib
+        )
+        if usable_cpus < requested_local_workers or usable_memory_mib < required_memory_mib:
+            raise HostResourceHeadroomError(
+                f"insufficient host headroom for frozen concurrency: need {requested_local_workers} usable CPUs "
+                f"(have {usable_cpus}/{res.logical_cpus}, reserved {reserved_cpus}) and {required_memory_mib} MiB "
+                f"usable RAM above {reserved_memory_mib} MiB reserve (have {usable_memory_mib} MiB from "
+                f"{res.available_memory_mib}/{res.total_memory_mib} MiB available)"
+            )
+        local_workers = requested_local_workers
+        external_max_active = requested_external_max_active
+        memory_throttled = False
+    else:
+        first_ext_mib = unit_ext_mib if requested_external_max_active > 0 else 0
+        minimum_usable_mib = per_runtime_mib + first_ext_mib
+        if usable_memory_mib < minimum_usable_mib:
+            raise HostResourceHeadroomError(
+                f"insufficient host memory headroom for minimum work unit: need {minimum_usable_mib} MiB usable RAM "
+                f"above {reserved_memory_mib} MiB reserve (have {usable_memory_mib} MiB from "
+                f"{res.available_memory_mib}/{res.total_memory_mib} MiB available)"
+            )
+        max_local_by_mem = (usable_memory_mib - first_ext_mib) // per_runtime_mib
+        cpu_capped_local = min(requested_local_workers, usable_cpus)
+        local_workers = min(cpu_capped_local, max_local_by_mem)
+        remaining_mem_after_local = usable_memory_mib - local_workers * per_runtime_mib
+        if requested_external_max_active == 0:
+            external_max_active = 0
+        else:
+            raw_ext_slots = remaining_mem_after_local // unit_ext_mib
+            max_ext_by_mem = min(64, raw_ext_slots) if in_process_external else raw_ext_slots
+            external_max_active = min(requested_external_max_active, max_ext_by_mem)
+        memory_throttled = (local_workers < cpu_capped_local) or (external_max_active < requested_external_max_active)
+
+    per_runtime_gomaxprocs = max(1, min(4, usable_cpus // local_workers))
+    if explicit_gomaxprocs is not None and explicit_gomaxprocs > 0:
+        per_runtime_gomaxprocs = min(per_runtime_gomaxprocs, explicit_gomaxprocs)
+
+    return HostExecutionBudget(
+        logical_cpus=res.logical_cpus,
+        reserved_cpus=reserved_cpus,
+        usable_cpus=usable_cpus,
+        total_memory_mib=res.total_memory_mib,
+        available_memory_mib=res.available_memory_mib,
+        reserved_memory_mib=reserved_memory_mib,
+        usable_memory_mib=usable_memory_mib,
+        local_workers=local_workers,
+        per_runtime_gomaxprocs=per_runtime_gomaxprocs,
+        external_max_active=external_max_active,
+        in_process_external=in_process_external,
+        memory_throttled=memory_throttled,
+    )
+
+
+def plan_host_execution_budget(
+    *,
+    requested_local_workers: int,
+    requested_external_max_active: int,
+    in_process_external: bool,
+    resources: HostResources | None = None,
+    per_runtime_memory_mib: int = 260,
+    per_in_process_turn_mib: int = 4,
+    per_process_worker_memory_mib: int = 160,
+    explicit_gomaxprocs: int | None = None,
+    require_exact_concurrency: bool = False,
+    wait_seconds: float = 0.0,
+    poll_interval_seconds: float = 0.5,
+    probe_fn: Callable[[], HostResources] | None = None,
+) -> HostExecutionBudget:
+    """Compute launch-time headroom-safe local runtime concurrency, GOMAXPROCS, and cloud API concurrency.
+
+    Fails closed with HostResourceHeadroomError whenever host/container capacity cannot admit
+    either the minimum work unit (adaptive mode) or the exact frozen workload (require_exact_concurrency=True).
+    """
+    if requested_local_workers < 1:
+        raise ExternalIntelligenceError("requested local worker concurrency must be positive")
+    if requested_external_max_active < 0:
+        raise ExternalIntelligenceError("requested external concurrency must be non-negative")
+    if wait_seconds < 0:
+        raise ExternalIntelligenceError("wait_seconds must be non-negative")
+
+    if resources is not None:
+        return _compute_host_execution_budget(
+            res=resources,
+            requested_local_workers=requested_local_workers,
+            requested_external_max_active=requested_external_max_active,
+            in_process_external=in_process_external,
+            per_runtime_memory_mib=per_runtime_memory_mib,
+            per_in_process_turn_mib=per_in_process_turn_mib,
+            per_process_worker_memory_mib=per_process_worker_memory_mib,
+            explicit_gomaxprocs=explicit_gomaxprocs,
+            require_exact_concurrency=require_exact_concurrency,
+        )
+
+    probe = probe_fn or probe_host_resources
+    deadline = time.monotonic() + float(wait_seconds)
+    interval = max(0.01, float(poll_interval_seconds))
+    while True:
+        try:
+            res = probe()
+            return _compute_host_execution_budget(
+                res=res,
+                requested_local_workers=requested_local_workers,
+                requested_external_max_active=requested_external_max_active,
+                in_process_external=in_process_external,
+                per_runtime_memory_mib=per_runtime_memory_mib,
+                per_in_process_turn_mib=per_in_process_turn_mib,
+                per_process_worker_memory_mib=per_process_worker_memory_mib,
+                explicit_gomaxprocs=explicit_gomaxprocs,
+                require_exact_concurrency=require_exact_concurrency,
+            )
+        except HostResourceHeadroomError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(interval, remaining))

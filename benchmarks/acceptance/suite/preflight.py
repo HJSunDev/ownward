@@ -169,11 +169,13 @@ def _validate_runtime_evidence(
 ) -> None:
     _require(transport.get("external_intelligence_driver") == selection["driver"], "代表校准使用了另一外部智能实现")
     if selection["worker_isolation"] == "request-local-context":
+        effective = transport.get("effective_max_active")
         _require(
             transport.get("server_processes") == 0 and transport.get("process_starts") == 0
             and 0 < int(transport.get("max_active", 0)) <= limit
+            and (effective is None or int(effective) == limit)
             and transport.get("active_turns") == 0,
-            "代表校准未使用有界且已收口的进程内请求",
+            "代表校准未使用有界且与冻结并发一致的进程内请求",
         )
         contexts = [item.get("session_id") for item in completed_attempts]
     else:
@@ -197,6 +199,26 @@ def _validate_runtime_evidence(
         and len(set(contexts)) == expected_calls,
         "代表校准未为每个请求使用独立上下文",
     )
+
+
+def _validate_calibration_concurrency(
+    output: Path, expected_workers: int, expected_external_limit: int,
+) -> dict[str, Any]:
+    concurrency_path = output / "question-concurrency.json"
+    _require(concurrency_path.is_file(), "代表校准缺少实际并发记录 question-concurrency.json")
+    concurrency = binding.load_json(concurrency_path)
+    _require(
+        concurrency.get("require_exact_concurrency") is True,
+        "代表校准并发记录不是精确并发（含自适应降档），禁止按冻结并发外推",
+    )
+    actual_workers = int(concurrency.get("max_workers", 0))
+    actual_external = int(concurrency.get("effective_external_max_active", concurrency.get("external_max_active", 0)))
+    _require(
+        actual_workers == expected_workers and actual_external == expected_external_limit,
+        f"代表校准实际并发 ({actual_workers} 本地 / {actual_external} 外部) 与正式冻结并发 "
+        f"({expected_workers} 本地 / {expected_external_limit} 外部) 不一致，禁止按冻结并发外推",
+    )
+    return concurrency
 
 
 def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir: Path) -> dict[str, Any]:
@@ -238,6 +260,17 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
     _require(check.returncode == 0, f"LongMemEval-S 离线环境检查失败: {check.stderr[-2000:]}")
     protocol = binding.load_json(protocol_path)
     external_selection = external_intelligence_runtime.selected_implementation(external_configuration.driver)
+    frozen_workers = int(protocol["execution"]["max_workers"])
+    frozen_external_limit = int(protocol["execution"]["codex_max_active"])
+    try:
+        external_intelligence.plan_host_execution_budget(
+            requested_local_workers=frozen_workers,
+            requested_external_max_active=frozen_external_limit,
+            in_process_external=external_intelligence_runtime.driver_is_in_process(external_configuration.driver),
+            require_exact_concurrency=True,
+        )
+    except external_intelligence.ExternalIntelligenceError as error:
+        raise PreflightError(str(error)) from error
     official_questions = json.loads(data.read_text(encoding="utf-8"))
     _require(isinstance(official_questions, list), "LongMemEval-S 固定数据不是问题数组")
     expected_batches = int(protocol["execution"]["calibration_semantic_batches_per_question"])
@@ -337,6 +370,9 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
         "--external-intelligence-roles-json", json.dumps({
             name: external_roles[name] for name in ("semantic", "reader", "judge")
         }, sort_keys=True, separators=(",", ":")),
+        "--question-workers", str(frozen_workers),
+        "--external-max-active", str(frozen_external_limit),
+        "--require-exact-concurrency",
         "--environment-sha256", binding.sha256(manifest_path), "--input-manifest-sha256", binding.sha256(data),
         "--tool-sha256", community_tool_sha256,
         *representation_arguments,
@@ -435,6 +471,7 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
     ) / len(questions)
     workers = int(protocol["execution"]["max_workers"])
     external_intelligence_limit = int(protocol["execution"]["codex_max_active"])
+    _validate_calibration_concurrency(output, workers, external_intelligence_limit)
     question_count = int(protocol["official"]["question_count"])
     projected_semantic_requests = int(dry_plan["semantic_work_batches"])
     projection = _community_cost_projection(

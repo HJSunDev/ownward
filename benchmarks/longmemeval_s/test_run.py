@@ -18,14 +18,17 @@ import run as adapter
 
 
 class KernelRuntimeResourceTests(unittest.TestCase):
-    def test_parallel_hosts_share_the_available_cpu_budget(self):
+    def test_parallel_hosts_share_the_available_cpu_budget_with_host_headroom(self):
         with mock.patch.object(adapter.os, "process_cpu_count", return_value=12, create=True), \
                 mock.patch.object(adapter.os, "sched_getaffinity", return_value=set(range(12)), create=True), \
                 mock.patch.dict(adapter.os.environ, {}, clear=True):
             single = adapter.kernel_runtime_environment(Path("bundle"))
+            four = adapter.kernel_runtime_environment(Path("bundle"), 4)
             parallel = adapter.kernel_runtime_environment(Path("bundle"), 6)
-        self.assertEqual(single["GOMAXPROCS"], "12")
-        self.assertEqual(parallel["GOMAXPROCS"], "2")
+        # 12 logical cores -> 3 reserved for host headroom, 9 usable; llama.go caps single runtime at 4 threads.
+        self.assertEqual(single["GOMAXPROCS"], "4")
+        self.assertEqual(four["GOMAXPROCS"], "2")
+        self.assertEqual(parallel["GOMAXPROCS"], "1")
         self.assertEqual(single["OWNWARD_EMBEDDING_BUNDLE_DIR"], parallel["OWNWARD_EMBEDDING_BUNDLE_DIR"])
 
     def test_runtime_budget_does_not_exceed_an_existing_limit(self):
@@ -33,11 +36,204 @@ class KernelRuntimeResourceTests(unittest.TestCase):
                 mock.patch.object(adapter.os, "sched_getaffinity", return_value=set(range(12)), create=True), \
                 mock.patch.dict(adapter.os.environ, {"GOMAXPROCS": "2"}):
             self.assertEqual(adapter.kernel_runtime_environment(Path("bundle"))["GOMAXPROCS"], "2")
-            self.assertEqual(adapter.kernel_runtime_environment(Path("bundle"), 6)["GOMAXPROCS"], "2")
+            self.assertEqual(adapter.kernel_runtime_environment(Path("bundle"), 4)["GOMAXPROCS"], "2")
+            self.assertEqual(adapter.kernel_runtime_environment(Path("bundle"), 6)["GOMAXPROCS"], "1")
         with mock.patch.object(adapter.os, "process_cpu_count", return_value=None, create=True), \
                 mock.patch.dict(adapter.os.environ, {}, clear=True):
             self.assertEqual(adapter.kernel_runtime_environment(Path("bundle"), 6)["GOMAXPROCS"], "1")
 
+    def test_non_formal_execute_decouples_in_process_cloud_slots_and_throttles_local_workers_on_low_ram(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            protocol = adapter.load_json(Path(adapter.__file__).with_name("protocol.json"))
+            protocol_path = root / "protocol.json"
+            adapter.write_json(protocol_path, protocol)
+            for name in ("binary", "dataset", "evaluator"):
+                (root / name).write_text("fixture", encoding="utf-8")
+            observed = {}
+            tight_budget = adapter.plan_host_execution_budget(
+                requested_local_workers=4,
+                requested_external_max_active=16,
+                in_process_external=True,
+                resources=adapter.plan_host_execution_budget.__globals__["HostResources"](
+                    logical_cpus=12, total_memory_mib=16214, available_memory_mib=3600,
+                ),
+            )
+
+            def process(question, output_dir, *_args, runtime_workers=1, per_runtime_gomaxprocs=None):
+                observed["runtime_workers"] = runtime_workers
+                observed["per_runtime_gomaxprocs"] = per_runtime_gomaxprocs
+                value = {"question_id": question["question_id"], "complete": True, "autoeval_label": {"label": True}}
+                adapter.write_json(output_dir / "questions" / question["question_id"] / "result.json", value)
+                return value
+
+            def open_rt(**kwargs):
+                observed["open_kwargs"] = kwargs
+                return mock.MagicMock()
+
+            for name, value in {
+                "validate_environment": {"value": {"layout": {"runs": str(root)}}, "evaluator": root / "evaluator"},
+                "validate_protocol": None,
+                "validate_dataset": [{"question_id": "q1"}],
+                "current_runtime_identity": {"provider": "fixture"},
+                "stage_dependency_identities": {k: "fixture" for k in ("semantic", "retrieval", "reader", "judge", "diagnostic")},
+                "driver_is_in_process": True,
+                "plan_host_execution_budget": tight_budget,
+            }.items():
+                stack.enter_context(mock.patch.object(adapter, name, return_value=value))
+            stack.enter_context(mock.patch.object(adapter, "process_question", side_effect=process))
+            stack.enter_context(mock.patch.object(adapter, "open_external_intelligence_runtime", side_effect=open_rt))
+            adapter.execute(
+                environment_manifest=root / "environment.json", protocol_path=protocol_path,
+                dataset_path=root / "dataset", output_dir=root / "run", binary=root / "binary", embedding=root,
+                external_intelligence_driver=adapter.CURRENT_DRIVER, external_intelligence_binary=root / "binary",
+                external_intelligence_credential_file=root / "unused", candidate="fixture",
+                environment_sha256="fixture", input_manifest_sha256="fixture", tool_sha256="fixture",
+                formal=False, resume=False, question_ids=["q1"],
+            )
+            self.assertEqual(1, observed["runtime_workers"])
+            self.assertEqual(16, observed["open_kwargs"]["max_active"])
+            self.assertEqual(1, observed["open_kwargs"]["worker_processes"])
+            saved = adapter.load_json(root / "run/question-concurrency.json")
+            self.assertEqual(1, saved["max_workers"])
+            self.assertEqual(16, saved["external_max_active"])
+            self.assertEqual(16, saved["requested_external_max_active"])
+            self.assertEqual(16, saved["effective_external_max_active"])
+            self.assertEqual(3, saved["host_resource_budget"]["reserved_cpus"])
+
+    def test_formal_execute_fails_closed_when_host_cannot_fit_frozen_concurrency(self):
+        host_cls = adapter.plan_host_execution_budget.__globals__["HostResources"]
+        for label, tight in (
+            ("low_ram", host_cls(logical_cpus=12, total_memory_mib=16384, available_memory_mib=2000)),
+            ("low_cpu", host_cls(logical_cpus=4, total_memory_mib=16384, available_memory_mib=10000)),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                root = Path(directory)
+                protocol = adapter.load_json(Path(adapter.__file__).with_name("protocol.json"))
+                protocol_path = root / "protocol.json"
+                adapter.write_json(protocol_path, protocol)
+                for name in ("binary", "dataset", "evaluator"):
+                    (root / name).write_text("fixture", encoding="utf-8")
+                stack.enter_context(mock.patch.object(adapter, "validate_environment", return_value={"value": {"layout": {"runs": str(root)}}, "evaluator": root / "evaluator"}))
+                stack.enter_context(mock.patch.object(adapter, "validate_protocol", return_value=None))
+                stack.enter_context(mock.patch.object(adapter, "driver_is_in_process", return_value=True))
+                stack.enter_context(mock.patch.dict(adapter.plan_host_execution_budget.__globals__, {"probe_host_resources": lambda: tight}))
+                open_rt = stack.enter_context(mock.patch.object(adapter, "open_external_intelligence_runtime"))
+                with self.assertRaises(adapter.HostResourceHeadroomError):
+                    adapter.execute(
+                        environment_manifest=root / "environment.json", protocol_path=protocol_path,
+                        dataset_path=root / "dataset", output_dir=root / "run", binary=root / "binary", embedding=root,
+                        external_intelligence_driver=adapter.CURRENT_DRIVER, external_intelligence_binary=root / "binary",
+                        external_intelligence_credential_file=root / "unused", candidate="fixture",
+                        environment_sha256="fixture", input_manifest_sha256="fixture", tool_sha256="fixture",
+                        formal=True, resume=False,
+                    )
+                open_rt.assert_not_called()
+
+    def test_formal_execute_rejects_service_max_active_below_frozen_concurrency(self):
+        host_cls = adapter.plan_host_execution_budget.__globals__["HostResources"]
+        ample = host_cls(logical_cpus=12, total_memory_mib=16384, available_memory_mib=10240)
+        for formal_flag, exact_flag in ((True, False), (False, True)):
+            with self.subTest(formal=formal_flag, exact=exact_flag), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                root = Path(directory)
+                protocol = adapter.load_json(Path(adapter.__file__).with_name("protocol.json"))
+                protocol_path = root / "protocol.json"
+                adapter.write_json(protocol_path, protocol)
+                for name in ("binary", "dataset", "evaluator"):
+                    (root / name).write_text("fixture", encoding="utf-8")
+                bound_identity = {"provider": "fixture", "max_active": int(protocol["execution"]["codex_max_active"]), "worker_processes": 1}
+                fake_transport = mock.MagicMock()
+                fake_transport.identity = dict(bound_identity)
+                fake_transport.diagnostics.return_value = {
+                    "configured_max_active": 2,
+                    "requested_max_active": int(protocol["execution"]["codex_max_active"]),
+                    "effective_max_active": 2,
+                }
+                cm = mock.MagicMock()
+                cm.__enter__.return_value = fake_transport
+                for name, value in {
+                    "validate_environment": {"value": {"layout": {"runs": str(root)}}, "evaluator": root / "evaluator"},
+                    "validate_protocol": None,
+                    "validate_dataset": [{"question_id": "q1"}],
+                    "driver_is_in_process": True,
+                    "current_runtime_identity": dict(bound_identity),
+                    "stage_dependency_identities": {k: "fixture" for k in ("semantic", "retrieval", "reader", "judge", "diagnostic")},
+                }.items():
+                    stack.enter_context(mock.patch.object(adapter, name, return_value=value))
+                stack.enter_context(mock.patch.dict(adapter.plan_host_execution_budget.__globals__, {"probe_host_resources": lambda: ample}))
+                stack.enter_context(mock.patch.object(adapter, "open_external_intelligence_runtime", return_value=cm))
+                proc = stack.enter_context(mock.patch.object(adapter, "process_question"))
+                with self.assertRaisesRegex(adapter.AdapterError, "caps effective max_active at 2"):
+                    adapter.execute(
+                        environment_manifest=root / "environment.json", protocol_path=protocol_path,
+                        dataset_path=root / "dataset", output_dir=root / "run", binary=root / "binary", embedding=root,
+                        external_intelligence_driver=adapter.CURRENT_DRIVER, external_intelligence_binary=root / "binary",
+                        external_intelligence_credential_file=root / "unused", candidate="fixture",
+                        environment_sha256="fixture", input_manifest_sha256="fixture", tool_sha256="fixture",
+                        formal=formal_flag, resume=False, require_exact_concurrency=exact_flag,
+                    )
+                proc.assert_not_called()
+
+    def test_cgroup_cpu_quota_propagates_approved_gomaxprocs_to_actual_ownward_runtime(self):
+        # 12-core host throttled by 4-core cgroup quota -> usable=2 -> 2 workers with GOMAXPROCS=1 each
+        host_cls = adapter.plan_host_execution_budget.__globals__["HostResources"]
+        cgroup_host = host_cls(logical_cpus=4, total_memory_mib=16384, available_memory_mib=10240)
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            protocol = adapter.load_json(Path(adapter.__file__).with_name("protocol.json"))
+            protocol_path = root / "protocol.json"
+            adapter.write_json(protocol_path, protocol)
+            for name in ("binary", "dataset", "evaluator"):
+                (root / name).write_text("fixture", encoding="utf-8")
+            launched_envs = []
+
+            class SpyRuntime:
+                def __init__(self, binary, data_dir, environment, **_kw):
+                    launched_envs.append(dict(environment))
+                    self.client = None
+                def __enter__(self):
+                    raise RuntimeError("stop-after-env-capture")
+                def __exit__(self, *_a):
+                    return False
+
+            # Even if host reports 12 CPUs and parent env sets GOMAXPROCS=8, approved cgroup quota caps each runtime at 1
+            stack.enter_context(mock.patch.object(adapter.os, "process_cpu_count", return_value=12, create=True))
+            stack.enter_context(mock.patch.object(adapter.os, "sched_getaffinity", return_value=set(range(12)), create=True))
+            stack.enter_context(mock.patch.dict(adapter.os.environ, {"GOMAXPROCS": "8"}, clear=False))
+            stack.enter_context(mock.patch.dict(adapter.plan_host_execution_budget.__globals__, {"probe_host_resources": lambda: cgroup_host}))
+            stack.enter_context(mock.patch.object(adapter, "OwnwardRuntime", SpyRuntime))
+            for name, value in {
+                "validate_environment": {"value": {"layout": {"runs": str(root)}}, "evaluator": root / "evaluator"},
+                "validate_protocol": None,
+                "validate_dataset": [
+                    {"question_id": "q1", "question_type": "t", "question": "q", "answer": "a", "haystack_dates": ["2024"], "haystack_session_ids": ["s1"], "haystack_sessions": [[{"role": "user", "content": "hi"}]]},
+                    {"question_id": "q2", "question_type": "t", "question": "q", "answer": "a", "haystack_dates": ["2024"], "haystack_session_ids": ["s2"], "haystack_sessions": [[{"role": "user", "content": "hi"}]]},
+                ],
+                "driver_is_in_process": True,
+                "current_runtime_identity": {"provider": "fixture", "driver": "fixture/v1", "contract": "contract", "credential_content_read": False},
+                "stage_dependency_identities": {k: "fixture" for k in ("semantic", "retrieval", "reader", "judge", "diagnostic")},
+            }.items():
+                stack.enter_context(mock.patch.object(adapter, name, return_value=value))
+            stack.enter_context(mock.patch.object(adapter, "open_external_intelligence_runtime"))
+            with self.assertRaisesRegex(adapter.AdapterError, "question execution failures"):
+                adapter.execute(
+                    environment_manifest=root / "environment.json", protocol_path=protocol_path,
+                    dataset_path=root / "dataset", output_dir=root / "run", binary=root / "binary", embedding=root,
+                    external_intelligence_driver=adapter.CURRENT_DRIVER, external_intelligence_binary=root / "binary",
+                    external_intelligence_credential_file=root / "unused", candidate="fixture",
+                    environment_sha256="fixture", input_manifest_sha256="fixture", tool_sha256="fixture",
+                    formal=False, resume=False,
+                )
+            saved = adapter.load_json(root / "run/question-concurrency.json")
+            self.assertEqual(2, saved["max_workers"])
+            self.assertEqual(1, saved["host_resource_budget"]["per_runtime_gomaxprocs"])
+            self.assertEqual(2, len(launched_envs))
+            self.assertEqual(["1", "1"], [env["GOMAXPROCS"] for env in launched_envs])
+
+            # Standalone kernel_runtime_environment also honors cgroup CPU limit directly
+            with mock.patch.object(adapter, "_host_logical_cpus", return_value=4):
+                env_direct = adapter.kernel_runtime_environment(root, runtime_workers=2)
+                self.assertEqual("1", env_direct["GOMAXPROCS"])
 
 class FakeToolClient:
     def __init__(self) -> None:
@@ -245,7 +441,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 runtime = kwargs.get("external_intelligence_runtime_identity") or {}
                 return {name: runtime.get("provider", "neutral") + logic[0]
                         for name in ("semantic", "retrieval", "reader", "judge", "diagnostic")}
-            def process(question, output_dir, *_args, runtime_workers=1):
+            def process(question, output_dir, *_args, runtime_workers=1, per_runtime_gomaxprocs=None):
                 calls.append(question["question_id"])
                 result = {"question_id": question["question_id"], "complete": True}
                 adapter.write_json(output_dir / "questions" / question["question_id"] / "result.json", result)
@@ -255,13 +451,15 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 "validate_protocol": None, "validate_dataset": questions,
             }.items():
                 stack.enter_context(mock.patch.object(adapter, name, return_value=value))
+            ample_host = adapter.plan_host_execution_budget.__globals__["HostResources"](12, 16384, 10240)
+            stack.enter_context(mock.patch.dict(adapter.plan_host_execution_budget.__globals__, {"probe_host_resources": lambda: ample_host}))
             stack.enter_context(mock.patch.object(adapter, "current_runtime_identity", side_effect=lambda **_: dict(live_identity)))
             stack.enter_context(mock.patch.object(adapter, "stage_dependency_identities", side_effect=dependencies))
             stack.enter_context(mock.patch.object(adapter, "process_question", side_effect=process))
             stack.enter_context(mock.patch.object(adapter, "open_external_intelligence_runtime"))
             kwargs = dict(environment_manifest=root / "environment.json", protocol_path=protocol_path,
                           dataset_path=dataset, output_dir=output, binary=binary, embedding=root,
-                          external_intelligence_driver="opencode-go-api/v1", external_intelligence_binary=binary,
+                          external_intelligence_driver=adapter.CURRENT_DRIVER, external_intelligence_binary=binary,
                           external_intelligence_credential_file=root / "unused.json", candidate="fixture",
                           environment_sha256="fixture", input_manifest_sha256="fixture", tool_sha256="fixture", formal=True)
             adapter.execute(**kwargs, resume=False, question_ids=["old"])
@@ -304,7 +502,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 (root/name).write_text('fixture')
             questions = [{'question_id': str(i)} for i in range(20)]
             started = []
-            def process(question, output, *_args, runtime_workers=1):
+            def process(question, output, *_args, runtime_workers=1, per_runtime_gomaxprocs=None):
                 self.assertEqual(runtime_workers, 2)
                 identifier = question['question_id']
                 started.append(identifier)
@@ -321,11 +519,13 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 'stage_dependency_identities': {name: 'fixture' for name in ('semantic','retrieval','reader','judge','diagnostic')},
             }.items():
                 stack.enter_context(mock.patch.object(adapter, name, return_value=value))
+            ample_host = adapter.plan_host_execution_budget.__globals__['HostResources'](12, 16384, 10240)
+            stack.enter_context(mock.patch.dict(adapter.plan_host_execution_budget.__globals__, {'probe_host_resources': lambda: ample_host}))
             stack.enter_context(mock.patch.object(adapter, 'process_question', side_effect=process))
             stack.enter_context(mock.patch.object(adapter, 'open_external_intelligence_runtime'))
             result = adapter.execute(environment_manifest=root/'environment',protocol_path=root/'protocol.json',
                 dataset_path=root/'dataset',output_dir=root/'run',binary=root/'binary',embedding=root,
-                external_intelligence_driver='opencode-go-api/v1',external_intelligence_binary=root/'binary',
+                external_intelligence_driver=adapter.CURRENT_DRIVER,external_intelligence_binary=root/'binary',
                 external_intelligence_credential_file=root/'unused',candidate='fixture',environment_sha256='fixture',
                 input_manifest_sha256='fixture',tool_sha256='fixture',formal=True,resume=False,stop_after_failures=2)
             self.assertEqual('failure_batch_ready', result['reason'])
@@ -375,7 +575,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 questions = [{"question_id": name, "haystack_session_ids": []} for name in ("failed", "good")]
                 completed = []
 
-                def process(question, output_dir, *_args, runtime_workers=1):
+                def process(question, output_dir, *_args, runtime_workers=1, per_runtime_gomaxprocs=None):
                     if question["question_id"] == "failed":
                         raise adapter.AdapterError("Go API HTTP 500")
                     value = {"question_id": "good", "complete": True}
@@ -392,13 +592,15 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 }
                 for name, value in replacements.items():
                     stack.enter_context(mock.patch.object(adapter, name, return_value=value))
+                ample_host = adapter.plan_host_execution_budget.__globals__["HostResources"](12, 16384, 10240)
+                stack.enter_context(mock.patch.dict(adapter.plan_host_execution_budget.__globals__, {"probe_host_resources": lambda: ample_host}))
                 stack.enter_context(mock.patch.object(adapter, "process_question", side_effect=process))
                 stack.enter_context(mock.patch.object(adapter, "open_external_intelligence_runtime"))
                 with self.assertRaisesRegex(adapter.AdapterError, "question execution failures"):
                     adapter.execute(
                         environment_manifest=root / "environment.json", protocol_path=protocol_path,
                         dataset_path=dataset, output_dir=output, binary=binary, embedding=root,
-                        external_intelligence_driver="opencode-go-api/v1", external_intelligence_binary=binary,
+                        external_intelligence_driver=adapter.CURRENT_DRIVER, external_intelligence_binary=binary,
                         external_intelligence_credential_file=root / "unused-auth.json", candidate="fixture",
                         environment_sha256="fixture", input_manifest_sha256="fixture", tool_sha256="fixture",
                         formal=formal, resume=False,

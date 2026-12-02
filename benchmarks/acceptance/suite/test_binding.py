@@ -76,13 +76,14 @@ class BindingManifestTests(unittest.TestCase):
         self.assertNotIn("benchmarks/acceptance/suite/adapters/product/replay.py", derivation)
 
     def test_community_tool_identity_binds_only_the_selected_provider_adapter(self) -> None:
+        driver = next(d for d in binding.external_intelligence_runtime._ADAPTERS if d != "codex-app-server/v1")
         config = {"community": {"external_intelligence": {
-            "driver": "opencode-server/v1", "binary": "opencode.cmd", "credential_file": "auth.json",
+            "driver": driver, "binary": "adapter.py", "credential_file": "auth.json",
         }}}
         manifest = binding._tool_manifest(self.root, "community", config)
         paths = {item["path"] for item in manifest["files"]}
-        self.assertEqual("opencode-server/v1", manifest["external_intelligence_selection"]["driver"])
-        for path in binding.external_intelligence_runtime.implementation_files("opencode-server/v1"):
+        self.assertEqual(driver, manifest["external_intelligence_selection"]["driver"])
+        for path in binding.external_intelligence_runtime.implementation_files(driver):
             self.assertIn(binding._tool_path(self.root.parents[2], path), paths)
         self.assertNotIn("benchmarks/longmemeval_s/codex_app_server.py", paths)
         self.assertNotIn("benchmarks/acceptance/suite/adapters/product/codex_session.py", paths)
@@ -445,12 +446,15 @@ class BindingManifestTests(unittest.TestCase):
                 for role in binding.external_intelligence_runtime.EXPLICIT_ROLE_KEYS
             }
             roles["judge"]["reasoning_effort"] = "medium"
+            driver = next(d for d in binding.external_intelligence_runtime._ADAPTERS if d != "codex-app-server/v1")
+            adapter = binding.external_intelligence_runtime._adapter(driver)
+            binary_path = Path(adapter.__file__) if getattr(adapter, "IN_PROCESS", False) else launcher
             community = {
                 "environment_manifest": str(manifest),
                 "protocol": str(self.root.parents[1] / "longmemeval_s" / "protocol.json"),
                 "output_dir": str(root / "runs"),
                 "external_intelligence": {
-                    "driver": "opencode-server/v1", "binary": str(launcher),
+                    "driver": driver, "binary": str(binary_path),
                     "credential_file": str(credential), "roles": roles,
                 },
             }

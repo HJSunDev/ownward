@@ -49,6 +49,25 @@ import external_intelligence  # noqa: E402
 import external_intelligence_runtime  # noqa: E402
 
 SCENARIO_WORKERS = 4
+
+
+def _scenario_runtime_environment(args: argparse.Namespace, account_root: Path) -> dict[str, str]:
+    environment = support.isolated_account_environment(os.environ, account_root)
+    budget = getattr(args, "host_budget", None)
+    if budget is not None:
+        per_runtime = int(budget.per_runtime_gomaxprocs)
+    else:
+        cpu_count = external_intelligence._host_logical_cpus()
+        usable_cpus, _reserved = external_intelligence.usable_cpu_budget(cpu_count)
+        per_runtime = max(1, min(4, usable_cpus // SCENARIO_WORKERS))
+    try:
+        explicit = int(environment.get("GOMAXPROCS", "0"))
+        if explicit > 0:
+            per_runtime = min(per_runtime, explicit)
+    except ValueError:
+        pass
+    environment["GOMAXPROCS"] = str(per_runtime)
+    return environment
 PREFLIGHT_SAFETY_FACTOR = 1.25
 PREFLIGHT_MAXIMUM_WALL_SECONDS = 1800.0
 PREFLIGHT_REQUIRED_MARGIN_SECONDS = 300.0
@@ -1447,7 +1466,7 @@ def _run_scenario(
     scenario_started = time.perf_counter()
     data_dir = scenario_root / "data"
     scenario_account_root = scenario_root / ".isolated-account"
-    environment = support.isolated_account_environment(os.environ, scenario_account_root)
+    environment = _scenario_runtime_environment(args, scenario_account_root)
     binary = args.binary
     with support.OwnwardRuntime(binary, data_dir, environment) as runtime:
         require(runtime.client is not None and runtime.binding is not None and runtime.process is not None, "Ownward runtime did not start")
@@ -1704,7 +1723,7 @@ def _complete_direct_measurement(
 
         try:
             if active_runtime is None:
-                environment = support.isolated_account_environment(os.environ, scenario_account_root)
+                environment = _scenario_runtime_environment(args, scenario_account_root)
                 with support.OwnwardRuntime(args.binary, data_dir, environment) as runtime:
                     warmup_samples, direct, direct_ms, sampled_peak = measure(runtime)
             else:
@@ -1884,6 +1903,7 @@ def _run_clean_preflight_scenarios(
     while True:
         _recover_preflight_infrastructure_samples(args, tasks, binding, resource_sha)
         started = time.perf_counter()
+        effective_workers = getattr(getattr(args, "host_budget", None), "local_workers", SCENARIO_WORKERS)
         results = _run_scenarios(
             args,
             tasks,
@@ -1893,7 +1913,7 @@ def _run_clean_preflight_scenarios(
             query_limit_ms,
             resource_sha,
             deadline,
-            workers=SCENARIO_WORKERS,
+            workers=effective_workers,
             cleanup_data=False,
         )
         batch_wall_seconds = time.perf_counter() - started
@@ -2020,7 +2040,7 @@ def _run_full_information_query_preflight(
     data_dir = workspace / "data"
     data_dir.mkdir(parents=True)
     preflight_account_root = workspace / ".isolated-account"
-    preflight_env = support.isolated_account_environment(os.environ, preflight_account_root)
+    preflight_env = _scenario_runtime_environment(args, preflight_account_root)
     started = time.perf_counter()
     try:
         with support.OwnwardRuntime(args.binary, data_dir, preflight_env) as runtime:
@@ -2136,8 +2156,9 @@ def _run_product_preflight(
     _recover_rollback(scenario_root, progress)
     restore_seconds = time.perf_counter() - rollback_started
     require(_tree_sha256(scenario_root / "data") == progress["data_tree_sha256"], "preflight rollback round trip changed scenario data")
+    effective_workers = getattr(getattr(args, "host_budget", None), "local_workers", SCENARIO_WORKERS)
     projection = _project_qualification_wall(
-        formal_tasks, selected_tasks, results, SCENARIO_WORKERS, batch_wall_seconds,
+        formal_tasks, selected_tasks, results, effective_workers, batch_wall_seconds,
     )
     semantic_units = sum(len(item["information"]) + len(item["updates"]) for item in formal_tasks)
     query_units = len(formal_tasks)
@@ -2150,7 +2171,7 @@ def _run_product_preflight(
         "task_set_sha256": json_sha256(tasks),
         "resource_report_sha256": resource_sha,
         "observed": {
-            "scenarios": len(selected_tasks), "workers": SCENARIO_WORKERS,
+            "scenarios": len(selected_tasks), "workers": effective_workers,
             "semantic_items": sum(len(task["information"]) for task in selected_tasks),
             "semantic_seconds": sum(float(result["semantic_ms"]) for result in results) / 1000.0,
             "agent_query_seconds": sum(float(result["agent_query_ms"]) for result in results) / 1000.0,
@@ -2161,7 +2182,7 @@ def _run_product_preflight(
             "wall_seconds": time.perf_counter() - started,
         },
         "projected": {
-            "scenarios": query_units, "workers": SCENARIO_WORKERS,
+            "scenarios": query_units, "workers": effective_workers,
             "semantic_items": semantic_units, "queries": query_units,
             **projection,
         },
@@ -2213,10 +2234,18 @@ def main() -> None:
         args.external_intelligence_credential_file,
     )
     external_intelligence_runtime.validate_configuration(configuration)
+    in_process_driver = external_intelligence_runtime.driver_is_in_process(configuration.driver)
+    host_budget = external_intelligence.plan_host_execution_budget(
+        requested_local_workers=SCENARIO_WORKERS,
+        requested_external_max_active=(16 if in_process_driver else SCENARIO_WORKERS),
+        in_process_external=in_process_driver,
+    )
+    args.host_budget = host_budget
     with external_intelligence_runtime.open_external_intelligence_runtime(
         driver=configuration.driver, binary=configuration.binary,
         credential_file=configuration.credential_file,
-        max_active=SCENARIO_WORKERS, worker_processes=SCENARIO_WORKERS,
+        max_active=host_budget.external_max_active,
+        worker_processes=(1 if in_process_driver else host_budget.external_max_active),
         runtime_parent=args.evidence_dir.parent / ".external-intelligence-runtime",
     ) as transport:
         args.external_transport = transport
@@ -2241,8 +2270,10 @@ def _execute(args: argparse.Namespace) -> None:
         write_json(args.preflight_output.resolve(), report)
         print(json.dumps(report, ensure_ascii=False))
         return
+    effective_workers = getattr(getattr(args, "host_budget", None), "local_workers", SCENARIO_WORKERS)
     results = _run_scenarios(
         args, tasks["tasks"], binding, peak_mib, resource_passed, query_limit_ms, resource_sha, deadline,
+        workers=effective_workers,
     )
     envelope = {
         "schema": "ownward.product-results/v1", "dataset_version": tasks["dataset_version"],

@@ -6,6 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 import unittest
+from unittest import mock
 
 import external_intelligence as subject
 
@@ -431,7 +432,7 @@ class ExternalIntelligenceContractTests(unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             self.assertNotIn("import codex_app_server", source, path.name)
             self.assertNotIn("from codex_app_server import", source, path.name)
-            for provider in ("codex", "opencode", "go_api"):
+            for provider in ("codex", "opencode", "go_api", "lightweight"):
                 self.assertNotIn(f"import {provider}_external_intelligence", source, path.name)
             if path.name == "kernel_iteration_validation.py":
                 self.assertNotIn("module.ExternalIntelligenceCapability", source)
@@ -444,6 +445,215 @@ class ExternalIntelligenceContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertNotIn("CodexAppServer(", adapter_source)
         self.assertNotIn("OpenCodeServer(", adapter_source)
+
+
+class HostExecutionBudgetTests(unittest.TestCase):
+    def test_usable_cpu_budget_always_leaves_headroom_on_multicore_hosts(self) -> None:
+        self.assertEqual((9, 3), subject.usable_cpu_budget(12))
+        self.assertEqual((6, 2), subject.usable_cpu_budget(8))
+        self.assertEqual((2, 2), subject.usable_cpu_budget(4))
+        self.assertEqual((1, 1), subject.usable_cpu_budget(2))
+        self.assertEqual((1, 0), subject.usable_cpu_budget(1))
+
+    def test_in_process_lightweight_decouples_cloud_concurrency_while_protecting_local_headroom(self) -> None:
+        # 12 logical CPUs, 16 GiB RAM, 5.2 GiB free RAM (real workstation profile)
+        host = subject.HostResources(logical_cpus=12, total_memory_mib=16214, available_memory_mib=5345)
+        budget = subject.plan_host_execution_budget(
+            requested_local_workers=4,
+            requested_external_max_active=24,
+            in_process_external=True,
+            resources=host,
+        )
+        self.assertEqual(3, budget.reserved_cpus)
+        self.assertEqual(9, budget.usable_cpus)
+        self.assertEqual(4, budget.local_workers)
+        self.assertEqual(2, budget.per_runtime_gomaxprocs)
+        self.assertLessEqual(budget.local_workers * budget.per_runtime_gomaxprocs, budget.usable_cpus)
+        self.assertEqual(24, budget.external_max_active)
+        self.assertFalse(budget.memory_throttled)
+
+    def test_tight_free_memory_throttles_local_runtimes_without_crushing_lightweight_cloud_slots(self) -> None:
+        # 16 GiB RAM, reserved 3242 MiB, only 3600 MiB free -> usable_memory_mib = 358 MiB -> 1 local + 16 in-process
+        tight = subject.HostResources(logical_cpus=12, total_memory_mib=16214, available_memory_mib=3600)
+        lightweight = subject.plan_host_execution_budget(
+            requested_local_workers=6,
+            requested_external_max_active=16,
+            in_process_external=True,
+            resources=tight,
+        )
+        self.assertEqual(1, lightweight.local_workers)
+        self.assertEqual(4, lightweight.per_runtime_gomaxprocs)
+        self.assertEqual(16, lightweight.external_max_active)
+        self.assertTrue(lightweight.memory_throttled)
+
+        # Heavy process-pool client needs 260 + 160 = 420 MiB > 358 MiB usable -> fails closed instead of violating reserve
+        with self.assertRaises(subject.HostResourceHeadroomError):
+            subject.plan_host_execution_budget(
+                requested_local_workers=6,
+                requested_external_max_active=16,
+                in_process_external=False,
+                resources=tight,
+            )
+
+    def test_fail_closed_admission_rejects_underprovisioned_hosts_and_admits_exact_minimum(self) -> None:
+        # Case 1: 12 cores, 16,384 MiB total (reserve 3,276 MiB), 2,000 MiB free -> usable 0 -> must reject both modes
+        exhausted = subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=2000)
+        for in_proc in (True, False):
+            with self.subTest(case="exhausted", in_process=in_proc), self.assertRaises(subject.HostResourceHeadroomError):
+                subject.plan_host_execution_budget(
+                    requested_local_workers=4,
+                    requested_external_max_active=8,
+                    in_process_external=in_proc,
+                    resources=exhausted,
+                )
+
+        # Case 2: 12 cores, 16,384 MiB total (reserve 3,276 MiB), 3,550 MiB free -> usable 274 MiB < 260+160=420 MiB
+        below_proc_min = subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=3550)
+        with self.assertRaises(subject.HostResourceHeadroomError):
+            subject.plan_host_execution_budget(
+                requested_local_workers=4,
+                requested_external_max_active=8,
+                in_process_external=False,
+                resources=below_proc_min,
+            )
+
+        # Case 3: Exact positive boundary: 3,276 + 260 + 160 = 3,696 MiB -> admits 1+1 safely without breaching reserve
+        exact_proc_min = subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=3696)
+        throttled = subject.plan_host_execution_budget(
+            requested_local_workers=4,
+            requested_external_max_active=8,
+            in_process_external=False,
+            resources=exact_proc_min,
+        )
+        self.assertEqual((1, 1), (throttled.local_workers, throttled.external_max_active))
+        self.assertTrue(throttled.memory_throttled)
+        exact_req = subject.plan_host_execution_budget(
+            requested_local_workers=1,
+            requested_external_max_active=1,
+            in_process_external=False,
+            resources=exact_proc_min,
+        )
+        self.assertEqual((1, 1), (exact_req.local_workers, exact_req.external_max_active))
+        self.assertFalse(exact_req.memory_throttled)
+
+        # Case 4: dry-plan with requested_external_max_active=0 admits local-only work at 3,276 + 260 = 3,536 MiB
+        dry = subject.plan_host_execution_budget(
+            requested_local_workers=4,
+            requested_external_max_active=0,
+            in_process_external=True,
+            resources=subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=3536),
+        )
+        self.assertEqual((1, 0), (dry.local_workers, dry.external_max_active))
+        self.assertTrue(dry.memory_throttled)
+
+    def test_require_exact_concurrency_and_bounded_wait_probe(self) -> None:
+        # Formal workload: 4 local (1,040 MiB) + 12 in-process (48 MiB) = 1,088 MiB usable needed above 3,276 MiB reserve
+        ample = subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=3276 + 1088)
+        exact = subject.plan_host_execution_budget(
+            requested_local_workers=4,
+            requested_external_max_active=12,
+            in_process_external=True,
+            resources=ample,
+            require_exact_concurrency=True,
+        )
+        self.assertEqual((4, 12, False), (exact.local_workers, exact.external_max_active, exact.memory_throttled))
+
+        # 1 MiB short or too few usable CPUs -> fails closed
+        with self.assertRaises(subject.HostResourceHeadroomError):
+            subject.plan_host_execution_budget(
+                requested_local_workers=4,
+                requested_external_max_active=12,
+                in_process_external=True,
+                resources=subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=3276 + 1087),
+                require_exact_concurrency=True,
+            )
+        with self.assertRaises(subject.HostResourceHeadroomError):
+            subject.plan_host_execution_budget(
+                requested_local_workers=4,
+                requested_external_max_active=12,
+                in_process_external=True,
+                resources=subject.HostResources(logical_cpus=4, total_memory_mib=16384, available_memory_mib=10000),
+                require_exact_concurrency=True,
+            )
+
+        # Bounded wait retries until transient memory pressure clears
+        samples = iter([
+            subject.HostResources(logical_cpus=12, total_memory_mib=16384, available_memory_mib=2000),
+            ample,
+        ])
+        recovered = subject.plan_host_execution_budget(
+            requested_local_workers=4,
+            requested_external_max_active=12,
+            in_process_external=True,
+            require_exact_concurrency=True,
+            wait_seconds=1.0,
+            poll_interval_seconds=0.01,
+            probe_fn=lambda: next(samples),
+        )
+        self.assertEqual((4, 12), (recovered.local_workers, recovered.external_max_active))
+
+    def test_posix_meminfo_affinity_and_probe_failure_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:       67108864 kB\nMemAvailable:   33554432 kB\n", encoding="utf-8")
+
+            self.assertEqual(
+                4,
+                subject._host_logical_cpus(cpu_count_reader=lambda: 16, affinity_reader=lambda: {0, 1, 2, 3}),
+            )
+            self.assertEqual((65536, 32768), subject._host_memory_mib(os_name="posix", meminfo_path=meminfo))
+
+            # sysconf fallback when /proc/meminfo is absent
+            fake_sysconf = {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 4194304, "SC_AVPHYS_PAGES": 2097152}
+            self.assertEqual(
+                (16384, 8192),
+                subject._host_memory_mib(
+                    os_name="posix",
+                    meminfo_path=root / "no-meminfo",
+                    sysconf_reader=lambda k: fake_sysconf[k],
+                ),
+            )
+
+            # Probe failure MUST fail closed instead of guessing
+            with self.assertRaises(subject.HostResourceHeadroomError):
+                subject._host_memory_mib(
+                    os_name="posix",
+                    meminfo_path=root / "no-meminfo",
+                    sysconf_reader=lambda _k: (_ for _ in ()).throw(ValueError("unsupported")),
+                )
+
+            # Incomplete /proc/meminfo without MemAvailable or MemFree MUST fail closed
+            bad_meminfo = root / "bad-meminfo"
+            bad_meminfo.write_text("MemTotal: 16777216 kB\n", encoding="utf-8")
+            with self.assertRaises(subject.HostResourceHeadroomError):
+                subject._host_memory_mib(os_name="posix", meminfo_path=bad_meminfo)
+
+    def test_explicit_gomaxprocs_and_small_container_memory_are_respected(self) -> None:
+        small = subject.HostResources(logical_cpus=2, total_memory_mib=2048, available_memory_mib=1500)
+        budget = subject.plan_host_execution_budget(
+            requested_local_workers=4,
+            requested_external_max_active=8,
+            in_process_external=True,
+            resources=small,
+            explicit_gomaxprocs=1,
+        )
+        self.assertEqual(1024, budget.reserved_memory_mib)
+        self.assertEqual(1, budget.local_workers)
+        self.assertEqual(1, budget.per_runtime_gomaxprocs)
+        self.assertEqual(8, budget.external_max_active)
+
+        # Sub-1 GiB container caps reserve at exactly 50% (not 512 MiB > 50%)
+        tiny = subject.HostResources(logical_cpus=2, total_memory_mib=800, available_memory_mib=700)
+        tiny_budget = subject.plan_host_execution_budget(
+            requested_local_workers=2,
+            requested_external_max_active=4,
+            in_process_external=True,
+            resources=tiny,
+        )
+        self.assertEqual(400, tiny_budget.reserved_memory_mib)
+        self.assertEqual(300, tiny_budget.usable_memory_mib)
+        self.assertEqual((1, 4), (tiny_budget.local_workers, tiny_budget.external_max_active))
 
 
 if __name__ == "__main__":

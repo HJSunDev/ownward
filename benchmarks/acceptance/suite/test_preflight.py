@@ -111,7 +111,8 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(5191.0, projected["required_ceiling"])
 
     def test_runtime_evidence_accepts_both_execution_forms_and_rejects_shared_contexts(self) -> None:
-        for driver in ("codex-app-server/v1", "opencode-server/v1", "opencode-go-api/v1"):
+        drivers = [item["driver"] for item in preflight.external_intelligence_runtime._CURRENT_SELECTION["implementations"]]
+        for driver in drivers:
             selection = preflight.external_intelligence_runtime.selected_implementation(driver)
             local = selection["worker_isolation"] == "request-local-context"
             transport = {
@@ -131,6 +132,56 @@ class PreflightTests(unittest.TestCase):
                 invalid = dict(transport, active_turns=1) if local else dict(transport, worker_restarts=3)
                 with self.assertRaises(preflight.PreflightError):
                     preflight._validate_runtime_evidence(invalid, attempts, selection, 8, 20, 2)
+                if local:
+                    drifted = dict(transport, effective_max_active=2)
+                    with self.assertRaises(preflight.PreflightError):
+                        preflight._validate_runtime_evidence(drifted, attempts, selection, 8, 20, 2)
+
+    def test_calibration_concurrency_validation_rejects_drifted_workers_or_external_slots(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.repository / ".tmp") as directory:
+            root = Path(directory)
+            # Missing question-concurrency.json fails closed
+            with self.assertRaises(preflight.PreflightError):
+                preflight._validate_calibration_concurrency(root, 4, 8)
+            # Exact match succeeds
+            (root / "question-concurrency.json").write_text(
+                json.dumps({
+                    "max_workers": 4, "external_max_active": 8, "effective_external_max_active": 8,
+                    "require_exact_concurrency": True,
+                }),
+                encoding="utf-8",
+            )
+            preflight._validate_calibration_concurrency(root, 4, 8)
+            # Adaptive / non-exact concurrency is rejected even if counts match
+            (root / "question-concurrency.json").write_text(
+                json.dumps({
+                    "max_workers": 4, "external_max_active": 8, "effective_external_max_active": 8,
+                    "require_exact_concurrency": False,
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(preflight.PreflightError):
+                preflight._validate_calibration_concurrency(root, 4, 8)
+            # Drifted local workers (e.g. adaptive throttling 4 -> 2 after dry-plan) is rejected
+            (root / "question-concurrency.json").write_text(
+                json.dumps({
+                    "max_workers": 2, "external_max_active": 8, "effective_external_max_active": 8,
+                    "require_exact_concurrency": True,
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(preflight.PreflightError):
+                preflight._validate_calibration_concurrency(root, 4, 8)
+            # Drifted external slots (e.g. service config cap 8 -> 2) is rejected
+            (root / "question-concurrency.json").write_text(
+                json.dumps({
+                    "max_workers": 4, "external_max_active": 8, "effective_external_max_active": 2,
+                    "require_exact_concurrency": True,
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(preflight.PreflightError):
+                preflight._validate_calibration_concurrency(root, 4, 8)
 
     def _candidate(self, root: Path) -> tuple[Path, Path]:
         binary = root / "ownward.exe"

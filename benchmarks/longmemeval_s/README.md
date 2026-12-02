@@ -14,9 +14,9 @@ Reader 每次工具调用结束即保存该次尝试的 `reader/codex/attempt-*/
 
 正式协议固定每个问题使用独立 Ownward 数据目录；只把会话 ID、日期和用户—助手正文经公开创建与语义协作路径交给产品，不向记忆、组织和检索阶段暴露答案、答案会话、题型或裁判。语义工作仍按冻结身份、数量、顺序和 Schema 经公开路径提交。
 
-产品评测固定为 `external-agent-progressive/v1`：问题经 `ownward.external-intelligence/v1` 稳定端口直接交给外部智能体；默认轻量适配器使用 OpenCode Go `qwen3.8-flash`，语义/Judge 为 `medium`、Reader 为 `xhigh`，原 Codex Luna/Terra 组合仍可显式选择。Reader 获得 Ownward 的搜索、导航、证据检索、证据读取和完整读取工具，自主选择操作、积累证据、调整方向、判断停止并组织答案。宿主只执行工具和冻结预算，不预选来源、证据或读取顺序；每题最多 12 次工具调用、8 次读取和 24,000 字符已读证据。工具未暴露、被禁止、出现宿主固定预取或智能体未实际完成搜索与读取时，产品运行失败关闭。历史固定预取实现仅作为 `passive-ranking-diagnostic/v1` 内部诊断，不得进入盲测、正式验收、内核归因或晋升判断。
+产品评测固定为 `external-agent-progressive/v1`：问题经 `ownward.external-intelligence/v1` 稳定端口直接交给外部智能体；默认由本机清单选定轻量外部智能客户端（`lightweight-api/v1`），按角色配置指定模型与推理档位，原 Codex Luna/Terra 组合仍可显式选择。Reader 获得 Ownward 的搜索、导航、证据检索、证据读取和完整读取工具，自主选择操作、积累证据、调整方向、判断停止并组织答案。宿主只执行工具和冻结预算，不预选来源、证据或读取顺序；每题最多 12 次工具调用、8 次读取和 24,000 字符已读证据。工具未暴露、被禁止、出现宿主固定预取或智能体未实际完成搜索与读取时，产品运行失败关闭。历史固定预取实现仅作为 `passive-ranking-diagnostic/v1` 内部诊断，不得进入盲测、正式验收、内核归因或晋升判断。
 
-语义、主动检索回答与裁判共用有界的独立外部智能 worker；每个 worker 同时最多一个 turn，每次请求使用独立、临时、只读的新会话，单 worker 故障只重启自身且只能有界重试。默认 `opencode-go-api/v1`（保留历史兼容标识）在宿主内直接调用阿里百炼 Token Plan / Qwen3.8 Flash，使用独立请求上下文承载 8 路并发；并列的 `opencode-server/v1` 与 `codex-app-server/v1` 保留进程池实现和原有模型配置。供应商与 driver 由 `benchmarks/support/external-intelligence-runtime.json` 封存，模型、推理档位与质量边界由角色配置和冻结协议共同封存；运行身份和检查点同时绑定所选实现、执行制品、工具清单与恢复策略，稳定端口不会隐藏来源。
+语义、主动检索回答与裁判共用有界的独立外部智能 worker；每个 worker 同时最多一个 turn，每次请求使用独立、临时、只读的新会话，单 worker 故障只重启自身且只能有界重试。默认 `lightweight-api/v1`（仓外轻量外部智能客户端）在宿主进程内以独立请求上下文承载高并发流式 HTTPS 调用，零外部智能体子进程；历史 `codex-app-server/v1` 保留进程池实现和原有模型配置。启动本地 `OwnwardRuntime`／向量模型实例与发出任何外部模型调用之前，通过 `benchmarks/support/external_intelligence.py::plan_host_execution_budget` 按本机有效 CPU 与物理内存余量做失败关闭准入，并将获准的单实例 `GOMAXPROCS` 透传至子进程（正式运行与预检校准须完整容纳冻结并发，非正式运行按余量自适应；轻量级离线环境静态校验可先于准入执行；该机制属于启动期容量准入与静态线程上限，不等同于运行期由操作系统实时驱逐无关进程）。供应商与 driver 由本机外部清单 `~/.config/ownward/external-intelligence-runtime.json`（或环境变量 `OWNWARD_EXTERNAL_INTELLIGENCE_SELECTION` 指定的清单）封存，模型、推理档位与质量边界由角色配置和冻结协议共同封存；运行身份和检查点同时绑定所选实现、执行制品、工具清单与恢复策略，稳定端口不会隐藏来源。
 
 正式结果标识为 `Ownward LongMemEval-S Production Profile`。官方数据、500 题、问答协议、提示和计分语义保持不变；由于 Reader、裁判与检索预算不同的公开成绩不具备直接可比性，本口径不设置跨 profile 准确率硬阈值。产品答案先独立冻结，评测层随后才接触官方答案与证据标识；逐题诊断封存语义组织、search/read、Reader、裁判、Token、重试、限流和时延证据，并与产品执行和正式计分单向隔离。
 

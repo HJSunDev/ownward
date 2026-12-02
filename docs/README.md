@@ -22,7 +22,7 @@
 - [协作体系设计方法](engineering/multi-agent-collaboration-design-method.md) · [临时资源收尾](engineering/temporary-resource-cleanup.md)
 - [关键工作留痕](records/README.md)：只增不改的关键进展、决策与问题记录规则。
 - `modules/`：按业务能力聚合并与生产代码同步维护的模块契约文档（经 [Ownward 架构概述](architecture/overview.md#模块设计入口) 进入）。
-- `workbench/`：现行协作工作台，包含[架构与工程待办](workbench/engineering-backlog.md)、[策略库](workbench/problem-solving-approaches.md)与[跨会话智能体协作体系](workbench/cross-session-collaboration.md)。
+- `workbench/`：现行协作工作台，包含[项目演进待办](workbench/engineering-backlog.md)、[策略库](workbench/problem-solving-approaches.md)与[跨会话智能体协作体系](workbench/cross-session-collaboration.md)。
 
 ## 研究依据、阶段任务与历史档案（非现行契约边界）
 

@@ -37,7 +37,11 @@ from external_intelligence import (  # noqa: E402
     ExternalIntelligenceError,
     ExternalIntelligenceExecutor,
     ExternalIntelligenceTransport,
+    HostResourceHeadroomError,
     InvocationLifecycle,
+    _host_logical_cpus,
+    plan_host_execution_budget,
+    usable_cpu_budget,
     validate_structured_output,
 )
 import semantic_representation  # noqa: E402
@@ -47,6 +51,7 @@ from external_intelligence_runtime import (  # noqa: E402
     CURRENT_DRIVER,
     clean_stale_runtime_roots,
     current_runtime_identity,
+    driver_is_in_process,
     open_external_intelligence_runtime,
     selected_role_profile,
 )
@@ -2222,13 +2227,21 @@ def _diagnostic_record(
     }
 
 
-def kernel_runtime_environment(embedding: Path, runtime_workers: int = 1) -> dict[str, str]:
+def kernel_runtime_environment(
+    embedding: Path,
+    runtime_workers: int = 1,
+    *,
+    per_runtime_gomaxprocs: int | None = None,
+) -> dict[str, str]:
     require(runtime_workers >= 1, "kernel runtime concurrency must be positive")
     environment = os.environ.copy()
-    cpu_count = max(1, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
-    if hasattr(os, "sched_getaffinity"):
-        cpu_count = min(cpu_count, max(1, len(os.sched_getaffinity(0))))
-    per_runtime = max(1, cpu_count // runtime_workers)
+    if per_runtime_gomaxprocs is not None:
+        require(per_runtime_gomaxprocs >= 1, "approved per-runtime GOMAXPROCS must be positive")
+        per_runtime = int(per_runtime_gomaxprocs)
+    else:
+        cpu_count = _host_logical_cpus()
+        usable_cpus, _reserved = usable_cpu_budget(cpu_count)
+        per_runtime = max(1, min(4, usable_cpus // runtime_workers))
     try:
         explicit_limit = int(environment.get("GOMAXPROCS", "0"))
         if explicit_limit > 0:
@@ -2248,6 +2261,7 @@ def process_question(
     external_intelligence_scheduler: ExternalIntelligenceScheduler,
     stage_run_identities: dict[str, str] | None = None,
     *, prepare_only: bool = False, runtime_workers: int = 1,
+    per_runtime_gomaxprocs: int | None = None,
 ) -> dict[str, Any]:
     evaluation_question = question
     question = _product_question(question)
@@ -2300,7 +2314,11 @@ def process_question(
     else:
         require(checkpoint.get("stage_identities", stage_identities) == stage_identities, f"question stage checkpoint identity changed: {identifier}")
     data_dir = root / "ownward-data"
-    environment = kernel_runtime_environment(embedding, runtime_workers)
+    environment = kernel_runtime_environment(
+        embedding,
+        runtime_workers,
+        per_runtime_gomaxprocs=per_runtime_gomaxprocs,
+    )
     started = time.monotonic()
     stored_phase = checkpoint.get("phase_seconds") if isinstance(checkpoint.get("phase_seconds"), dict) else {}
     create_seconds = float(stored_phase.get("create", 0.0))
@@ -2737,6 +2755,7 @@ def dry_plan_question(
     question: dict[str, Any], output_root: Path, plan_identity: str,
     binary: Path, embedding: Path, protocol: dict[str, Any],
     semantic_contract: semantic_representation.SemanticInputContract | None = None,
+    *, runtime_workers: int = 1, per_runtime_gomaxprocs: int | None = None,
 ) -> dict[str, Any]:
     semantic_contract = semantic_contract or semantic_representation.load_contract(None)
     question = _product_question(question)
@@ -2774,8 +2793,11 @@ def dry_plan_question(
     }
     require(isinstance(checkpoint, dict) and checkpoint.get("question_identity") == question_identity, f"dry-plan checkpoint changed: {identifier}")
     data_dir = root / "ownward-data"
-    environment = os.environ.copy()
-    environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(embedding)
+    environment = kernel_runtime_environment(
+        embedding,
+        runtime_workers,
+        per_runtime_gomaxprocs=per_runtime_gomaxprocs,
+    )
     capability = ExternalIntelligenceCapability(object(), semantic_contract)
     with OwnwardRuntime(binary, data_dir, environment, startup_seconds=60, operation_seconds=float(protocol["retrieval"]["query_timeout_seconds"])) as runtime:
         require(runtime.client is not None, "Ownward client is unavailable")
@@ -2901,12 +2923,20 @@ def execute_dry_plan(
         report = load_json(report_path)
         require(isinstance(report, dict) and report.get("identity") == identity_value["sha256"], "dry-plan report identity changed")
         return report
+    dry_budget = plan_host_execution_budget(
+        requested_local_workers=int(protocol["execution"]["max_workers"]),
+        requested_external_max_active=0,
+        in_process_external=True,
+    )
+    dry_workers = min(dry_budget.local_workers, max(1, len(questions)))
     results: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=int(protocol["execution"]["max_workers"]), thread_name_prefix="longmemeval-dry-plan") as pool:
+    with ThreadPoolExecutor(max_workers=dry_workers, thread_name_prefix="longmemeval-dry-plan") as pool:
         futures = {
             pool.submit(
                 dry_plan_question, question, output_dir, identity_value["sha256"],
                 binary.resolve(), embedding.resolve(), protocol, semantic_contract,
+                runtime_workers=dry_workers,
+                per_runtime_gomaxprocs=dry_budget.per_runtime_gomaxprocs,
             ): question
             for question in questions
         }
@@ -3175,14 +3205,49 @@ def execute(
     stop_after_failures: int | None = None,
     stop_requested: Callable[[], bool] | None = None,
     question_workers: int | None = None,
+    external_max_active: int | None = None,
+    require_exact_concurrency: bool = False,
 ) -> dict[str, Any]:
     require(stop_after_failures is None or stop_after_failures > 0, "failure stop threshold must be positive")
-    environment = validate_environment(environment_manifest, smoke=False)
+    require(external_max_active is None or (type(external_max_active) is int and external_max_active > 0), "external concurrency must be positive")
+    if formal:
+        require(question_workers is None and external_max_active is None, "formal run uses frozen protocol concurrency")
     protocol = load_json(protocol_path)
     require(isinstance(protocol, dict), "protocol is not an object")
     validate_protocol(protocol, formal=formal)
-    worker_count = int(protocol['execution']['max_workers']) if question_workers is None else question_workers
-    require(type(worker_count) is int and worker_count > 0, 'question concurrency must be positive')
+    in_process_driver = driver_is_in_process(external_intelligence_driver)
+    requested_workers = int(protocol["execution"]["max_workers"]) if question_workers is None else question_workers
+    require(type(requested_workers) is int and requested_workers > 0, "question concurrency must be positive")
+    protocol_max_active = int(protocol["execution"]["codex_max_active"])
+    exact_mode = bool(formal or require_exact_concurrency)
+    if exact_mode:
+        requested_ext = external_max_active if (not formal and external_max_active is not None) else protocol_max_active
+        host_budget = plan_host_execution_budget(
+            requested_local_workers=requested_workers,
+            requested_external_max_active=requested_ext,
+            in_process_external=in_process_driver,
+            require_exact_concurrency=True,
+        )
+        worker_count = requested_workers
+        pool_size = requested_ext
+        worker_processes = 1 if in_process_driver else (
+            int(protocol["execution"]["codex_server_processes"]) if formal else pool_size
+        )
+    else:
+        requested_ext = (
+            external_max_active
+            if external_max_active is not None
+            else (max(protocol_max_active, 16) if in_process_driver else protocol_max_active)
+        )
+        host_budget = plan_host_execution_budget(
+            requested_local_workers=requested_workers,
+            requested_external_max_active=requested_ext,
+            in_process_external=in_process_driver,
+        )
+        worker_count = host_budget.local_workers
+        pool_size = host_budget.external_max_active
+        worker_processes = 1 if in_process_driver else pool_size
+    environment = validate_environment(environment_manifest, smoke=False)
     effective_roles = external_intelligence_roles or selected_role_profile(external_intelligence_driver)
     protocol = apply_external_intelligence_roles(protocol, {
         name: effective_roles[name] for name in ("semantic", "reader", "judge")
@@ -3193,9 +3258,10 @@ def execute(
         driver=external_intelligence_driver,
         binary=external_intelligence_binary,
         credential_file=external_intelligence_credential_file,
-        max_active=int(protocol["execution"]["codex_max_active"]),
-        worker_processes=int(protocol["execution"]["codex_server_processes"]),
+        max_active=pool_size,
+        worker_processes=worker_processes,
     )
+    effective_worker_processes = int(runtime_identity.get("worker_processes", worker_processes))
     try:
         semantic_contract = semantic_representation.load_contract(semantic_representation_manifest)
     except (OSError, ValueError, json.JSONDecodeError, semantic_representation.SemanticRepresentationError) as error:
@@ -3290,19 +3356,47 @@ def execute(
     stopped_for_review = False
     transport_parent = output_dir / ".external-intelligence-runtime"
     try:
-        pool_size = int(protocol["execution"]["codex_max_active"])
-        with ExternalIntelligenceScheduler(pool_size) as external_intelligence_scheduler:
-            with open_external_intelligence_runtime(
-                driver=external_intelligence_driver,
-                binary=external_intelligence_binary,
-                credential_file=external_intelligence_credential_file,
-                max_active=pool_size,
-                worker_processes=int(protocol["execution"]["codex_server_processes"]),
-                runtime_parent=transport_parent,
-            ) as transport:
+        with open_external_intelligence_runtime(
+            driver=external_intelligence_driver,
+            binary=external_intelligence_binary,
+            credential_file=external_intelligence_credential_file,
+            max_active=pool_size,
+            worker_processes=effective_worker_processes,
+            runtime_parent=transport_parent,
+        ) as transport:
+            live_diagnostics = transport.diagnostics() if hasattr(transport, "diagnostics") else {}
+            live_diagnostics = live_diagnostics if isinstance(live_diagnostics, dict) else {}
+            live_identity = getattr(transport, "identity", None)
+            effective_pool_size = int(
+                live_diagnostics.get("effective_max_active", pool_size)
+                if live_diagnostics.get("effective_max_active") is not None
+                else pool_size
+            )
+            if exact_mode:
+                if isinstance(live_identity, dict):
+                    require(
+                        live_identity == runtime_identity,
+                        "opened external-intelligence transport identity drifted from bound runtime identity",
+                    )
+                require(
+                    effective_pool_size == pool_size,
+                    f"external-intelligence service configuration caps effective max_active at {effective_pool_size}, "
+                    f"below required concurrency {pool_size}",
+                )
+            with ExternalIntelligenceScheduler(effective_pool_size) as external_intelligence_scheduler:
                 capability_factory = lambda: ExternalIntelligenceCapability(transport, semantic_contract)
                 with PersistentWallClock(output_dir / "wall-clock.json") as clock:
-                    write_json(output_dir / 'question-concurrency.json', {'max_workers': worker_count})
+                    concurrency_record: dict[str, Any] = {
+                        "max_workers": worker_count,
+                        "requested_local_workers": requested_workers,
+                        "external_max_active": effective_pool_size,
+                        "requested_external_max_active": requested_ext,
+                        "configured_external_max_active": live_diagnostics.get("configured_max_active"),
+                        "effective_external_max_active": effective_pool_size,
+                        "require_exact_concurrency": exact_mode,
+                        "host_resource_budget": host_budget.as_dict(),
+                    }
+                    write_json(output_dir / "question-concurrency.json", concurrency_record)
                     pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="longmemeval-question")
                     try:
                         remaining = iter(scheduled_questions)
@@ -3321,6 +3415,7 @@ def execute(
                                     process_question, question, output_dir, run_identity, binary.resolve(), embedding.resolve(),
                                     protocol, environment["evaluator"], capability_factory, external_intelligence_scheduler, stage_dependencies,
                                     runtime_workers=min(worker_count, len(scheduled_questions)),
+                                    per_runtime_gomaxprocs=host_budget.per_runtime_gomaxprocs,
                                 )] = question
                             if not futures:
                                 break
@@ -3345,8 +3440,8 @@ def execute(
                     else:
                         pool.shutdown(wait=True, cancel_futures=False)
                     accumulated_wall_seconds = clock.elapsed()
-                transport_metrics = transport.diagnostics()
-            scheduler_metrics = external_intelligence_scheduler.snapshot()
+                scheduler_metrics = external_intelligence_scheduler.snapshot()
+            transport_metrics = transport.diagnostics()
     finally:
         clean_stale_external_intelligence_runtime_roots(output_dir)
     if stopped_for_review and len(results) + len(question_failures) < len(scheduled_questions):
@@ -3534,6 +3629,9 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--non-formal", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-after-failures", type=int)
+    parser.add_argument("--question-workers", type=int)
+    parser.add_argument("--external-max-active", type=int)
+    parser.add_argument("--require-exact-concurrency", action="store_true")
     return parser.parse_args()
 
 
@@ -3597,8 +3695,11 @@ def main() -> int:
                 ),
                 resume_compatible_transport=arguments.resume_compatible_transport,
                 stop_after_failures=arguments.stop_after_failures,
+                question_workers=arguments.question_workers,
+                external_max_active=arguments.external_max_active,
+                require_exact_concurrency=arguments.require_exact_concurrency,
             )
-    except (AdapterError, MCPError, OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+    except (AdapterError, ExternalIntelligenceError, MCPError, OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError) as error:
         print(f"LongMemEval-S adapter error: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
