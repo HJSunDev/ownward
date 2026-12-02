@@ -1,5 +1,8 @@
 # Codex 治理、会话恢复与 Ownward 单内核接入问题
 
+> 状态：历史事故复盘；文中涉及的自主治理机制、Governor 与对应 Stop Hook 已于后续退役（历史提交 `3ee9c46`），现行协作遵循[跨会话智能体协作体系](../workbench/cross-session-collaboration.md)。
+> 范围：正文中的“当前 `.codex/agents/governor.toml` / 当前 Stop Hook”均指事故发生时的历史运行态，不再代表现行配置；其中 Ownward 单内核回环共享服务（`mcp-http`）与目录独占锁隔离边界继续适用于现行架构。
+
 ## 文档边界
 
 一次 Governor 启动失败及其恢复路径同时暴露了五个真实但不能混为一谈的问题：

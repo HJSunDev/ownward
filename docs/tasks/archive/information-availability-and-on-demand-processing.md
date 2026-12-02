@@ -80,7 +80,7 @@
 2. **机会式（回执驱动）**：保存方对回执的合法处置只有三条——委托 worker／会话后续机会完成（**不得在返回用户结果前同步组织**）／保留为可见待办按需完成。
 3. **可选 worker**：宿主适配器或部署方可按同一契约运行 worker（opt-in），不随聊天宿主更换而变化；`background=true`／单后台持有者保留为可选执行者声明的并发约束。
 
-恢复状态与材料复用沿用[信息变化契约](../modules/information-change/README.md#宿主如何沿用材料)。含失效材料的旧模型上下文不得直接恢复，须移除失效材料及依赖结论、保留其他有效进展；执行者不能安全剔除时，以核对后的材料恢复新上下文。执行者控制的工作副本遵守既有撤销、遗忘与有界回收要求，不积累为另一套长期记忆。
+恢复状态与材料复用沿用[信息变化契约](../../modules/information-change/README.md#宿主如何沿用材料)。含失效材料的旧模型上下文不得直接恢复，须移除失效材料及依赖结论、保留其他有效进展；执行者不能安全剔除时，以核对后的材料恢复新上下文。执行者控制的工作副本遵守既有撤销、遗忘与有界回收要求，不积累为另一套长期记忆。
 
 ### 硬条件
 
@@ -125,7 +125,7 @@
 
 机制依据：最小闭环验证（本地工件 `.tmp/information-availability-preflight-20260919/host-probe-output.txt`）支持领取与接续机制可行性，不替代真实模型质量与性能验收。
 
-实现落点：[写入与组织准备](../../internal/core/streaming.go)、[组织工作](../../internal/core/streaming_semantic_work.go)、[检索](../../internal/core/streaming_search.go)、[信息使用层](../../integrations/python/ownward_information_use.py)、[连接器延后协商](../../cmd/ownward/connector_operation.go)。
+实现落点：[写入与组织准备](../../../internal/core/streaming.go)、[组织工作](../../../internal/core/streaming_semantic_work.go)、[检索](../../../internal/core/streaming_search.go)、[信息使用层](../../../integrations/python/ownward_information_use.py)、[连接器延后协商](../../../cmd/ownward/connector_operation.go)。
 
 ---
 
@@ -141,7 +141,7 @@
 - [x] 实现组织任务的领取、续期、释放、等待与提交校验；绑定体系、主体、修订和世代，保持前后台互斥、旧接入兼容及过期结果拒绝。完成必要的待办存储格式兼容升级，保留已有原文、有效组织和未完成工作，不触发无关重建。
 - [x] **验证并关闭。** 覆盖新建库与既有库升级、保存后直接取用、重复写入、并发领取、丢失唤醒、中断恢复、更正、撤销与遗忘；组织未就绪不阻断基础取用，失效派生不参与当前交付。本单元不宣称后台智能组织已完成接入。
 
-关闭依据（2026-09-19）：完整独立审查、集中修复及复审通过，远程工具分页、完成占用阻塞关联更正、部分完成向量恢复三项问题均关闭。原文立即可读可查、默认行为兼容；受影响模块回归、静态检查与制品校验通过。最终实现 `e55821c02c8b6d9e3407d04dc3cf2ee6a8161f2eebdc1bcf6ec3171aeab4e9f2`，关闭记录与证据（本地工件 `.tmp/information-availability-unit-one-20260919/review/closure.json`）、完整复审（本地工件 `.tmp/information-availability-unit-one-20260919/review/r3/report.md`）已保存；实际接口见[延后组织接口](../modules/storage/ingestion-and-derived-data.md#延后组织接口)。新路径保持显式启用，宿主自动接续与整体质量、时效验收由单元二、三完成。
+关闭依据（2026-09-19）：完整独立审查、集中修复及复审通过，远程工具分页、完成占用阻塞关联更正、部分完成向量恢复三项问题均关闭。原文立即可读可查、默认行为兼容；受影响模块回归、静态检查与制品校验通过。最终实现 `e55821c02c8b6d9e3407d04dc3cf2ee6a8161f2eebdc1bcf6ec3171aeab4e9f2`，关闭记录与证据（本地工件 `.tmp/information-availability-unit-one-20260919/review/closure.json`）、完整复审（本地工件 `.tmp/information-availability-unit-one-20260919/review/r3/report.md`）已保存；实际接口见[延后组织接口](../../modules/storage/ingestion-and-derived-data.md#延后组织接口)。新路径保持显式启用，宿主自动接续与整体质量、时效验收由单元二、三完成。
 
 ### 单元二：正式宿主接续与资源保护
 
@@ -151,7 +151,7 @@
 - [x] 落实共享资源总量准入、前台优先、同一待办结果复用及失败隔离；恢复前核对权限和材料，清除失效上下文，保持最小工具权限与有界工作副本。
 - [x] **验证并关闭。** 经正式入口完成保存返回后继续组织、前台同时使用、持续存入、失败后继续其他待办、中断重启和撤销后恢复；实测完整进程树、调用及重试成本。资源不合格时正确保留原行为，不把降级计作后台能力通过。
 
-关闭依据（2026-09-20）：完整独立审查、集中修复及复审通过，七项接续、前台保护、成本记录与退出问题全部关闭；正式宿主闭环、受影响回归、静态检查和制品校验通过。最终组合 `4b81b40ac89a949c0c9499af2fada41617333786eb0941565ae6b86cb50ef5b1`，423项被审身份一致；关闭记录（本地工件 `.tmp/information-availability-unit-two-20260920/review/closure.json`）、完整复审（本地工件 `.tmp/information-availability-unit-two-20260920/review/r3/report.md`）与[实际部署条件](../modules/information-change/README.md#可选组织执行器)已保存。新路径仍显式启用、默认关闭；真实模型质量与快慢整体时效由单元三验收。
+关闭依据（2026-09-20）：完整独立审查、集中修复及复审通过，七项接续、前台保护、成本记录与退出问题全部关闭；正式宿主闭环、受影响回归、静态检查和制品校验通过。最终组合 `4b81b40ac89a949c0c9499af2fada41617333786eb0941565ae6b86cb50ef5b1`，423项被审身份一致；关闭记录（本地工件 `.tmp/information-availability-unit-two-20260920/review/closure.json`）、完整复审（本地工件 `.tmp/information-availability-unit-two-20260920/review/r3/report.md`）与[实际部署条件](../../modules/information-change/README.md#可选组织执行器)已保存。新路径仍显式启用、默认关闭；真实模型质量与快慢整体时效由单元三验收。
 
 ### 单元三：快速取用与整体交付
 
@@ -176,7 +176,7 @@
 
 旧“快转深20.718秒”实际是新要求的第二轮处理，前后两轮合计32.171秒，不含轮间等待，不能用作同一需求接续的完整耗时。原始产物保留，汇总已纠正。
 
-单元复核依据（2026-09-20）：完整独立审查、集中修复及最终复核（本地工件 `.tmp/information-availability-unit-three-20260920/review/r3/report.md`）通过，批读接续、前台依赖恢复、工具目录和规则边界问题全部关闭，440项被审身份一致。组合`f94121a90a35859e1d175bb3959d3441aaa01a6bd5288ebfffbbab669024612e`；单元记录与恢复补丁（本地工件 `.tmp/information-availability-unit-three-20260920/review/closure.json`）、修复证据（本地工件 `.tmp/information-availability-unit-three-20260920/review/fix/report.md`）已保存。旧实现快照（本地工件 `.tmp/information-availability-unit-three-20260920/implementation.json`）仅对应初审身份。[实际接入与回退](../modules/information-use/README.md#可选快速取用与接续)已同步，未追加500题测试。
+单元复核依据（2026-09-20）：完整独立审查、集中修复及最终复核（本地工件 `.tmp/information-availability-unit-three-20260920/review/r3/report.md`）通过，批读接续、前台依赖恢复、工具目录和规则边界问题全部关闭，440项被审身份一致。组合`f94121a90a35859e1d175bb3959d3441aaa01a6bd5288ebfffbbab669024612e`；单元记录与恢复补丁（本地工件 `.tmp/information-availability-unit-three-20260920/review/closure.json`）、修复证据（本地工件 `.tmp/information-availability-unit-three-20260920/review/fix/report.md`）已保存。旧实现快照（本地工件 `.tmp/information-availability-unit-three-20260920/implementation.json`）仅对应初审身份。[实际接入与回退](../../modules/information-use/README.md#可选快速取用与接续)已同步，未追加500题测试。
 
 整体复审结论（2026-09-20）：最终独立复核（本地工件 `.tmp/information-availability-global-review-20260920/r3/report.md`）确认跨任务优先资格、恢复耗尽状态、结束Hook协议及远程状态查询死锁四项实现缺陷全部关闭，组合`91dae8ae856675415841774205abe96fabe38fc3fd63a0e37ba352b1397c0ffa`。登录已恢复；最小真实整链已实际触发保存、自动组织和前台并行取用，但组织模型在两次提交后失败，账本记录14,105 tokens且用量不完整，未取得可用组织结果，因而新增路径的依赖取用与完整质量/成本仍未验收，本需求暂未整体关闭。保持显式启用、默认关闭，不再盲目重试或扩大题集。预检误写开发库的一条合成资料仍待兼容入口安全清理，位置与处理边界见现场记录（本地工件 `.tmp/information-availability-global-review-20260920/r2/report.md#预检合成资料的遗留现场`）。
 

@@ -1,6 +1,6 @@
 # 信息使用能力的持续探索方法
 
-目标与职责以[产品需求](../product/requirements.md#信息使用能力)为准；本文只规定如何高效发现、验证和取舍实现路径，不预定产品形态。结果统一进入[探索记录](../research/information-use-exploration.md)，待处理问题与续跑位置由[问题收集文档](../tasks/final-test-continuation-issues.md)维护。
+目标与职责以[产品需求](../product/requirements.md#信息使用能力)为准；本文只规定如何高效发现、验证和取舍实现路径，不预定产品形态。结果统一进入[探索记录](../research/information-use-exploration.md)，待处理问题与续跑位置由[问题收集文档](../tasks/archive/final-test-continuation-issues.md)维护。
 
 ## 组件迭代基线与固定保底集
 

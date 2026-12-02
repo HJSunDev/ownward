@@ -1,5 +1,7 @@
 # LongMemEval‑S 社区基准迁移
 
+> **阶段定位说明：** V2 → LongMemEval‑S 社区基准迁移任务已完成；本文因外部套件与历史配置路径引用保留于原位。现行社区评测机器协议与套件运行入口以 [`benchmarks/longmemeval_s/protocol.json`](../../benchmarks/longmemeval_s/protocol.json) 及 [Ownward Acceptance Suite v1](../../benchmarks/acceptance/suite/README.md) 为准。
+
 文中的“评测数据根”指部署时选定的仓库外评测目录；其绝对位置由本机配置维护。历史工件不随仓库分发，结果身份与数据摘要保持原记录含义。
 
 状态：LongMemEval‑S 迁移、Production Profile 执行链、诊断、恢复和正式运行前成本校准均已完成；并发 8 的完整代表预检满足稳定性与 20,400 秒硬上限，已具备正式 500 题 community 运行条件。

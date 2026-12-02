@@ -8,7 +8,7 @@
 
 用户能够决定不同智能体可以读取和修改哪些信息，随时调整、撤销授权，并要求遗忘指定信息。工作智能体、家庭机器人和临时服务不应天然拥有相同权限。
 
-已有资产独立持有、恢复及[接入权限设计](../architecture/product-capability-gap-analysis.md)的基础，但正式控制契约尚未建立产品授权决定，产品接口也没有删除能力。产品价值是让“属于用户”同时意味着能带走、能控制使用、能停止使用；交互仍通过外部智能体完成。
+已有资产独立持有、恢复及[接入权限设计](product-capability-gap-analysis.md)的基础，但正式控制契约尚未建立产品授权决定，产品接口也没有删除能力。产品价值是让“属于用户”同时意味着能带走、能控制使用、能停止使用；交互仍通过外部智能体完成。
 
 ### 2. 信息体系随用户变化
 
@@ -58,9 +58,9 @@ Ownward 对自身控制的资产、派生表示和访问负责；已经交付给
 | 用户掌控 | 资产独立与恢复；共享连接认证；接入权限已有设计。 | 连接认证尚不等于每个智能体的独立授权；正式契约缺少授权管理、撤销和遗忘能力。 |
 | 信息变化 | 稳定身份与版本；拒绝覆盖并发更新；读取旧证据时拒绝过期引用；更新后刷新相关派生理解。 | 产品尚未完整说明纠错与现实变化的区别，以及宿主如何在交接、恢复或重新使用旧材料时沿用版本有效性保护。不能据此认定现有内核不会处理更新，或直接重建时间推理能力。 |
 
-依据：[控制契约](../../internal/contract/control.go)、[正式产品接口](../../internal/contract/product.go)、[更新与关联刷新](../../internal/core/service.go)、[证据有效性检查](../../internal/core/evidence.go)、[协作规则](../../internal/productrules/rules.go)。上述清单不构成复用许可，具体结论见[依赖审查](../tasks/information-control-and-change.md#依赖审查结论)。
+依据：[控制契约](../../internal/contract/control.go)、[正式产品接口](../../internal/contract/product.go)、更新与关联刷新（`internal/core/service.go`，历史提交 `116e0bc`）、证据有效性检查（`internal/core/evidence.go`，历史提交 `116e0bc`）、[协作规则](../../internal/productrules/rules.go)。上述清单不构成复用许可，具体结论见[依赖审查](../tasks/archive/information-control-and-change.md#依赖审查结论)。
 
 ## 工作入口
 
-- [产品能力待办](../tasks/information-control-and-change.md)：按顺序维护待做工作及完成状态。
+- [产品能力待办](../tasks/archive/information-control-and-change.md)：按顺序维护待做工作及完成状态（历史归档）。
 - [未来能力登记](../product/future-capabilities.md)：集中登记后续扩展范围。

@@ -8,7 +8,7 @@
 
 本文是 V1 大版本的唯一调度状态，只维护上一基线、当前候选、五个方向的视图、门槛、状态与证据，以及当前根因和下一验证点。机器结果仍由 Acceptance Suite 保存，本文只引用，不复制正式题目、答案、源会话或逐题证据。
 
-固定依据为[内核演进体系](../engineering/kernel-evolution-system.md)、[V0 档案](../engineering/kernel-versions/v0.md)、[产品需求](../product/requirements.md)、[整体架构](../architecture/overview.md)和[验收体系](../delivery/acceptance-system.md)。
+固定依据为[内核演进体系](../../engineering/kernel-evolution-system.md)、[V0 档案](kernel-v0-baseline.md)、[产品需求](../../product/requirements.md)、[整体架构](../../architecture/overview.md)和[验收体系](../../delivery/acceptance-system.md)。
 
 ## V0 基线与当前候选
 
@@ -49,7 +49,7 @@
 
 ## 存储方向冻结视图
 
-- 视图：[`direction-storage-deposition.json`](../../benchmarks/acceptance/suite/materials/optimization/v1/direction-storage-deposition.json)，摘要 `a6bd58a5…8609`。
+- 视图：[`direction-storage-deposition.json`](../../../benchmarks/acceptance/suite/materials/optimization/v1/direction-storage-deposition.json)，摘要 `a6bd58a5…8609`。
 - 输入：只使用与正式事实和表达不重合的合成资产；长度覆盖 V0 当前资产的最小值、p25、p50、p75、p90、p95、p99 和最大值。正式目录只做只读规模审计，不进入候选执行。
 - 主门槛：产品总存储和派生存储至少减半；权威恢复日志在反复更新后至少回收一半；每资产最多一个当前派生记录。
 - 保护：公共语义工作恢复、重复提交幂等、重复维护字节稳定、备份恢复、搜索召回均为 `1.0`；查询 p95 不超过 `600 ms`；前三方向的完整快速视图继续通过。
@@ -84,7 +84,7 @@ python benchmarks/acceptance/suite/run.py kernel-storage `
 
 ## 执行状态方向冻结视图
 
-- 视图：[`direction-execution-state.json`](../../benchmarks/acceptance/suite/materials/optimization/v1/direction-execution-state.json)，绑定前驱提交 `c9c8b48` 与 V0 聚合成本；只使用 18 项合成事实并确定性扩展为 54 项资产、三个自然批次，覆盖正式长度边界，不读取题面、答案、Gold 或正式正文。
+- 视图：[`direction-execution-state.json`](../../../benchmarks/acceptance/suite/materials/optimization/v1/direction-execution-state.json)，绑定前驱提交 `c9c8b48` 与 V0 聚合成本；只使用 18 项合成事实并确定性扩展为 54 项资产、三个自然批次，覆盖正式长度边界，不读取题面、答案、Gold 或正式正文。
 - 主门槛：同输入批量耐久写入与完整世代构建均至少减半；三次重复误差计入上界后仍须达标。
 - 保护：权威资产、派生记录、批内顺序、关闭重开、中断尾部恢复、未提交世代隔离、并发批次、公开搜索均为 `1.0`；批量上限保持 `20`，分配量不超过前驱加 `25%`，公开批量创建 p95 加重复误差不超过 `600 ms`；前四方向全部通过。
 - 淘汰条件：任一成本、正确性、并发、耐久、恢复、内存、尾延迟或已关闭方向保护失败即淘汰；快速结果不写正式 state、不晋升基线。

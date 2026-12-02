@@ -4,7 +4,7 @@
 
 长期方向与第一版架构边界见[《存储架构》](architecture.md)。
 
-针对全库驻内存与启动重建缺陷，实施合同见[《有界内存的持久化存储与检索设计》](bounded-runtime-design.md)。正式装配已接入SQLite，四个改造单元均已关闭；状态与验收边界见[改造任务](../../tasks/bounded-storage-implementation.md)。
+针对全库驻内存与启动重建缺陷，实施合同见[《有界内存的持久化存储与检索设计》](bounded-runtime-design.md)。正式装配已接入SQLite，四个改造单元均已关闭；状态与验收边界见[改造任务](../../tasks/archive/bounded-storage-implementation.md)。
 
 正式实现的处理流程、产物及真实资料体积见[《原文存入、组织与派生数据》](ingestion-and-derived-data.md)；本文保留存储原则、历史基线与增长控制边界。
 

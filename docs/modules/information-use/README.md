@@ -37,4 +37,4 @@
 
 ## 验证依据
 
-历史探索与质量归因见[历史排查与探索](../../workbench/four-package-quality.md)、[当前版本质量改进](../../tasks/task-quality-improvement.md)、[低等待探索记录](../../research/low-latency-exploration.md)与[多阶段实现记录](../../research/information-use-multistage.md)。不同宿主须分别按真实可见文本与工具契约核验实际效果，不将离线回放冒充线上真模成绩。
+历史探索与质量归因见[历史排查与探索](../../research/four-package-quality.md)、[当前版本质量改进](../../tasks/archive/task-quality-improvement.md)、[低等待探索记录](../../research/low-latency-exploration.md)与[多阶段实现记录](../../research/information-use-multistage.md)。不同宿主须分别按真实可见文本与工具契约核验实际效果，不将离线回放冒充线上真模成绩。

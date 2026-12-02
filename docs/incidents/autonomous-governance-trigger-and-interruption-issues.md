@@ -1,7 +1,7 @@
 # 自主治理触发与主线干扰问题
 
-> 状态：已解决；旧任务已精确迁移到一次合法恢复复核，未提前恢复产品写入
-> 范围：只记录并解决自主治理运行时错误触发、抢占主线和重复复核问题；不讨论或改变 Ownward 产品功能。
+> 状态：已解决（历史事故复盘）；自主治理机制及项目 Hook 已于后续退役（历史提交 `3ee9c46`），现行协作遵循[跨会话智能体协作体系](../workbench/cross-session-collaboration.md)。
+> 范围：保留自主治理运行时曾暴露的真实触发误判、状态机闭环缺口与执行税事故，作为通用智能体工程防复发依据；不代表当前启用 Governor 或对应 Hook，也不改变 Ownward 产品功能。
 
 ## 问题表象
 
@@ -440,6 +440,16 @@ trigger = event:main-agent-stop
 - 确定性回归覆盖连续普通消息、Stop 字节级无副作用、压缩后的 `SessionStart(source=compact)` 恰好创建并复用一份固定复核、结构化触发去重、显式完成失败关闭、旧请求与已接受未应用结果迁移、七个迁移中断点恢复；`go test ./...`、`doctor` 及真实 Codex 0.149.0 冷启动普通消息预检均通过，冷启动返回 `COLD_START_OK` 且未被治理指令抢占。
 
 现有旧任务尚未取得恢复 Review 的 Governor 结论，因此产品修改仍按设计关闭；原治理所有者在真实恢复边界消费并应用这一份 Review 后即可从保留的工作包继续。这是修复后的合法恢复过程，不是残留的 Stop 阻断，也不会由普通消息自动触发。
+
+## 八、同体系关联闭环缺口与演进归档（历史溯源）
+
+以下整合保留同一历史自主治理体系后续暴露并验证关闭的关联问题事实与 Git 溯源，供通用智能体工作流与状态机设计防复发参考（对应临时议事/旧运行手册/旧治理任务单已退出工作树，完整原文可按所列历史提交回溯）：
+
+1. **人类暂停出口缺少持久化恢复入口（`docs/incidents/governance-runtime-issue-review.md`，历史提交 `a9261a8`）：** Governor 返回 `product_decision_required` 或 `external_input_required` 时，`apply-review` 曾直接清空工作包并置暂停，而 `UserPromptSubmit` 与 `SessionStart` 均未将用户答复绑定回原暂停事项；依赖对话记忆手工重跑在上下文压缩后会断链。修复确立了唯一持久化 `pending_intervention` + `resolve-intervention` 显式状态转换，只保存脱敏决策摘要并跨压缩可恢复。
+2. **`continue` 误走新建工作包分支丢失连续性事实（`docs/incidents/governance-runtime-issue-review.md`，历史提交 `a9261a8`）：** `apply-review` 曾将 `continue`、`replan`、`stage_complete` 合并调用 `packetFromProposal`，导致每次压缩/恢复后的正常 `continue` 都重置 `started_at`、`last_evidence_at`、检查点与失败签名，使监督失去识别停滞与重复失败的连续事实。修复将首次建立拆为 `start`，`continue` 严格只刷新批准令牌并保留全部连续性事实。
+3. **关于“强制空白上下文以保证独立判断”的误判裁决（`docs/incidents/governance-runtime-issue-review.md`，历史提交 `a9261a8` L150、201、209）：** 核查明确裁决“要求 Governor 必须以空白父线程历史启动”属于误判、禁止实施——独立判断应由职责分工、权威证据优先级和先核事实后看状态的审查顺序保障，强行剥离背景只会丢失用户已说明的语境并放大重复阅读成本。
+4. **旁支短任务执行税与全局快照自失效（`docs/tasks/autonomous-governance-efficiency-guidance-optimization.md` 场景二，历史提交 `3ee9c46`）：** 2026-08-24 `06:59:51–07:20:43` 撰写一份 8 分钟即可完成的短文档总计耗时 **20 分 51 秒**（30 次顶层 `exec`、44 个子进程），根因为：① 旁支任务错误消费主目标 Review 并串行等待；② 反馈校验绑定全局仓库工作树快照，文档自身写入即导致已返回反馈作废形成自我失效循环；③ Windows Hook 每次成功工具调用经 PowerShell 包装启动平均耗时 **~1.2 秒**，相对原生二进制热态 **~24 毫秒** 放大约 50 倍。
+5. **顾问模式与三文件当前态收敛验证（`docs/incidents/autonomous-governance-runtime-actual-behavior.md` 第十一节，历史提交 `3ee9c46`）：** 后续通过 `advisory-v2`（`6306f48`）与 `current-state-v1`（`06366a1`）移除 `PreToolUse` / `Stop` 控制语义，收敛为 `state.json` / `review-request.json` / `review.json` 三份固定当前态与 fail-open Hook，并通过治理模块 Go 测试、`go vet` 与 CLI 构建、`doctor` 隔离自检、项目 Schema 与可复用 Skill 资产一致性检查、Hook 集合与禁止控制语义检查、真实旧状态迁移与重复加载、`--ephemeral` 真实 Codex 冷启动，以及以两份当前态需求规范为唯一判据的最终对抗式复审（未发现任务范围内真实偏差）。其余已退出工作树的早期治理规划与实现任务可按提交追溯：`b656731`（`docs/research/autonomous-development-system-draft.md`）、`6306f48`（`docs/tasks/autonomous-governance-runtime-alignment.md`）、`06366a1`（`docs/tasks/autonomous-governance-current-state-convergence.md`）、`3ee9c46`（`docs/workbench/autonomous-development-governance-design.md`）。
 
 ## 用户提示词
 

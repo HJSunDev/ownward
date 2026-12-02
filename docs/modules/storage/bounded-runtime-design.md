@@ -1,6 +1,6 @@
 # 有界内存的持久化存储与检索设计
 
-本文是存储底座重设计的技术合同；执行待办与进度见[改造任务](../../tasks/bounded-storage-implementation.md)。长期职责由[存储架构](architecture.md)规定，现状和容量证据见[原文存入、组织与派生数据](ingestion-and-derived-data.md#累计容量与启动成本评估)。设计参数和读量估算不代表已取得的产品性能成绩。
+本文是存储底座重设计的技术合同；历史执行待办与分阶段验收状态见[改造任务](../../tasks/archive/bounded-storage-implementation.md)。长期职责由[存储架构](architecture.md)规定，现状和容量证据见[原文存入、组织与派生数据](ingestion-and-derived-data.md#累计容量与启动成本评估)。设计参数和读量估算不代表已取得的产品性能成绩。
 
 ## 1. 目标与边界
 
@@ -8,7 +8,7 @@
 
 本设计替换资产与派生状态的物理存储、索引执行和全量加载接口，保留原文、身份、修订、语义产物、向量计算、检索评分、授权、遗忘与迁移语义。运行时制品变更须重算模型空间身份，旧向量仅在兼容性验证成立后迁移，不能冒用旧身份。理解和判断继续由外部智能完成，不增加模型步骤，不通过减少关系、缩减取证或改变提示词降低资源成本。
 
-当前缺陷跨越 `assetlog.Store.items`、`Lexical.documents`、`derived.Index.records/blocks/organized` 和 `ListCurrent()/AllWithEmbeddings()`；必须整体拆除其全库物化依赖。仅保存索引快照、设置Go内存参数或把数组改成内存映射不能满足目标。
+历史改造起点（已随提交 `73a5ad4` 清退旧双轨平文件实现，并经 `15c4dd3` 收敛至 `SQLiteFormat = 2`）：早期平文件架构的全库物化依赖曾跨越 `assetlog.Store.items`、`Lexical.documents`、`derived.Index.records/blocks/organized` 与 `ListCurrent()/AllWithEmbeddings()`；本设计整体拆除了全库驻内存前提，由单库有界 SQLite 与流式接口承接。仅保存索引快照、设置 Go 内存参数或把数组改成内存映射不能满足目标。
 
 ## 2. 确定的技术选择
 
@@ -43,22 +43,22 @@ SQLite提供事务、磁盘B树、分页读取和恢复；资源约束仍由Ownw
 └─ scratch/                     # 分批处理、流式请求与排序的可清理工作文件
 ```
 
-原有受主机保护的密钥与恢复材料继续使用既定保护区，不写入普通资产导出。文件目录不进入资产身份。正常运行只允许一个活动数据库；迁移中的数据库不开放业务。`assets` 中的锁与格式标记是兼容隔离入口，不是第二份资产库；迁移前其中的旧日志按第8节处理。
+本机运行态双令牌（`runtime/mcp-service.json` 与 `runtime/mcp-control.json`）由显式操作系统文件权限（POSIX `0700/0600`、Windows 当前用户受保护 DACL）隔离保护，不写入普通资产备份。文件目录不进入资产身份。正常运行只允许一个活动数据库；迁移中的数据库不开放业务。`assets/.ownward.lock` 与 `assets/manifest.json`（`active-v1` / 迁移期 `migrating-v2`）共同作为新旧版本互斥与格式隔离入口，不是第二份资产库；格式迁移规则见第 8 节。
 
-下表规定逻辑表组和必要索引；实现可在表组内拆表，不能改变权威归属或引入全库内存副本。
+下表列出当前主库（`SQLiteFormat = 2`，共 `46` 张持久非 `TEMP` 表 + `11` 张按需 `TEMP` 表，真实 DDL 见 `internal/boundedstore/store.go:413-446`、`retrieval_schema.go:4-40`、`maintenance_schema.go:5-60`、`originals.go:18`、`organization_jobs.go:14`、`deployment.go:410`、`compat.go:44`）的表组归属与核心键约束；实现可在兼容升级中演进，但不能改变权威归属或引入全库内存副本。
 
-| 表组 | 主要内容与键 | 必要索引／约束 |
+| 表组（46 张持久表全覆盖） | 主要内容与主键 | 必要索引／约束 |
 | --- | --- | --- |
-| `assets`、`asset_payloads`、`asset_chunks` | 资产ID、当前修订、种类、时间、来源、正文摘要值与长度；正文按64 KiB字节块无损保存 | 资产ID唯一；正文按 `payload_id, chunk_no` 定位；块记录累计字节与字符位置，跨块读取保持原文顺序。 |
-| `asset_contexts`、`explicit_relations` | 用户明确给出的场景与关系、定位及说明 | 资产归属索引、关系目标反向索引；与当前修订一起生效。 |
-| `control_root`、授权／撤销／删除／操作回执表 | 体系身份、活动实例、控制修订、当前授权、删除屏障、接续回执及清理进度 | 按主体、目标资产、操作身份定向查找；不得启动时加载全部回执、墓碑或授权对象。 |
-| `generations`、`organizations`、`organization_payloads` | 派生世代、模型空间、资产修订、组织快照、原有语义结果及处理状态 | 每个世代和资产只有一个活动组织版本；较大负载分块，保留完整语义内容。 |
-| `units`、`mentions`、`links`、`link_endpoints` | 证据单元、对象提及、关系含义、方向、条件与定位 | 组织版本归属；源端、目标端和对象词项索引；定位引用当前原文，不复制完整正文。 |
-| `dependencies`、`semantic_jobs` | 实际输入资产修订、使用的派生快照、有效工作身份及待处理原因 | 输入到依赖者、资产到工作索引；工作队列落盘，内存只保留正在执行的工作。 |
-| `reclaim_jobs` | 已退出使用的负载／组织／索引版本、回收原因、预计字节及分批游标 | 与发布或作废决定同事务登记；按对象版本唯一、按待执行状态领取；不复制待删除正文。 |
-| `lexical_documents`、`terms`、`postings` | 资产词项频率、文档长度、当前词法版本、全库文档数和总词数 | 倒排按 `term, asset_id, lexical_version` 排序；仅当前资产和词法版本参与统计与评分。 |
-| `vectors` | 世代、向量空间、资产ID及修订、向量二进制 | 每份有效资产一个向量；按空间和资产ID可顺序读取；不经过JSON/Base64转换。 |
-| `vector_blocks`、`vector_filter_pages`、`vector_members`、`vector_delta` | 块身份、格式版本、各维范围、两级编码与误差上界、向量身份映射、尚未归块的有效向量引用 | 筛选页与原向量分开存放；块成员唯一归属，映射绑定向量修订；同一快照内每份有效向量恰好位于一个活动块或增量区。 |
+| `assets`、`payloads`、`content_chunks`、`asset_originals` | 资产 ID、当前修订、种类、时间、载荷指针、正文摘要/长度及可选来源原件；正文与明细按 `64 KiB` 分块保存于 `content_chunks(payload, part, ordinal)` | `assets(id)` 唯一；`content_chunks` 主键 `(payload, part, ordinal)`，跨块读取保持原文顺序；`asset_originals(asset)` 与所属资产共享读取可见性、引用回收及遗忘擦除屏障；辅助索引 `assets_payload`、`pending_payloads`。 |
+| `explicit_links`、`source_epochs` | 用户明确给出的关系（含 `qualifies` 与 rune 定位）`explicit_links(payload, ordinal)`、来源更正纪元 `source_epochs(id)` | 反向索引 `explicit_target(target, payload, ordinal)`；与当前修订同一写事务生效，用于跨资产依赖 `0 ms` 级联失效。 |
+| `store_meta`、`store_compat`、`storage_migration`、`authority_header`、`access_header`、`forget_operations`、`forget_targets`、`controlled_copies`、`operation_receipts` | 格式/纪元元数据、兼容契约、激活迁移对账、单库体系与访问控制头（含 `deletion_epoch`）、统一遗忘状态账本、在途受控副本台账与 `operation_receipts(system, principal, id)` 幂等回执 | 全部按定向主键查找（`receipt_generation` 辅助收敛）；不得启动时加载全部回执、墓碑或遗忘记录。 |
+| `generations`、`derived_state`、`organizations`、`organization_heads`、`organization_headers`、`organization_chunks`、`organization_contexts`、`organization_execution` | 派生世代、活动世代指针、组织元信息（含 `source_epoch` 与 `snapshot`）、活动组织头索引、组织头部 `organization_headers(organization)`、分块负载 `organization_chunks(organization, ordinal)`、上下文与执行租约 | 唯一部分索引 `organizations_active(gen_id, asset) WHERE state='active'`；较大组织负载按 `64 KiB` 分块，保留完整语义内容。 |
+| `graph_units`、`graph_links`、`graph_explicit`、`graph_names`、`navigation_cursors` | 证据单元 `graph_units(organization, id)`、有据关系 `graph_links(organization, ordinal)`、显式目标 `graph_explicit(organization, target)`、对象名倒排 `graph_names(term, organization)` 与历史兼容游标表 | 正反向邻接索引 `graph_forward`、`graph_reverse` 及单元指纹索引 `graph_unit_fingerprint`；定位引用当前原文，不复制完整正文。 |
+| `dependencies`、`semantic_jobs`、`invalidation_jobs` | 生成依赖 `dependencies(organization, asset, revision, snapshot)`（含 `source_epoch`）、待组织队列 `semantic_jobs(asset)` 与失效传播队列 `invalidation_jobs` | 反向依赖索引 `dependencies_input(asset, organization)`；工作与失效队列落盘，内存只保留正在执行的工作。 |
+| `reclaim_jobs`、`derived_reclaim`、`reclaim_estimates`、`staging_owners`、`rebuild_state` | 已退役正文载荷回收 `reclaim_jobs(payload)`、派生对象回收 `derived_reclaim(kind, id)`、退役字节账本 `reclaim_estimates`、工作区所有权登记 `staging_owners(kind, id)` 与重建状态 | 与发布或作废决定同事务登记；按对象身份唯一领取，不复制待删除正文。 |
+| `lexical_documents`、`lexical_payload_ids`、`postings`、`lexical_contexts`、`lexical_stats` | 载荷文档长度 `lexical_documents(payload)`、紧凑整型编号映射 `lexical_payload_ids(id, payload)`、倒排 `postings(term, payload)`、上下文索引 `lexical_contexts(payload, ordinal)` 与全库统计 `lexical_stats` | `postings` 主键 `(term, payload)`（整型载荷号），配反向索引 `postings_document(payload, term)`；仅当前活动资产载荷参与统计与评分。 |
+| `vectors` | 组织级原始 512 维向量与摘要 `vectors(organization, data, digest)` | 每个有效组织至多一条原向量，直接保存二进制，不经过 JSON/Base64 转换。 |
+| `vector_blocks`、`vector_filter_pages`、`vector_members`、`vector_delta` | 向量块头与范围、两级筛选页 `vector_filter_pages(key, data, digest)`、块成员映射 `vector_members(block, ordinal)`、尚未归块的增量引用 `vector_delta(organization, space)` | 筛选页与原向量分开存放；唯一归属索引 `vector_member_owner(organization, block)`、空间索引 `vector_blocks_space` 与 `vector_delta_space`；同一快照内每条有效向量恰好位于一个活动块或增量区。 |
 
 组织完整记录保留已有语义字段，查询索引只保存查找需要的键和引用。相同组织版本内的定位、条件正文按引用复用，不为正反向索引复制整份组织内容；迁移不得借此丢弃解释、条件或生成依赖。
 
@@ -68,37 +68,33 @@ SQLite提供事务、磁盘B树、分页读取和恢复；资源约束仍由Ownw
 
 ### 4.1 预算与计量
 
-保留[完整产品资源阈值](../../../benchmarks/acceptance/suite/adapters/product_resource/thresholds.json)的270 MiB进程树工作内存验收边界，不在本设计中提高阈值。计量覆盖服务、本地模型及Ownward宿主连接器；外部智能体自身不计入，但不能漏算项目提供的代理进程。该指标是受支持负载下的峰值合同，不宣称操作系统能靠缓存参数强制保证RSS不越界。
+保留[完整产品资源阈值](../../../benchmarks/acceptance/suite/adapters/product_resource/thresholds.json)的 `270 MiB` 完整进程树工作内存验收边界，不在本设计中提高阈值。计量覆盖服务、本地模型（`llama-server`）及 Ownward 宿主连接器；外部智能体自身不计入，但不能漏算项目提供的代理进程。该指标是受支持负载下的峰值合同，不宣称操作系统能靠缓存参数强制保证 RSS 不越界。
 
-以下为可调工作区的上界，不能同时满额分配；最终按整个产品的剩余预算受理任务。所有缓冲、对象复制、驱动和Go堆外开销都必须有归属。
+**现行生产硬配额（`SQLiteFormat = 2`，实现见 `internal/resourcebudget`）：** 受理前按所需工作区申请额度，释放后复用；SQLite 缓存与 Go 软限制仅辅助执行。服务进程内共享预算硬上限精确锁定为 **`20,480 KiB`（`20.000 MiB`）**，划分为四块互不越界的配额：
 
-| 项目 | 分项上界 | 执行方式 |
+| 配额分块 | 现行生产硬界 | 执行方式与职责 |
 | --- | ---: | --- |
-| SQLite页缓存总和 | 8 MiB | 常态先分配4 MiB：写连接2 MiB、两个读连接各1 MiB；有余量才扩大，连接池不自行扩张。 |
-| 正文片段、元数据与有效性热点缓存 | 合计2 MiB | 共用按字节计量的缓存；键包含资产修订、组织快照及必要控制修订，不缓存整库。 |
-| 检索工作区 | 合计8 MiB | 每个重查询最多4 MiB；先受理一个，只有总预算足够才受理第二个。读取批次不超过1 MiB，查找表、页号、Top-K及游标均计入，超额排序落盘。 |
-| 写入、整理发布、压实与迁移工作区 | 合计4 MiB | 一个后台重工作通道；64 KiB流式读写，超出部分使用磁盘临时表。 |
-| 接入解码、结果编码与传输缓冲 | 合计2 MiB | 流式传输或按页编码，排队只存请求身份和暂存位置，不保留大请求对象。 |
-| 非模型进程的固定代码、驱动、连接器和Go运行时 | 纳入56 MiB非模型总预算 | 按服务与连接器实测核算，不把初始24 MiB估计当成固定事实；不含下述独立峰值余量，不能漏算堆外分配。 |
+| 1. 控制保留池（`reserved`） | `4,096 KiB` | 供 `backup`（`3,072 KiB`）与控制读写/遗忘屏障（`128 KiB`）专用，不受普通前台或后台背压阻塞。 |
+| 2. 开库常驻 SQLite 页缓存 | `4,224 KiB` | 固定连接池（写连接与两个读连接）常驻页缓存（`4 MiB + 128 KiB`），连接池不自行扩张；剩余普通动态池为 `12,160 KiB`。 |
+| 3. 后台动态硬子上限（`backgroundMax`） | `3,840 KiB` | 统一约束短向量后台微批（`512 KiB`）、`Maintain` 常规维护批次（`256 KiB`，见 `maintenance.go:152`）、`PackVectors` 向量归块（`3,072 KiB`，见 `vectors.go:142`）、词法重建组（`1,024 KiB`）及流式 `rebuild` 工作区（`3,584 KiB`）；当 `foregroundWaiters > 0` 时主动让渡。 |
+| 4. 前台免竞争保底通道 | `>= 8,320 KiB` | `12,160 − 3,840 = 8,320 KiB`（`>= 2 × 4,096 KiB` 余 `128 KiB`），从算术上保证任意后台满载下至少两个并行 `4 MiB` 前台流无需等待后台释放即可获批。 |
 
-分配关系固定为：`可用非模型预算 = 270 MiB − 模型峰值预留 − 独立余量`；非模型部分取该值与56 MiB分项总上界中的较小值。独立余量至少8 MiB，不得用于常规任务分配。模型仍沿用既有模型、精度和调用配置，预留覆盖启动、短查询、既定长度分段和批量存入峰值；不能靠截短资料或降低精度满足预算。
+该 `20,480 KiB` 进程内预算不包含独立本地模型子进程 RSS，完整进程树仍受 `<= 270 MiB` 总上限约束。向量块目录、紧凑编码、查询结果缓存和过滤集合同样落盘或计入共享预算；不得另加随资料量增长的常驻码表、全量压缩向量或资产ID集合。并发超出执行槽时排队，排队时间计入用户等待，不能用串行化掩盖延迟。
 
-[旧运行时测量](../../../benchmarks/vector-model-evaluation/results/embeddinggemma-runtime-optimization/llama-q8/resources.json)的模型峰值约220 MiB仅作为原始估计。修复后的完整运行时按200 MiB预留；单元二完整检索装配显示服务与连接器合计约52 MiB，原48 MiB分项估计不足，非模型预留据此调整为56 MiB。三项合计`200＋56＋8＝264 MiB`，270 MiB产品总上限与独立余量不变。常态采用较小页缓存，重工作在预算不足时共享执行机会，并保留1 MiB控制工作区；不用过紧的Go软限制牺牲大资料处理效率。[单元二证据](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-unit-two-20260916.json)。维护接入后继续复核实际峰值，不能把各项工作区上界直接相加当成实际分配。
+#### 历史容量推演与隔离修复实测依据（2026-09-16，非现行分项分配表）
 
-受理前按所需工作区申请额度，释放后复用；SQLite缓存与Go软限制仅辅助执行。现行 `SQLiteFormat = 2` 服务在 `internal/resourcebudget` 中将进程内共享预算硬上限精确锁定为 **`20,480 KiB`（`20.000 MiB`）**，划分为四块互不越界的配额：① 控制保留池 `reserved = 4,096 KiB`（供 `backup` `3,072 KiB` 与控制读写 `128 KiB` 专用）；② 开库常驻 SQLite 页缓存 `4,224 KiB`（`4 MiB + 128 KiB`，使普通动态池剩余 `12,160 KiB`）；③ 后台动态硬子上限 `backgroundMax = 3,840 KiB`（统一约束短向量后台微批 `512 KiB`、`maintain` 向量归块 `3,072 KiB`、词法重建组 `1,024 KiB` 及调优为 `3,584 KiB` 的流式 `rebuild` 工作区，且 `foregroundWaiters > 0` 时主动让渡）；④ 前台免竞争保底通道恒余 `>= 8,320 KiB`（`>= 2 × 4,096 KiB` 余 `128 KiB`），从算术上保证任意后台满载下至少两个并行 `4 MiB` 前台流无需等待后台释放即可获批。该进程内预算不包含独立模型子进程 RSS，完整进程树仍受 `<= 270 MiB` 总上限约束。
+以下保留 2026-09-16 设计立项及早期单元验证期间的进程树拆解与 `llama.cpp` 内存超限排障证据（现行进程内分配以上方 `20,480 KiB` 四分块硬合同为准）：
 
-**实施前实测（2026-09-16）：超限根因已定位，隔离修复成立。** 原最小装配的短批量峰值为272.32／271.59 MiB；补测较长合法查询后，原向量运行时所在进程树达到666.98 MiB。原因是现用llama.cpp的EmbeddingGemma计算图不产生词预测结果，输出分配器却仍按“词表大小×输入输出位置数”分配并清零词预测缓冲。仅消除Windows控制台开销不足以解决这一问题。[原装配证据](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-assembly-precheck-20260916.json)。
-
-修复限定于EmbeddingGemma嵌入模式：不分配该无用缓冲，其他模型及模式不变。下表使用相同编译器、同一C接口验证程序、原GGML计算后端，以及相同SQLite、连接器和5 MiB实际持有工作区；唯一变量为上述分配条件。
+- **早期进程树分项推演：** [旧运行时测量](../../../benchmarks/vector-model-evaluation/results/embeddinggemma-runtime-optimization/llama-q8/resources.json)模型峰值约 `220 MiB`；修复后完整运行时按 `200 MiB` 预留；单元二完整检索装配实测服务与连接器合计约 `52 MiB`，按早期设计曾设非模型预留 `56 MiB`（原估计 `48 MiB` 不足，含页缓存 8 MiB / 热点 2 MiB / 检索 8 MiB / 后台 4 MiB / 编解码 2 MiB 理论上限与 Go 运行时开销）加独立余量 `8 MiB`，合计 `200 + 56 + 8 = 264 MiB <= 270 MiB`（[单元二证据](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-unit-two-20260916.json)）。
+- **实施前超限根因定位与隔离修复（2026-09-16）：** 原最小装配的短批量峰值为 `272.32 / 271.59 MiB`；补测较长合法查询后，原向量运行时所在进程树达到 `666.98 MiB`。原因是现用 `llama.cpp` 的 EmbeddingGemma 计算图不产生词预测结果，输出分配器却仍按“词表大小 × 输入输出位置数”分配并清零词预测缓冲。仅消除 Windows 控制台开销不足以解决这一问题（[原装配证据](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-assembly-precheck-20260916.json)）。
+- **隔离对照与单元一验证：** 修复限定于 EmbeddingGemma 嵌入模式（不分配该无用缓冲，其他模型及模式不变）。使用相同编译器、同一 C 接口验证程序、原 GGML 计算后端，以及相同 SQLite、连接器和 5 MiB 实际持有工作区对照如下：
 
 | 隔离对照 | 进程树峰值 | 结果一致性 |
 | --- | ---: | --- |
-| 原分配逻辑 | 664.78 MiB | 与正式运行时输出一致 |
-| 修正分配逻辑 | 204.97 MiB | 短／长查询、中英文资料及批量共6组、39个512维向量逐字节一致；数据库保真、回滚、快照、检查点和完整性校验通过 |
+| 原分配逻辑 | `664.78 MiB` | 与正式运行时输出一致 |
+| 修正分配逻辑 | `204.97 MiB` | 短／长查询、中英文资料及批量共 6 组、39 个 512 维向量逐字节一致；数据库保真、回滚、快照、检查点和完整性校验通过 |
 
-上述小样只证明隔离修复成立，C接口验证程序没有进入正式版。[隔离材料](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-assembly-recovery-20260916.json)。单元一随后统一重建完整运行时并更新制品和空间身份；6组、39个向量与修复前逐字节一致。实际存取代码经stdio、连接器、HTTP及SQLite贯通，在4线程、无额外Go内存限制的条件下，服务、模型及连接器合计峰值217.46 MiB，保留52.54 MiB余量。[装配证据](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-unit-one-20260916.json)。这是已实现存取范围的验收，完整检索、并发维护和迁移交付仍按后续执行单元验证。
-
-向量块目录、紧凑编码、查询结果缓存和过滤集合同样落盘或计入共享预算；不得另加随资料量增长的常驻码表、全量压缩向量或资产ID集合。并发超出执行槽时排队，排队时间计入用户等待，不能用串行化掩盖延迟。
+上述小样只证明隔离修复成立，C 接口验证程序没有进入正式版（[隔离材料](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-assembly-recovery-20260916.json)）。单元一随后统一重建完整运行时并更新制品和空间身份；6 组、39 个向量与修复前逐字节一致。实际存取代码经 stdio、连接器、HTTP 及 SQLite 贯通，在 4 线程、无额外 Go 内存限制下合计峰值 `217.46 MiB`（[装配证据](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-unit-one-20260916.json)）。
 
 ### 4.2 达到预算时的行为
 
@@ -119,13 +115,13 @@ SQLite提供事务、磁盘B树、分页读取和恢复；资源约束仍由Ownw
 | 路径 | 确定的改造 |
 | --- | --- |
 | 宿主stdio → Ownward连接器 | 在SDK读取之前，以64 KiB缓冲将JSON负载落入受保护暂存区，流式解析RPC信封；SDK只收到不超过64 KiB的内部参数投影。大字符串及列表通过本次调用的只读引用交给工具适配器，不先构造完整字符串或切片。 |
-| 连接器 → 本地／远程HTTP服务 | 出站 `RoundTripper` 将内部投影还原为原协议的JSON字节流；服务端在认证HTTP中间件之后、SDK处理器之前执行相同的落盘与投影。不得把本机文件路径或内部引用通过网络交给远端。 |
+| 连接器 → 本机回环 HTTP 服务（`mcp-http`） | 出站 `RoundTripper` 将内部投影还原为原协议的JSON字节流；服务端在认证HTTP中间件之后、SDK处理器之前执行相同的落盘与投影。不得把本机文件路径或内部引用通过网络传出协议边界。 |
 | MCP工具 → 产品端口 | 使用SDK低层 `Server.AddTool` 注册原公开Schema，处理器对暂存参数做等价的流式校验；不再使用会整包反序列化的泛型大负载处理器。产品端口传递可重复读取的 `ContentSource` 和按项游标；创建、更新、批量、语义提交及读取结果均不得在后续重新拼成整份对象。 |
 | 产品结果 → 服务端 → 连接器 → 宿主 | 结果使用只读快照材料及流式JSON模板，SDK处理小信封，出站适配展开正文；HTTP响应进入连接器时也先落盘再进入SDK。原有 `structuredContent` 和文本形式若均需交付，分次流式编码，不能在内存保存两份正文。 |
 
 适配器包在SDK的 `IOTransport` 读写流、HTTP处理器和客户端 `RoundTripper` 外侧，不分叉SDK或重写会话协议。内部引用由适配器生成，绑定连接、认证主体、RPC调用和字段位置，并与真实外部字段分离；外部提交的同名标记不能取得引用。工具处理器必须验证原始参数，而不是仅验证投影；适配器拒绝重复关键字段、无效转义及超出既有Schema的输入。只实现Ownward既有协议和工具结构所需的编解码；初始化、取消、通知和会话语义继续复用SDK。HTTP仍沿用当前JSON响应模式，接续材料过期须明确失败，不能假装返回完整结果。
 
-连接器内部生成的授权申请、状态查询和来源核对不经过宿主输入投影，可在64 KiB请求及响应上限内传递内联参数；仍走相同认证和服务端权限检查。原文工具与带引用的请求必须验证本连接引用，不能降级为内联转发。
+连接器内部生成的状态查询、遗忘提议/状态查询与来源核对不经过宿主输入投影，可在 64 KiB 请求及响应上限内传递内联参数；仍走相同认证和服务端权限检查。原文工具与带引用的请求必须验证本连接引用，不能降级为内联转发。
 
 stdio连接器的工具清单按MCP标准分页交付，宿主按游标获取完整清单，避免累积工具定义超过单条内部消息上限；不减少可用工具。
 
@@ -165,7 +161,7 @@ stdio连接器的工具清单按MCP标准分页交付，宿主按游标获取完
 
 #### 索引结构
 
-原向量及归一化、点积实现沿用当前代码。每块最多1,024条向量，以实际归一化后的 `float32` 值计算各维范围，等分为256个区间，编码为8位区间号，拆成两个独立的4位平面；第一级每条256字节，第二级再256字节。块头保存范围和包围球：以本块向量均值为中心，半径覆盖全部成员；成员保存身份及两级区间中点重建误差的保守上界。常量维度单独标记，最大值进入最后区间，范围和误差向外舍入，异常数值不得进入索引。
+原向量及归一化、点积实现沿用当前代码（见 `internal/boundedstore/vectors.go`）。每块最多 **992 条向量**（`vectorBlockMaxMembers = 992`，拆分为 `16` 页 × 每页 `62` 条 `filterPageMembers = 62`），以实际归一化后的 `float32` 值计算各维范围，等分为 256 个区间，编码为 8 位区间号并拆成两个独立的 4 位平面。每个过滤层每条记录占 **260 字节**（`filterRowBytes = 260`：256 字节量化码 + 4 字节 `float32` 保守重建误差上界半径），因此单张满筛选页的 `data` BLOB 为 **16,120 字节**（含 15,872 字节量化码与 248 字节半径，另有独立摘要列 `digest`），严丝合缝落入 `16 KiB` SQLite 页内且零溢出页。块头保存范围和包围球：以本块向量均值为中心，半径覆盖全部成员；常量维度单独标记，最大值进入最后区间，范围和误差向外舍入，异常数值不得进入索引。
 
 第一级定位较宽区间，第二级收紧区间；两级都只是筛选工具，最后仍使用原向量计算原分数。编码直接由向量计算，不训练新模型、不调用外部AI、不改变已有向量空间。块及编码页以有序键保存于SQLite，代码页不夹带原向量或整份组织记录；原向量按成员映射定位。
 
@@ -183,9 +179,9 @@ stdio连接器的工具清单按MCP标准分页交付，宿主按游标获取完
 
 #### 增量、更新与维护
 
-- 新向量先进入持久增量区，与组织发布同事务生效；查询合并活动块与增量区。同空间增量累计至256条或空闲整理时，后台分批归块；服务内所有可查询空间的增量合计达到1,024条，触发组织发布背压，先完成一批归块。小块可与同空间相邻小块合并，始终只重写最多1,024条，避免长期小写入形成海量空疏块。原文保存与既有资料查询保持可用，发布排队须计入组织耗时。
+- 新向量先进入持久增量区，与组织发布同事务生效；查询合并活动块与增量区。同空间增量累计至 **256 条**或空闲整理时，后台分批归块；服务内所有可查询空间的增量合计达到 **992 条**（`vectorBlockMaxMembers`），触发组织发布背压，先完成一批归块（见 `vectors.go:106`）。小块可与同空间相邻小块合并，始终只重写最多 **992 条**，避免长期小写入形成海量空疏块。原文保存与既有资料查询保持可用，发布排队须计入组织耗时。
 - 不可变块在同一快照内保持成员与范围一致；新块分批构建、验证后，短事务切换成员归属并移除对应增量项。更新先使旧向量失效，新向量进入增量区；不得将超出旧范围的新值直接写进旧块。查询不会漏查、重复计分或使用失效成员提高门槛。
-- 删除成员不必同步收紧范围，较宽上界只多做工作；失效占比达到四分之一时局部重打包，空块回收。构建只处理受影响块，在4 MiB后台预算内分批完成；不因一次写入重建全库，也不复制原向量作为第二份长期存储。持续写入下用发布背压防止增量和废弃块无界堆积。
+- 删除成员不必同步收紧范围，较宽上界只多做工作；失效占比达到四分之一（`live * 4 <= members * 3`）时局部重打包，空块回收。构建只处理受影响块，在 **3 MiB（`3,072 KiB`，见 `vectors.go:142`，受 `3,840 KiB` 后台动态硬子上限约束）** 预算内分批完成；不因一次写入重建全库，也不复制原向量作为第二份长期存储。持续写入下用发布背压防止增量和废弃块无界堆积。
 - 索引格式、计分或向量空间变更走世代构建与原子切换；普通崩溃恢复复用已提交的块和增量状态。筛选记录损坏时隔离受影响块，以校验完整的原向量精算并安排修复；原向量损坏则明确失败，不返回伪完整结果。
 
 #### 读盘与存储成本
@@ -213,11 +209,11 @@ stdio连接器的工具清单按MCP标准分页交付，宿主按游标获取完
 
 每次工具执行使用有限生命周期的一致读快照；返回身份、内容和关系来自同一有效版本，不能混用前后修订。快照在模型调用之前关闭。现行 `ownward_search` 在 `<= 256 KiB` 分块缓冲内构造 `<= 48,000` UTF-16 码元响应，续页使用同时签名绑定库四纪元与实际召回排序模式（`retrieval_mode`、`vector_space_id`、`query_vector_sha256`）的无状态游标 `srch1:`；`ownward_navigate` 使用签名压缩无状态游标 `nav3:` 实现全部分支零 SQLite 写入；并在向宿主写出任何字节前经 `AuthorizeDeliveryWithOrganizations` 递归校验全部已采用派生组织的输入纪元与子快照一致性，状态变化时明确拒绝旧游标或丢弃缓冲重算，不维持长事务等待智能体，也不把无界游标状态堆进内存或磁盘写表。
 
-## 6. 授权、遗忘与失效安全
+## 6. 控制隔离、遗忘与失效安全
 
-权限判断继续归权威层；入队、实际执行、提交和最终交付均按既有合同核验。最终交付使用最新权威控制状态，并在既有控制临界区与撤销操作排序，不能只检查任务开始时的读快照。持久化索引只是候选入口，不能凭索引命中绕过当前授权、资产状态、端点快照及生成依赖检查。
+本机同 OS 用户双令牌隔离（`bearer_token` / `control_token`）与破坏性控制判定继续归接入与权威控制层；入队、实际执行、提交和最终交付均按既有合同核验。最终交付使用最新权威控制状态，并在既有控制临界区与遗忘屏障（`deletion_epoch`）排序，不能只检查任务开始时的读快照。持久化索引只是候选入口，不能凭索引命中绕过当前删除屏障、资产状态、端点快照、`source_epochs` 及递归生成依赖检查（`AuthorizeDeliveryWithOrganizations`）。
 
-原文变更、组织替换或删除屏障提交时，同时推进持久化有效性修订并登记直接受影响项。大范围依赖失效可分批处理，但发布屏障后不得存在仍能交付受污染派生内容的窗口：未在当前修订下验证的记录，交付前沿实际生成依赖核验；环和高扇出使用有界工作区及磁盘已访问集合。有效性缓存按修订失效，不能等待后台标记走完全图才停止使用。
+原文变更、新增/修改或因遗忘撤除 `qualifies` 更正、组织替换或删除屏障提交时，同事务推进 `source_epochs` / `deletion_epoch` 并登记直接受影响项（`invalidation_jobs`）。大范围依赖失效可分批处理，但发布屏障后不得存在仍能交付受污染派生内容的窗口：未在当前纪元下验证的记录，在读路径与写出前递归校验（`AuthorizeDeliveryWithOrganizations`）均立即拦截；环和高扇出使用有界工作区及磁盘已访问集合。有效性缓存按修订与纪元失效，不能等待后台标记走完全图才停止使用。
 
 遗忘先耐久记录停止使用屏障，再按既有[清理合同](../information-control/README.md#清理覆盖与防复活)清理原文、派生、索引、暂存、WAL及受控副本。SQLite删除行或 `secure_delete` 不能单独证明完成：还需结束相关旧快照、检查点并清理日志，必要时生成不含目标的新数据库、校验切换并移除受控旧库；全过程服从预算。不能承诺清除系统外部备份或底层介质残留，沿用既有产品承诺。
 
@@ -245,7 +241,7 @@ stdio连接器的工具清单按MCP标准分页交付，宿主按游标获取完
 
 领取、引用核验、删除该批记录及推进游标在同一短写事务内完成，按依赖顺序删除子记录后删除负载；中断重做同一批不得误删当前版本。普通读取由SQLite快照隔离保护，无需为每个读者另建持久租约；结果暂存完成后释放快照。已经作废的旧版本不得重新挂为当前版本；重建以新的版本身份发布。遗忘屏障优先于任何接续，普通回收不能代替第6节要求的受控副本清除。
 
-**积压与吞吐共同受控。** 维护使用既有4 MiB后台工作区，单批删除负载最多1 MiB，页写放大同时服从WAL预算。退役字节在发布事务内记账；普通回收积压达到64 MiB时，下一次会增加积压的普通替换先等待回收。单个大对象或已预留空间的整世代切换可一次超过此阈值，后续替换须先降回阈值以内；这是暂态调度阈值，不限制用户资料大小。撤销与遗忘不受该背压阻塞。回收持续失败时保留现场并明确报错，不能继续无限积累或丢掉新旧任一份有效资料。
+**积压与吞吐共同受控。** 后台维护统一受 `3,840 KiB` 后台动态硬子上限约束：`Maintain` 常规维护批次申请 **256 KiB**（见 `internal/boundedstore/maintenance.go:152`），`PackVectors` 向量归块另按需申请 **3,072 KiB**（见 `internal/boundedstore/vectors.go:142`）；单批删除负载最多 1 MiB，页写放大同时服从 WAL 预算。退役字节在发布事务内记账；普通回收积压达到 64 MiB 时，下一次会增加积压的普通替换先等待回收。单个大对象或已预留空间的整世代切换可一次超过此阈值，后续替换须先降回阈值以内；这是暂态调度阈值，不限制用户资料大小。控制与遗忘提交不受该背压阻塞。回收持续失败时保留现场并明确报错，不能继续无限积累或丢掉新旧任一份有效资料。
 
 **空间复用与归还是两步。** 删除后的空闲页先供后续写入复用，常态保留最多8 MiB复用余量；超出余量时，维护通道执行有界的 `incremental_vacuum(64)`，每批最多归还64个空闲页（16 KiB页下为1 MiB），连同页面搬移、WAL和检查点计入成本。磁盘余量不足以覆盖已接受工作和必要维护时，暂停新的非必要空间预留，优先回收，空闲页可全部归还；不能在每次保存后重写全库。增量收缩不整理页内碎片，也不证明遗忘完成，验收需分别核对有效数据、待回收数据、空闲页和实际文件体积。[SQLite空间回收机制](https://www.sqlite.org/pragma.html#pragma_auto_vacuum)
 
@@ -271,60 +267,42 @@ stdio连接器的工具清单按MCP标准分页交付，宿主按游标获取完
 
 ## 8. 存储格式迁移
 
-这次改变物理格式，不改变信息或语义能力。现有准备资料的原文、AI组织结果和兼容向量可迁移复用；需要更新的是物理快照及其身份，不能继续让旧格式收据代表新格式，也不能要求无变化的材料重新调用AI。
+格式演进只改变物理格式，不改变信息资产或语义能力。现有资料的原文、已核验有效的 AI 组织结果和兼容向量可迁移复用；需要更新的是物理快照及其身份，不能继续让旧格式收据代表新格式，也不能要求无变化的材料重新调用 AI。
 
-### 8.1 唯一写入口与旧程序隔离
+### 8.1 现行主合同：SQLite `v1 → v2` 单目录候选前隔离迁移（`ownward migrate`）
 
-所有新存储实例及迁移、回退工具先独占原路径 `assets/.ownward.lock`，并持有到全部存储连接关闭；沿用Windows `LockFileEx`／Unix `flock` 的同一文件锁，不新增一个旧程序不认识的锁代替它。持锁期间不能移动或删除该锁文件及其目录，SQLite文件锁不代替这层新旧版本互斥。
+现行生产版本（自提交 `15c4dd3` 起落地 `SQLiteFormat = 2`：`46` 张持久表 + `11` 张按需 `TEMP` 表、`organizations / dependencies.source_epoch`、统一 `forget_operations`）对存量 `sqlite_format = 1` 数据库升级，采用全程持独占 `assets/.ownward.lock`（Windows `LockFileEx` / Unix `flock`）的七切点持久状态机（实现见 `internal/boundedstore/deployment.go` 与 `compat.go`）：
 
-旧程序的 `assetlog.ensureManifest` 只接受已知格式且不读取 `storage.json`。因此迁移必须在原 `assets/manifest.json` 耐久写入专用拒绝格式 `ownward.asset-log/retired-v1`，随后才构建、切换新库。旧程序运行时会先因同一目录锁被拒绝；服务停止或崩溃后会因未知格式被拒绝。清理旧正文后仍永久保留此无正文标记与锁路径，不能删空目录让旧程序自动初始化新库。全新SQLite资料库也建立相同隔离入口。
-
-`migration.json` 只保存迁移身份、源／目标相对位置与格式、原清单、阶段、检查点及校验依据，不复制用户正文或凭据。文件更新使用同目录临时文件、文件同步及平台耐久替换；Windows沿用带 `MOVEFILE_WRITE_THROUGH` 的替换，Unix替换后同步父目录。原清单和迁移意图必须先落稳，再写拒绝标记；阶段不明、身份不符或校验失败时停止开放业务，不能猜测应打开哪份库。
-
-### 8.2 执行与中断恢复
-
-1. 停止旧实例，校验源、空间与版本，取得共用目录锁。耐久保存迁移意图及原清单，再耐久写入拒绝标记；标记完成前不开始目标构建。若此阶段中断且旧程序后来写过源，下次持锁后重新识别源，不复用旧检查点。
-2. 用专用流式迁移器读取已隔离的源，将最后有效记录的归并放入目标SQLite；不得调用全库物化的旧 `Open()/All()`。检查点绑定迁移身份、源身份及位置，原文、明确语义、控制屏障、必要回执、有效组织结果及兼容向量全部保留。
-3. 分批构建物理索引并核对身份、修订、正文摘要、控制决定、依赖、向量覆盖及检索合同；不调用AI。目标库保存同一迁移身份及初始为假的 `activated` 标记，完成同步、检查点与关闭后，耐久登记目标已校验。
-4. 耐久替换 `storage.json` 指向目标，在业务写门关闭下完成启动与最小读取检查。通过后，先在目标数据库事务中将 `activated` 单向改为真，再开放任何业务变更，包括权限变更；此后只允许向前恢复，即使尚未发生第一笔用户写入也不直接回退旧库。
-5. 在 `activated=false` 且源完整时允许取消迁移：先耐久登记回退决定，再恢复旧存储指针，最后恢复原清单并同步，才允许旧入口重新写入。回退一经决定不再接续同一目标；中断后只完成回退，旧入口已开放后发生的新写入仍归源权威。
-6. 目标激活后按清单清除旧资产日志、被新库接替的旧控制／派生副本和迁移暂存，保留隔离标记与锁。清理可接续，完成前不报告迁移全部结束；遗忘覆盖尚未清除的受控源副本。清理完成后删除迁移过程文件，活动库及隔离标记保留必要的格式与身份依据。
-
-| 中断位置 | 唯一恢复方向 |
-| --- | --- |
-| 拒绝标记写入前 | 旧库仍为权威；重新持锁并核对源后再隔离，目标尚不可用。 |
-| 已隔离，构建或校验未完成 | 旧程序继续被拒绝；新版接续同一源的构建，或先耐久决定回退再恢复旧入口。 |
-| 指针已切换，目标未激活 | 业务写门保持关闭；完成目标检查，或按固定顺序回退，不能仅凭指针存在就接受写入。 |
-| 目标已激活 | 只从目标接续；拒绝恢复旧清单，目标不可用时明确进入恢复处理，不回退陈旧数据。 |
-| 已决定回退，尚未收尾 | 只恢复源入口并废弃目标；不因目标文件看似完整而重新切过去。 |
-
-这些文件与数据库不组成跨介质原子事务，安全性来自上述持锁、耐久顺序和单向决定。恢复须交叉核对迁移身份、指针与目标激活标记；矛盾或无法确定时失败关闭。缺少指针但存在隔离标记或目标库时，不得初始化为空库。
-
-迁移是一次格式升级维护，不是每次启动流程。空间不足时在切换前停止并保留源，不通过删除唯一原文腾空间；源与目标及工作文件的峰值磁盘空间必须提前估算。
-
-### 8.3 SQLite `v1 → v2` 单目录候选前隔离迁移（`ownward migrate`）
-
-从 `sqlite_format = 1` 向 `sqlite_format = 2`（`46` 张持久表 + `11` 张按需 `TEMP` 表、`organizations / dependencies.source_epoch`、统一 `forget_operations`）演进采用全程持独占 `assets/.ownward.lock` 的七切点持久状态机：
-
-1. **M0-a（意图登记）→ M0-b（候选前隔离生效）：** 先写 `migrate.json{source_id, target_id, phase:"preparing"}`（此时磁盘尚无候选副本），随后在创建任何候选目录前原子将 `assets/manifest.json` 置为 `migrating-v2(source_id)`——旧 `v1` 程序在打开 SQLite 前即被 `migrating-v2` 阻断，杜绝源库继续写入或提前完成遗忘。
+1. **M0-a（意图登记）→ M0-b（候选前隔离生效）：** 先写 `migrate.json{source_id, target_id, phase:"preparing"}`（此时磁盘尚无候选副本），随后在创建任何候选目录前原子将 `assets/manifest.json` 置为 `ownward.deployment-marker/migrating-v2`（绑定 `source_id`）——旧 `v1` 程序在打开 SQLite 前即被 `migrating-v2` 阻断，杜绝源库继续写入或提前完成遗忘。
 2. **M1/M2（写时复制转换与校验）：** 复制并转换 `stores/<target_id>`，无损映射历史遗忘操作，并对旧活动组织执行三步核验（递归修订/快照有效、递归闭包全部资产具备 `operation_receipts` 正常发布回执证明且零外部 `qualifies` 边才继承精确 `source_epoch`，否则 100% 保留原文并保守退役重排 `semantic_jobs`），通过 `VACUUM`、`integrity_check` 与计数核对。此阶段执行 `ownward migrate --abort` 必须先递归物理删净 `stores/<target_id>` 再恢复 `active-v1(source_id)`。
 3. **M3-a（待切换日志）→ M3-b（`storage.json` 唯一不可逆提交切点）→ M3-c（双指针就位）：** 原子替换 `storage.json -> target_id` 一经完成即不可逆提交至 `<target_id>`（此后禁止 `--abort`）；随后原子更新 `manifest.json -> active-v1(target_id)`。
-4. **M4（删源前置四重确认与收口）：** 仅当持锁确认 `migrate.json`、`storage.json`、`manifest.json` 与 `<target_id>` 激活状态四重一致后，物理删净 `stores/<source_id>` 并移除 `migrate.json`；在此之前 `<target_id>` 的 `finishForget` 严禁将任何 `cleaning` 遗忘提前置为 `complete`。含未发布历史草稿（`owner_drafts > 0`）的旧库须先经 `ownward export-drafts` 导出并在持锁复核摘要一致后方可转换。
+4. **M4（删源前置统一收口门禁）：** 仅靠 `migrate.json`、`storage.json`、`manifest.json` 与 `<target_id>` 指针一致**不足以删源**；物理删除 `stores/<source_id>` 前须通过 `verifyAndFinalizeSwitchedMigrationLocked`（`internal/boundedstore/migrate.go:1331`）统一裁决——核验目标库 v2 契约、`system_id` 及流式存活权威资产/正文分块摘要与迁移基准及源库逐项一致，确认源目录归属与受控副本一致，并先持久化绑定源目录的可续接回收凭据（`SourceReclaimTicket`）后方可删源并移除 `migrate.json`。即便全部指针一致，只要目标库缺失原文分块、源/目标权威摘要失配或源目录归属/回收凭据校验不通过，实现均**拒绝收尾并保留源库与迁移日志**；在完成删源收口前，`<target_id>` 的 `finishForget` 严禁将任何 `cleaning` 遗忘提前置为 `complete`。含未发布历史草稿（`owner_drafts > 0`）的旧库须先经 `ownward export-drafts` 导出并在持锁复核摘要一致后方可 `--drop-drafts` 转换。
 
-## 9. 实现落点与顺序
-
-| 落点 | 必须完成的变化 |
+| 迁移中断位置 | 唯一恢复方向 |
 | --- | --- |
-| `contract`／`authorityport` | 将内核需要的全量列表改为定向元数据、正文范围读取、受快照约束的游标；显式关闭资源。批处理接口不得隐含全库切片。 |
-| `authoritysubstrate`／新SQLite存储实现 | 保留唯一权威、授权与控制提交边界；资产、操作回执和相关控制决定按各自合同在事务内成立。旧 `assetlog` 仅用于受控旧格式读取和迁移。 |
-| `derived`／`retrieval` | 从全库对象持有者改成持久化索引的读写与执行器；实现向量两级筛选、保守上界、精算及增量合并，保留原评分、关系语义、候选预算和过滤。 |
-| `core` | 将查询、组织工作领取、失效、遗忘、世代构建、快照和维护改为定向或流式执行；发布与回收登记同事务，落实积压背压及空间归还，保留有效性检查。 |
-| 接入／装配／生命周期 | 共享预算、固定连接池、受控并发、流式大负载、取消释放和启动状态；取消成功装配对全库重建的依赖。 |
-| 备份、迁移与测试材料适配 | 识别存储格式；复用未变化的语义材料，迁移生成新的物理快照身份；实现共用旧目录锁、拒绝格式标记和中断状态机，旧二进制不得误用新快照。 |
+| M0-b（`migrating-v2` 写入）前 | 源 `v1` 库仍为权威；持锁核对后重新开始迁移或清理未完结意图。 |
+| M0-b 后、M3-b（`storage.json` 切换）前 | 旧 `v1` 程序持续被 `migrating-v2` 阻断；可续跑 `ownward migrate` 完成转换，或执行 `ownward migrate --abort` 先删净 `<target_id>` 再恢复 `active-v1(source_id)`。 |
+| M3-b（`storage.json` 已切换至 `<target_id>`）后 | **只允许向前收口（M3-c → M4）**，严禁回退旧源；未完成 M4 删源前，任何 `cleaning` 遗忘均不得提前报完成。 |
+
+迁移是一次显式格式升级维护，不是每次启动流程。空间不足时在切换前停止并保留源，不通过删除唯一原文腾空间；缺少 `storage.json` 但存在隔离标记、`migrate.json` 或目标库时失败关闭，绝不初始化为空库。
+
+### 8.2 历史溯源：早期平文件日志（`assetlog`）向 SQLite 初次迁移（已随 `73a5ad4` 退役）
+
+早期从平文件 `assetlog` 首次迁入 `SQLiteFormat = 1` 时，确立了“沿用共用目录锁 `assets/.ownward.lock` + 在 `assets/manifest.json` 写入旧程序拒绝标记（当年为 `ownward.asset-log/retired-v1`）+ 过程台账（当年为 `migration.json`）+ `activated` 单向提交切点”的隔离与防双写原则（历史源码见提交 `116e0bc`）。该平文件读取与迁移路径已于 2026-11-19 随 `73a5ad4` 清退，现行生产二进制不再包含平文件 `assetlog` 读取器或 `migration.json` 切换逻辑；上述共用目录锁与 `assets/manifest.json` 隔离边界继续由 §8.1 现行 `v1 → v2` 迁移与日常部署沿用。
+
+## 9. 实现落点与职责映射
+
+| 落点 | 现行职责边界 |
+| --- | --- |
+| `internal/contract` | 定义定向元数据、流式正文读取、受快照约束的游标与稳定产品/语义/向量端口；显式关闭资源，批处理接口不隐含全库切片。 |
+| `internal/boundedstore` | 承担单库 `SQLiteFormat = 2` 权威资产（含 `asset_originals`）、控制头、遗忘账本与受控副本屏障、持久化词法/向量/图索引、两级 `16,120 B` 筛选页、后台维护回收、`ownward migrate` 与备份恢复。 |
+| `internal/core` | 承担流式存取、前台确定性落盘、短文本本地向量微批与无守护追平、自适应单轮直取（`usable_directly`）、无状态 `srch1:` / `nav3:` 检索导航、交付点递归组织有效性重验及流式 `rebuild`。 |
+| `internal/informationcontrol` 与 `internal/resourcebudget` | 分别守护本机控制准入与遗忘闭环，以及 `20,480 KiB` 四分块进程内共享内存硬预算与前台防饥饿抢占。 |
+| `internal/assembly` 与 `cmd/ownward` | 承担显式封存组合校验、`mcp-http` 共享回环守护、本机双令牌隔离（`mcp-service.json` / `mcp-control.json`）、流式编解码适配（`rpcstream`）及交互式 TTY 遗忘控制面。 |
 
 ### 9.1 可行性验证与实现验收的边界
 
-前置验证只消除可能推翻关键机制或技术路线的不确定性，以足以决定实施或修改方案的最小隔离切片取得证据，不计入正式执行单元。它不提前完成整套实现或穷尽功能与故障场景，也不证明产品已经通过验收；已成立且依赖未变的证据直接复用。具体验证项、结果及接续状态统一维护在[改造任务](../../tasks/bounded-storage-implementation.md)。
+前置验证只消除可能推翻关键机制或技术路线的不确定性，以足以决定实施或修改方案的最小隔离切片取得证据，不计入正式执行单元。它不提前完成整套实现或穷尽功能与故障场景，也不证明产品已经通过验收；已成立且依赖未变的证据直接复用。历史改造阶段记录与验收边界见[改造任务](../../tasks/archive/bounded-storage-implementation.md)。
 
 第4.1节的隔离修复不能替代正式运行时集成与资源核验；正式构建、完整接入行为、并发控制、WAL收敛及迁移恢复随对应执行单元实现并验证，第10节的验收义务不减少。验证代码不自动进入正式产品。
 

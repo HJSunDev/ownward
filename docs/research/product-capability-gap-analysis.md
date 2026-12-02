@@ -1,8 +1,8 @@
 # 产品能力差距分析
 
-> **定位与历史基线说明（2026-11）：** 本文保留 2026-09-10 基于早期提交 `57b2842` 形成的跨设备共享与控制能力差距分析。经[核心记忆地基收敛与架构重整](../tasks/core-memory-foundation-convergence.md)裁决，当前版本聚焦打穿第 1 层核心记忆引擎（现行全局结构见[Ownward 架构概述](overview.md)），跨地点远程托管、多主体审批与计划性位置交接已归入[长期能力渐进支持需求](../product/future-capabilities.md)（F08）作为远期演进参考。
+> **定位与历史基线说明（2026-11）：** 本文保留 2026-09-10 基于早期提交 `57b2842` 形成的跨设备共享与控制能力差距分析。经[核心记忆地基收敛与架构重整](../tasks/core-memory-foundation-convergence.md)裁决，当前版本聚焦打穿第 1 层核心记忆引擎（现行全局结构见[Ownward 架构概述](../architecture/overview.md)），跨地点远程托管、多主体审批与计划性位置交接已归入[长期能力渐进支持需求](../product/future-capabilities.md)（F08）作为远期演进参考。
 
-本文记录产品定位与跨设备使用能力之间的差距判断；现行产品要求以[产品需求](../product/requirements.md)为准，完成标准以[第一版交付定义](../delivery/first-version-delivery-definition.md)为准，早期工作包过程记录见[工作包待办](../tasks/information-control-and-change.md)。
+本文记录产品定位与跨设备使用能力之间的差距判断；现行产品要求以[产品需求](../product/requirements.md)为准，完成标准以[第一版交付定义](../delivery/first-version-delivery-definition.md)为准，早期工作包过程记录见[工作包待办](../tasks/archive/information-control-and-change.md)。
 
 ## 产品目标与核心体验
 
@@ -17,8 +17,8 @@
 | 判断 | 必须保住的产品价值与依据 |
 | --- | --- |
 | 唯一体系、共同使用一致 | 各智能体在授权范围内使用同一权威及有效版本；并发修改不能丢失已经接受的更新，不要求用户维护多份信息或做多端同步。见[长期能力渐进支持需求](../product/future-capabilities.md)。 |
-| 部署位置自由 | 产品定义不绑定桌面、云端或某类设备；未来演进跨位置交接时须延续信息身份、控制权与使用关系，可达性是部署条件而非产品身份。见[架构演进方向](evolution-direction.md)。 |
-| 任意形态共享同一产品 | 软件智能体、机器人、车辆、无人机及未来形态遵循同一产品关系；新增外层接入适配不应要求改造资产或内核语义。见[Ownward 架构概述](overview.md)。 |
+| 部署位置自由 | 产品定义不绑定桌面、云端或某类设备；未来演进跨位置交接时须延续信息身份、控制权与使用关系，可达性是部署条件而非产品身份。见[架构演进方向](../architecture/evolution-direction.md)。 |
+| 任意形态共享同一产品 | 软件智能体、机器人、车辆、无人机及未来形态遵循同一产品关系；新增外层接入适配不应要求改造资产或内核语义。见[Ownward 架构概述](../architecture/overview.md)。 |
 | 用户参与最少、权限清楚可控 | 技术准备由系统承担；普通智能体使用权与破坏性控制权严格隔离，不可逆遗忘须经用户可信确认。见[用户掌控信息](../product/information-control.md)。 |
 
 共同访问不等于外部缓存自动更新：已交付材料在交接、恢复或再次使用时如何核对变化，由[信息随用户变化](../product/information-change.md)与[信息变化架构](../modules/information-change/README.md)负责。

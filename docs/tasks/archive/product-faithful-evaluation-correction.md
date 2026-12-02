@@ -42,4 +42,4 @@
 
 ## 结果
 
-主动检索干净校准为 `4/4`，零重试、中断和限流；随后三版在同一 20 题非盲集合上均为 `20/20`。V2 的累计墙钟 `261.608 s`、检索均值 `90.55 ms`、P95 `126 ms`、数据量 `730,994 B` 均为最低，因此选择冻结 V2 作为后续唯一候选基线。完整身份与报告摘要见[机器证据](../../benchmarks/acceptance/suite/iteration/evaluation-correction/product-faithful-comparison.json)。本结果不构成正式分数或晋升。
+主动检索干净校准为 `4/4`，零重试、中断和限流；随后三版在同一 20 题非盲集合上均为 `20/20`。V2 的累计墙钟 `261.608 s`、检索均值 `90.55 ms`、P95 `126 ms`、数据量 `730,994 B` 均为最低，因此选择冻结 V2 作为后续唯一候选基线。完整身份与报告摘要见[机器证据](../../../benchmarks/acceptance/suite/iteration/evaluation-correction/product-faithful-comparison.json)。本结果不构成正式分数或晋升。

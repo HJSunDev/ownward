@@ -8,7 +8,7 @@
 
 产品内核已有稳定 `semantic-capability/v1` 与 `product-capability/v1`，问题不在内核。耦合发生在演进与验证控制层：业务编排曾直接依赖 Codex App Server、认证路径、进程错误、worker 调度和 Codex 命名的检查点，使更换外部智能必须同时改生成、语义、Reader、Judge、成本与恢复代码。
 
-终态遵守[架构总纲](../architecture/overview.md)的窄腰：业务角色 → `ownward.external-intelligence/v1` → 具体适配器。业务角色保留自己的提示、Schema、工具预算、评分和完成条件；稳定端口统一结构化 turn、动态工具、用量、超时、重试、并发和恢复身份；供应商适配器独占进程、认证与事件格式。
+终态遵守[架构总纲](../../architecture/overview.md)的窄腰：业务角色 → `ownward.external-intelligence/v1` → 具体适配器。业务角色保留自己的提示、Schema、工具预算、评分和完成条件；稳定端口统一结构化 turn、动态工具、用量、超时、重试、并发和恢复身份；供应商适配器独占进程、认证与事件格式。
 
 ## 实现与边界
 
@@ -38,6 +38,13 @@
 - 角色资格分别覆盖验证题生成、独立质量准入、语义组织、Reader 主动工具闭环与 Judge；机器结果位于 `.tmp/external-intelligence/opencode-go-qwen3.8-flash-qualification-v2`、`...-v3` 与 `opencode-go-qwen3.8-flash-quality-admission-v2`。
 - 稳定端口、双适配器、选择/身份隔离、Schema、失败和恢复测试通过；正式 Acceptance state、V0/V1 证据及当前产品均未改写。
 
+### 历史补充：项目外外部智能工具边界审查（2026-09-19）
+
+以下记录摘存自原协作板 `docs/workbench/ingestion-latency-collaboration.md`（历史提交 `3ee9c46` 第 69–71 行）：
+
+- **审查对象与结果（2026-09-19）：** 针对项目外 Qoder 外部智能工具完成完整独立审查、集中修复与复审，关闭 Qoder 结束事件校验、完整响应收尾、队列截止时间与管道超时回收四项缺陷。
+- **验证与适用边界：** **104** 项外部客户端测试、**12** 项 Node 回归与 **5** 组独立边界验证通过，**977** 项文件身份首尾一致，迁移与原百炼／Go 兼容成立。本轮修复仅涉及项目外 Qoder 工具与专用测试，**无真实模型调用**、无正式题集续跑、无 Git 写操作；完整复审报告与关闭记录位于外部智能工具根下的 `review/r2/report.md` 与 `review/closure.json`，历史在线成绩和旧验收失败均保留原边界。
+
 ## 使用边界
 
-项目只保留通用端口与测试规则；供应商客户端、认证与服务切换、专用验证由外部工具维护。安装与配置见[测试支持说明](../../benchmarks/support/README.md)。上述成绩是记录当时版本的历史证据；正式长运行仍须经过原有preflight与身份绑定，不能复用不同provider的检查点。
+项目只保留通用端口与测试规则；供应商客户端、认证与服务切换、专用验证由外部工具维护。安装与配置见[测试支持说明](../../../benchmarks/support/README.md)。上述成绩是记录当时版本的历史证据；正式长运行仍须经过原有preflight与身份绑定，不能复用不同provider的检查点。

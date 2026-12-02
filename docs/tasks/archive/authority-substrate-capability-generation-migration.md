@@ -1,7 +1,7 @@
 # 权威基座—能力世代架构迁移
 
 > **状态**：已完成；第 1—8 项已在同一终态组合、唯一 v6 binding 与唯一 v3 state 上完成验证。
-> **职责**：把当前实现迁移到[《架构总纲》](../architecture/overview.md)规定的目标架构。总纲只定义“是什么”，本文负责“如何从现状到达”。
+> **职责**：把当前实现迁移到[《架构总纲》](../../architecture/overview.md)规定的目标架构。总纲只定义“是什么”，本文负责“如何从现状到达”。
 
 ## 一、目标
 
@@ -11,8 +11,8 @@
 
 ## 二、依据与基线
 
-- 唯一目标架构：[《架构总纲》](../architecture/overview.md)。
-- 产品边界：[《产品需求》](../product/requirements.md)。
+- 唯一目标架构：[《架构总纲》](../../architecture/overview.md)。
+- 产品边界：[《产品需求》](../../product/requirements.md)。
 - 当前实现、测试和证据只确定迁移起点，不得反向降低目标架构。
 - 开始迁移时，机械冻结当前活动产品、已晋升内核、研发候选、配置、直接依赖、有效证据和可观察行为；三者必须分别登记，不得以源码 HEAD、研发候选或对话结论代替活动事实。
 - 现有记录将 V0 标为唯一正式基线，并另行保留已经完成内核迭代的 V1 候选及内部证据；第 1 项必须按制品、活动状态和原始证据核定真实关系。架构迁移只能改变承载边界，不能重新解释、降级、重新实现或丢弃 V1 的实现、配置、直接依赖、能力表现、有效证据及未晋升状态。
@@ -45,7 +45,7 @@
 
 ### 第 1 项冻结终态
 
-唯一冻结起点是 [`frozen-baseline.json`](../../benchmarks/acceptance/migration/v1/frozen-baseline.json)，只读校验入口是 [`check_frozen_baseline.py`](../../benchmarks/acceptance/migration/v1/check_frozen_baseline.py)。它复用 Acceptance Binding、不可变绑定代次、检查点和证据清单，不写入 Suite state，也不形成第二套候选生命周期。源码提交 `a2c8c6d` 只登记为迁移时的源码快照，不是未来组件身份。
+唯一冻结起点是 [`frozen-baseline.json`](../../../benchmarks/acceptance/migration/v1/frozen-baseline.json)，只读校验入口是 [`check_frozen_baseline.py`](../../../benchmarks/acceptance/migration/v1/check_frozen_baseline.py)。它复用 Acceptance Binding、不可变绑定代次、检查点和证据清单，不写入 Suite state，也不形成第二套候选生命周期。源码提交 `a2c8c6d` 只登记为迁移时的源码快照，不是未来组件身份。
 
 | 对象 | 机械核定的真实状态 | 制品、配置与证据 |
 | --- | --- | --- |
@@ -80,7 +80,7 @@
 
 ### 第 2 项第一条问题链终态
 
-版本化契约位于 [`internal/contract`](../../internal/contract)，以强类型产品端口和可摘要的契约目录共同表达当前产品语义：
+版本化契约位于 [`internal/contract`](../../../internal/contract)，以强类型产品端口和可摘要的契约目录共同表达当前产品语义：
 
 | 契约 | 当前实现对应关系 | 本轮边界 |
 | --- | --- | --- |
@@ -93,7 +93,7 @@
 
 接入、产品规则和装配说明另有同版本机器契约，用于完整描述当前组合而不扩展未来接入。协作规则原文已从内核文件移动到独立 `productrules` 包，`core.CollaborationRules` 保留等价别名，运行行为不变。
 
-唯一组合描述是 [`current-collaborative.json`](../../manifests/compositions/v1/current-collaborative.json)：它以 7 个角色、9 项版本化组合契约和 69 个直接内容文件描述当前协作产品的权威基座、内核、语义、向量、接入、产品规则及现有命令装配，当前组合身份为 `bdebd16f…8bc5`。组件身份只包含内容摘要、契约定义内容摘要、非秘密配置和声明的直接依赖，组合身份只包含组件身份及依赖图。候选提交 `3e712f2` 与迁移来源只在 `audit` 中登记，不参与任何身份；令牌、PID、端口和活动数据不进入清单。装配角色明确绑定 `internal/assembly.Open` 与 collaborative 产品语义，活动装配在打开产品资源前确定性初始化或校验同一组合的控制状态。
+唯一组合描述是 [`current-collaborative.json`](../../../manifests/compositions/v1/current-collaborative.json)：它以 7 个角色、9 项版本化组合契约和 69 个直接内容文件描述当前协作产品的权威基座、内核、语义、向量、接入、产品规则及现有命令装配，当前组合身份为 `bdebd16f…8bc5`。组件身份只包含内容摘要、契约定义内容摘要、非秘密配置和声明的直接依赖，组合身份只包含组件身份及依赖图。候选提交 `3e712f2` 与迁移来源只在 `audit` 中登记，不参与任何身份；令牌、PID、端口和活动数据不进入清单。装配角色明确绑定 `internal/assembly.Open` 与 collaborative 产品语义，活动装配在打开产品资源前确定性初始化或校验同一组合的控制状态。
 
 只读入口：
 
@@ -107,7 +107,7 @@ go run ./cmd/ownward-composition verify `
 
 ### 第 2 项装配终态
 
-唯一入口位于 [`internal/assembly`](../../internal/assembly)。构建与开发阶段对上述源清单、68 个内容文件和直接依赖做完整机械校验；同一封存清单由 [`embed.go`](../../manifests/compositions/v1/embed.go) 原样嵌入发布二进制。正式 CLI 与实际拥有产品运行时的 HTTP MCP 服务在首次 `assembly.Open` 时，把相邻向量包的清单摘要、能力、空间、维度及全部技术制品反绑到内置组合身份，完整校验只执行一次且在产品状态或共享描述符发布前完成。stdio 父连接器进入共享服务协调前只校验内置组合、相邻向量清单绑定和必要路径存在；匹配服务已运行时直接复用，不读取完整模型或运行时内容。三类入口均不发现或读取源码仓库、源码文件和 `.tmp`，也没有组合路径参数；共享服务身份直接包含内置组合身份。正常请求仍在同一 Go 进程内直接调用。
+唯一入口位于 [`internal/assembly`](../../../internal/assembly)。构建与开发阶段对上述源清单、68 个内容文件和直接依赖做完整机械校验；同一封存清单由 [`embed.go`](../../../manifests/compositions/v1/embed.go) 原样嵌入发布二进制。正式 CLI 与实际拥有产品运行时的 HTTP MCP 服务在首次 `assembly.Open` 时，把相邻向量包的清单摘要、能力、空间、维度及全部技术制品反绑到内置组合身份，完整校验只执行一次且在产品状态或共享描述符发布前完成。stdio 父连接器进入共享服务协调前只校验内置组合、相邻向量清单绑定和必要路径存在；匹配服务已运行时直接复用，不读取完整模型或运行时内容。三类入口均不发现或读取源码仓库、源码文件和 `.tmp`，也没有组合路径参数；共享服务身份直接包含内置组合身份。正常请求仍在同一 Go 进程内直接调用。
 
 迁移差分曾对三种构造语义分别覆盖规则、创建与更新、读取、检索与导航、维护与重建、退化、持久结果和幂等关闭；第 8 项终态删除产品旧构造器后，同一测试夹具只在 `_test.go` 中显式建立等价输入，不再形成生产兼容面。内置组合漂移、语义错绑、空选择及随包向量错绑均在资源工厂调用前失败，资产、派生、运行、控制和 Acceptance 状态不产生副作用。真实隔离发布回归从不含 `.git`、源码、`manifests/` 和 `.tmp` 的目录启动正式二进制，CLI 与共享 MCP 均完成装配；篡改相邻向量清单会由两者快速拒绝，篡改技术制品会由首次运行时完整校验拒绝，而重复父连接器只复用身份匹配的既有服务。冻结清单继续证明活动产品、V0、V1、四个内部检查点和候选状态未改变。
 
@@ -117,7 +117,7 @@ go run ./cmd/ownward-composition verify `
 
 权威所有权、流式一致快照、单目录原子恢复和反向测试已经在同一组合身份下成立；第 3 项关闭。
 
-活动装配现在只打开一个 [`authoritysubstrate.Substrate`](../../internal/authoritysubstrate)。它独占现有 `data/assets` 的具体 `assetlog.Store`，向内核只暴露 `asset-authority/v1`；创建、批量创建、CAS 更新、读取、变化范围、同步、压实和备份均经该契约进入。`core.Service` 不再保存具体资产存储或执行旁路写入，具体存储的打开、关闭、恢复和组合备份生命周期只归权威基座。
+活动装配现在只打开一个 `authoritysubstrate.Substrate`（`internal/authoritysubstrate`，历史提交 `116e0bc`）。它独占现有 `data/assets` 的具体 `assetlog.Store`，向内核只暴露 `asset-authority/v1`；创建、批量创建、CAS 更新、读取、变化范围、同步、压实和备份均经该契约进入。`core.Service` 不再保存具体资产存储或执行旁路写入，具体存储的打开、关闭、恢复和组合备份生命周期只归权威基座。
 
 `data/authority/control.json` 是唯一 `control-state/v1`：当前只含活动组合身份、当前内核组件身份和 CAS 修订，并用内容摘要封装及临时文件同步替换保证完整性和原子提交。已经成立的产品授权决定也只能由权威基座保存和执行；当前产品没有这类决定，v1 不虚构授权字段或提前实现未来认证功能。首次打开只从已经校验并随发布制品封存的组合及其内核身份建立 revision 1；重复打开不改写，旧 revision 或并发决定明确冲突，截断、篡改及与当前组合错绑均在内核打开前拒绝。该状态没有改变 V0/V1 候选资格、Acceptance baseline、活动产品数据或任何验收证据。
 
@@ -131,11 +131,11 @@ go run ./cmd/ownward-composition verify `
 
 ### 第 4 项终态
 
-唯一内核世代目录是 [`catalog.json`](../../manifests/kernel-generations/v1/catalog.json)，直接说明位于同目录 [`README.md`](../../manifests/kernel-generations/v1/README.md)。V0 世代身份为 `1952f4b8…7b77`，V1 世代身份为 `5bf5e617…6b99`；身份只由稳定内核契约、历史实现的具名内容摘要、行为配置及权威基座、产品规则、语义和向量四项真实直接依赖形成。Git revision 与路径仅用于审计取回原始字节，不参与世代身份。目录的职责覆盖检查要求组织、表示、检索、派生存储、执行、语义/向量依赖、索引、资源与退化九个分面覆盖全部内核内容、配置和直接依赖；缺项、混用 V0/V1 部件、错绑依赖或身份漂移都会只读失败。
+唯一内核世代目录是 [`catalog.json`](../../../manifests/kernel-generations/v1/catalog.json)，直接说明位于同目录 [`README.md`](../../../manifests/kernel-generations/v1/README.md)。V0 世代身份为 `1952f4b8…7b77`，V1 世代身份为 `5bf5e617…6b99`；身份只由稳定内核契约、历史实现的具名内容摘要、行为配置及权威基座、产品规则、语义和向量四项真实直接依赖形成。Git revision 与路径仅用于审计取回原始字节，不参与世代身份。目录的职责覆盖检查要求组织、表示、检索、派生存储、执行、语义/向量依赖、索引、资源与退化九个分面覆盖全部内核内容、配置和直接依赖；缺项、混用 V0/V1 部件、错绑依赖或身份漂移都会只读失败。
 
 世代目录与第 1 项唯一冻结基线逐项核对：V0 仍绑定候选 `99f5190…b80e`、原二进制和 5 份既有报告，并且仍是唯一正式 Acceptance 基线；V1 仍绑定候选 `3e712f2…bf8`、原二进制以及 frontier/core/qualification/full 四个原始报告，保持未晋升且没有社区结果。目录不复制报告或 state，也不创建新的候选生命周期。`control-state/v1` 的活动内核字段只记录运行选择，校验结果明确为 `control_is_qualification=false`，因此不能替代候选资格或 Acceptance baseline。
 
-运行边界位于 [`internal/kernelgeneration`](../../internal/kernelgeneration)。`assembly.Open` 在组合完整校验后只把稳定权威、语义和向量端口交给一个完整内核世代；派生存储的打开以及 basic、organized、collaborative 三类确定构造与退化选择全部由世代边界内部完成，装配层不能暗中选择或混合派生、索引、组织和检索部件。第 4 项封存时当前组合的内核组件身份为 `b7e7a2a4…391d`；第 5 项仅因内核改为消费既有稳定语义/向量端口而更新当前组合组件身份，V0/V1 世代身份及封存实现没有变化，也没有复制权威资产、派生状态或增加网络、进程与序列化路径。
+运行边界位于 `internal/kernelgeneration`（历史提交 `116e0bc`）。`assembly.Open` 在组合完整校验后只把稳定权威、语义和向量端口交给一个完整内核世代；派生存储的打开以及 basic、organized、collaborative 三类确定构造与退化选择全部由世代边界内部完成，装配层不能暗中选择或混合派生、索引、组织和检索部件。第 4 项封存时当前组合的内核组件身份为 `b7e7a2a4…391d`；第 5 项仅因内核改为消费既有稳定语义/向量端口而更新当前组合组件身份，V0/V1 世代身份及封存实现没有变化，也没有复制权威资产、派生状态或增加网络、进程与序列化路径。
 
 迁移差分以三类明确语义的测试夹具覆盖规则、创建/更新、读取、检索/导航、维护/重建、失败与退化、持久副作用和幂等关闭；冻结的 V0/V1 报告继续提供质量、时效、资源和恢复边界且摘要逐字未变。内核目录正反测试覆盖 Git/路径隔离、直接依赖传播、混合部件、缺失职责和虚假晋升；组合校验、冻结基线、全量 Go 测试与构建、Acceptance Suite check/self-check 共同证明迁移没有生成新效果证据或改变现存候选状态。
 
@@ -143,9 +143,9 @@ go run ./cmd/ownward-composition verify `
 
 ### 第 5 项终态
 
-正式 MCP 接入现在只保存并调用 [`contract.ProductCapability`](../../internal/contract/product.go)，工具输入输出全部使用产品契约类型；服务器说明和 `ownward_rules` 都经同一 `Rules` 能力取得唯一 [`product-rules/v1`](../../internal/productrules/rules.go)，不再导入、保存或要求 `core.Service`。不依赖 `core` 的替身能力已证明接入边界与规则来源真实成立，工具名称、Schema、说明和可观察行为未变。
+正式 MCP 接入现在只保存并调用 [`contract.ProductCapability`](../../../internal/contract/product.go)，工具输入输出全部使用产品契约类型；服务器说明和 `ownward_rules` 都经同一 `Rules` 能力取得唯一 [`product-rules/v1`](../../../internal/productrules/rules.go)，不再导入、保存或要求 `core.Service`。不依赖 `core` 的替身能力已证明接入边界与规则来源真实成立，工具名称、Schema、说明和可观察行为未变。
 
-装配与内核世代只接收已经声明的 [`semantic-capability/v1`](../../internal/contract/semantic.go) 和 [`vector-capability/v1`](../../internal/contract/vector.go) 强类型端口；具体模型包和运行时类型留在边界外适配。organized 的语义能力完整身份以及向量能力、空间和维度会在权威基座、派生存储或运行状态打开前与组合声明比较，缺失、错绑或空间不一致只读失败；每次语义 Submission 还会在 Analysis 或关系进入派生状态前校验精确 Work、资产版本、装配能力身份、完成状态、候选关系与证据绑定，失败结果不被采用并进入既有 pending 退化。第 8 项已在终态验证后删除旧 Provider 适配和生产旧构造器；basic 和 collaborative 的既有显式退化选择保持不变。语义与向量端口没有资产写入、组织提交或私有权威状态操作，正常调用仍是同一 Go 进程内的直接函数调用。
+装配与内核世代只接收已经声明的 [`semantic-capability/v1`](../../../internal/contract/semantic.go) 和 [`vector-capability/v1`](../../../internal/contract/vector.go) 强类型端口；具体模型包和运行时类型留在边界外适配。organized 的语义能力完整身份以及向量能力、空间和维度会在权威基座、派生存储或运行状态打开前与组合声明比较，缺失、错绑或空间不一致只读失败；每次语义 Submission 还会在 Analysis 或关系进入派生状态前校验精确 Work、资产版本、装配能力身份、完成状态、候选关系与证据绑定，失败结果不被采用并进入既有 pending 退化。第 8 项已在终态验证后删除旧 Provider 适配和生产旧构造器；basic 和 collaborative 的既有显式退化选择保持不变。语义与向量端口没有资产写入、组织提交或私有权威状态操作，正常调用仍是同一 Go 进程内的直接函数调用。
 
 当前组合身份为 `bdebd16f…8bc5`，接入、装配和当前内核组件因真实直接内容变化分别更新为 `b98a1423…1d90`、`993a098d…acc`、`79db0eb7…ee4`；产品规则 `80919d7c…13f9`、语义 `ed65006f…e34`、向量 `391b5aa1…08c5` 和权威基座 `dc4539c8…607` 保持不变。V0 `1952f4b8…7b77`、V1 `5bf5e617…6b99` 的世代目录、生命周期、原二进制、报告摘要和 Acceptance 状态均由目录与冻结基线原样核定。
 
@@ -155,7 +155,7 @@ go run ./cmd/ownward-composition verify `
 
 ### 第 6 项第一条问题链终态
 
-[`internal/capabilitylifecycle`](../../internal/capabilitylifecycle) 已建立只在离线安全边界运行的无状态候选生命周期，唯一可脚本化入口复用 [`ownward-composition`](../../cmd/ownward-composition)：`lifecycle-inspect` 从封存组合和候选制品重建候选及目标身份，`lifecycle-prepare` 绑定通过的集成报告并原子封存不可变计划，`lifecycle-status` 经权威基座恢复状态，`lifecycle-activate` 以权威 CAS 选择下一次安全启动组合，`lifecycle-complete` 绑定观察证据接受或回退。调用方不能直接提供 `Plan`、`Validation` 或控制状态。生命周期包不复制或解析权威控制封装；状态命令只机械确认既有控制文件存在，再以 Plan 限定的 baseline/target 组合及同一内核身份调用 `authoritysubstrate.Open`，由权威基座唯一解释格式、校验活动决定、取得产品资产锁并提供读取/CAS 端口。控制缺失不会由 Plan 擅自初始化，产品仍占用权威基座时明确失败。该工具不进入正常产品请求、不会热插拔实现，也不增加轮询、网络、序列化或候选检查开销。生命周期按替换后的状态影响分类，而不按组件是否自行持久化分类：当前 `access` 不改变资产与派生状态，可以使用无状态路径；`semantic`、`vector`、`kernel`、`product-rules` 会使派生理解、向量空间、索引或行为状态失效，`authority-substrate` 会影响权威状态，均被机械拒绝进入该路径。
+`internal/capabilitylifecycle`（历史提交 `4d204b7`） 已建立只在离线安全边界运行的无状态候选生命周期，唯一可脚本化入口复用 [`ownward-composition`](../../../cmd/ownward-composition)：`lifecycle-inspect` 从封存组合和候选制品重建候选及目标身份，`lifecycle-prepare` 绑定通过的集成报告并原子封存不可变计划，`lifecycle-status` 经权威基座恢复状态，`lifecycle-activate` 以权威 CAS 选择下一次安全启动组合，`lifecycle-complete` 绑定观察证据接受或回退。调用方不能直接提供 `Plan`、`Validation` 或控制状态。生命周期包不复制或解析权威控制封装；状态命令只机械确认既有控制文件存在，再以 Plan 限定的 baseline/target 组合及同一内核身份调用 `authoritysubstrate.Open`，由权威基座唯一解释格式、校验活动决定、取得产品资产锁并提供读取/CAS 端口。控制缺失不会由 Plan 擅自初始化，产品仍占用权威基座时明确失败。该工具不进入正常产品请求、不会热插拔实现，也不增加轮询、网络、序列化或候选检查开销。生命周期按替换后的状态影响分类，而不按组件是否自行持久化分类：当前 `access` 不改变资产与派生状态，可以使用无状态路径；`semantic`、`vector`、`kernel`、`product-rules` 会使派生理解、向量空间、索引或行为状态失效，`authority-substrate` 会影响权威状态，均被机械拒绝进入该路径。
 
 正式调用顺序如下；候选制品、集成报告和观察报告分别使用代码中固定的 `ownward.stateless-candidate-artifact/v1`、`ownward.stateless-candidate-integration/v1` 和 `ownward.stateless-candidate-observation-report/v1` Schema，计划输出、生命周期目录和数据目录使用明确绝对路径：
 
@@ -177,7 +177,7 @@ go run ./cmd/ownward-composition lifecycle-complete --plan <absolute-plan.json> 
 
 ### 第 6 项第二条问题链终态
 
-派生状态能力生命周期位于带 `ownward_migration` 构建约束的 [`capabilitylifecycle`](../../internal/capabilitylifecycle)、[`derivedcandidate`](../../internal/derivedcandidate) 及对应 `core` / `derived` 离线边界；唯一可脚本化执行入口是 [`ownward-derived-lifecycle`](../../cmd/ownward-derived-lifecycle)，提供 `plan`、`prepare`、`catch-up`、`promote`、`status` 与 `observe`。`plan` 只把封存基线、独立集成报告和当前候选二进制的内置 collaborative 组合组成目标，不接受调用方自报候选身份；执行命令再次以同一二进制内置的内核、语义、向量能力、空间和维度核对计划。正常 `cmd/ownward` 不加载这些迁移实现，活动组合仍为 `bdebd16f…8bc5`，没有新增轮询、网络、序列化、模型调用或候选检查开销。`semantic`、`vector`、`kernel` 及由完整内核封装的组织、检索、派生存储变化均进入这一条派生状态路径，不能误走无状态路径。
+派生状态能力生命周期位于带 `ownward_migration` 构建约束的 `capabilitylifecycle`（`internal/capabilitylifecycle`，历史提交 `4d204b7`）、`derivedcandidate`（`internal/derivedcandidate`，历史提交 `4d204b7`） 及对应 `core` / `derived` 离线边界；唯一可脚本化执行入口是 `ownward-derived-lifecycle`（`cmd/ownward-derived-lifecycle`，历史提交 `4d204b7`），提供 `plan`、`prepare`、`catch-up`、`promote`、`status` 与 `observe`。`plan` 只把封存基线、独立集成报告和当前候选二进制的内置 collaborative 组合组成目标，不接受调用方自报候选身份；执行命令再次以同一二进制内置的内核、语义、向量能力、空间和维度核对计划。正常 `cmd/ownward` 不加载这些迁移实现，活动组合仍为 `bdebd16f…8bc5`，没有新增轮询、网络、序列化、模型调用或候选检查开销。`semantic`、`vector`、`kernel` 及由完整内核封装的组织、检索、派生存储变化均进入这一条派生状态路径，不能误走无状态路径。
 
 长耗时构建与追平只使用权威基座在独占资产锁内取得的排序版本和正文快照；锁随快照捕获立即释放，候选只写独立不可见世代，且其只读资产端口机械拒绝创建、更新、维护与备份。每轮只由上一快照到当前快照产生精确 `ChangeScope`，不反复全量重建。`promote` 和 `observe` 的最终切换重新打开权威基座并持有同一唯一写锁，只在该屏障内复核最新版本集合、完整派生身份、活动组合/内核、派生指针并执行两次 CAS；长耗时工作不占用屏障，屏障前发生的新写入会使快照不一致并失败开放。回退先在锁外把保留的上一世代增量追平；若最终屏障前又有写入，同一不可改判观察可继续增量追平到新快照后再切换，不会恢复陈旧状态或丢失已接受更新。
 
@@ -189,7 +189,7 @@ go run ./cmd/ownward-composition lifecycle-complete --plan <absolute-plan.json> 
 
 ### 第 6 项第三条问题链终态
 
-权威持久化能力生命周期位于带 `ownward_migration` 构建约束的 [`capabilitylifecycle`](../../internal/capabilitylifecycle)、[`authoritycandidate`](../../internal/authoritycandidate)、`assetlog` / `authorityport` / `authoritysubstrate` 的离线捕获边界及唯一命令 [`ownward-authority-lifecycle`](../../cmd/ownward-authority-lifecycle)。`plan` 从封存基线、按内容校验的候选制品和集成报告确定候选组件及目标组合；候选格式、稳定契约、配置和真实直接依赖共同进入计划身份，调用方不能自报活动实现。计划、追加式检查点、权威数据和候选数据必须使用互不包含的绝对目录；迁移实现不进入 `cmd/ownward` 或活动组合内容，现有组合、V0/V1 内核目录、资格和证据身份保持不变。
+权威持久化能力生命周期位于带 `ownward_migration` 构建约束的 `capabilitylifecycle`（`internal/capabilitylifecycle`，历史提交 `4d204b7`）、`authoritycandidate`（`internal/authoritycandidate`，历史提交 `4d204b7`）、`assetlog` / `authorityport` / `authoritysubstrate` 的离线捕获边界及唯一命令 `ownward-authority-lifecycle`（`cmd/ownward-authority-lifecycle`，历史提交 `4d204b7`）。`plan` 从封存基线、按内容校验的候选制品和集成报告确定候选组件及目标组合；候选格式、稳定契约、配置和真实直接依赖共同进入计划身份，调用方不能自报活动实现。计划、追加式检查点、权威数据和候选数据必须使用互不包含的绝对目录；迁移实现不进入 `cmd/ownward` 或活动组合内容，现有组合、V0/V1 内核目录、资格和证据身份保持不变。
 
 活动侧继续是真实 `authoritysubstrate` / `assetlog`，隔离候选使用不同清单和事件封装的耐久 `authoritycandidate` 适配器，而不是 mock、接口占位或同目录复制。基线捕获只在资产锁内浅拷贝不可变值头和同一控制修订，排序、内容校验与长复制在释放产品锁后完成；每轮追平只追加版本前进的变化。`promote` 不会代替 `catch-up`：候选与回退源的长复制、变化历史读取及增量重放全部在最终屏障外完成并耐久保存。最终晋升或回退重新取得唯一写入锁后，只捕获并核对双方完整快照、资产稳定身份、内容摘要、逐资产版本和最小控制状态，写必要的短检查点并执行唯一 `control-state/v1` CAS；核心 API 机械拒绝未追平双方，屏障前后的新写入会明确失败并要求再次只追平增量。最终屏障不调用 `Seed` / `ApplyChanges`，不扫描或重放变化历史。检查点只覆盖 CAS 两侧恢复，不拥有第二个活动选择。
 
@@ -205,7 +205,7 @@ go run ./cmd/ownward-composition lifecycle-complete --plan <absolute-plan.json> 
 
 依赖图明确区分产品、权威基座、内核效果、完整内核世代、产品规则、语义、向量与空间、接入、组合、二进制和发布制品。执行路径复核证明：`frontier` 使用冻结语义/向量夹具，只消费内核效果、环境、输入、观察者与验收工具，生产语义模型、向量模型、空间和权威持久化变化均不会无条件抹掉内核效果证据；`core` 才消费权威基座、内核、语义/向量能力、空间和二进制；`product` / `community` 进一步消费完整产品、接入、组合和发布制品。内核效果身份只包含内核内容、行为配置和产品规则，不再吸收生产模型或空间身份。环境、观察者和验收工具仍按 scope 独立绑定，组合身份只沿组件依赖图传播。报告接收/复核、报告执行关系与最终汇总生成分别拥有内容身份 `report-reception`、`relationship-execution`、`summary-generation`：前两者只进入真实 scope 消费者，后者只进入 `summarize` 检查点；纯 binding/state 迁移、失效与恢复代码继续属于独立证据生命周期制品。`report_relationships.py` 只承载开始资格、scope、选择和汇总来源语义，`state_relationships.py` 只承载计划、失效和恢复传播，迁移期 `relationships.py` 不再拥有执行或状态语义。三类候选生命周期制品仍以 stateless `ecbc98cb…bbfe`、derived `9e8b16c8…208c`、authority `a8864a55…02e` 登记；冻结事实中没有活动生命周期计划，故迁移收据如实记录空实例集合，没有虚构状态。
 
-一次性入口 [`migrate_evidence_identities.py`](../../benchmarks/acceptance/migration/v1/migrate_evidence_identities.py) 先逐字核验冻结 state、旧 binding、四个检查点、三条 V0 基线历史、报告和不可变清单，再封存 v6 binding 世代、原子替换唯一 state 并发布活动指针；已经迁移成早期 v5/v2 或职责未完全分离的 v6/v3 同一 state，也由该入口在保留原始 v1 来源收据的前提下原子收敛。当前迁移收据 `a8950061…451c` 继续绑定源 state `b51f6211…f033`、源 binding `bde425f2…c4b7`、源检查点 `6f9d8060…9561` 及三条历史摘要；明确报告和原始证据未重写、没有平行 state、Git 不是活动身份。迁移历史和未来基线晋升共用一条完整基线合同，加载时逐条验证报告摘要、直接依赖、证据身份与基线身份。状态提交与指针发布之间中断可由同一命令幂等恢复；源错绑、报告漂移、基线篡改或缺失封存世代均失败且不改状态，重复 `--write` 保持 state 逐字节不变。
+一次性入口 [`migrate_evidence_identities.py`](../../../benchmarks/acceptance/migration/v1/migrate_evidence_identities.py) 先逐字核验冻结 state、旧 binding、四个检查点、三条 V0 基线历史、报告和不可变清单，再封存 v6 binding 世代、原子替换唯一 state 并发布活动指针；已经迁移成早期 v5/v2 或职责未完全分离的 v6/v3 同一 state，也由该入口在保留原始 v1 来源收据的前提下原子收敛。当前迁移收据 `a8950061…451c` 继续绑定源 state `b51f6211…f033`、源 binding `bde425f2…c4b7`、源检查点 `6f9d8060…9561` 及三条历史摘要；明确报告和原始证据未重写、没有平行 state、Git 不是活动身份。迁移历史和未来基线晋升共用一条完整基线合同，加载时逐条验证报告摘要、直接依赖、证据身份与基线身份。状态提交与指针发布之间中断可由同一命令幂等恢复；源错绑、报告漂移、基线篡改或缺失封存世代均失败且不改状态，重复 `--write` 保持 state 逐字节不变。
 
 映射后 frontier/core/qualification/full 报告摘要仍分别为 `edcf96d8…1cdf`、`3b06f5d7…b446`、`50d39201…d21`、`f89024c6…81b7`，四个检查点在新直接依赖图下逐一可复用，`baseline=null` 与三条 V0 基线历史保持原义。验证覆盖 Git、无关文档与生命周期维护隔离，报告接收、关系执行及汇总生成的独立身份变化，接入/权威/观察者/环境/语义/向量/空间/内核的真实消费者集合，未来晋升完整结构，以及报告摘要、历史、依赖和基线身份篡改；未来 `summarize` 检查点机械绑定自身 `summary-generation`，不是只聚合三个来源 scope 的旧工具摘要。Acceptance Suite 139 项、迁移/冻结 9 项、check/self-check、普通与迁移构建图 Go test/build/vet、组合与 V0/V1 目录、冻结基线及迁移重复写入逐字幂等均通过。没有重跑或改写任何正式报告。
 
@@ -213,7 +213,7 @@ go run ./cmd/ownward-composition lifecycle-complete --plan <absolute-plan.json> 
 
 ### 第 8 项终态
 
-活动产品只消费 [`current-collaborative.json`](../../manifests/compositions/v1/current-collaborative.json) 封存的显式组合；终态组合身份为 `c068ae20…751e`，由 7 个组件、9 个稳定契约和 68 个直接内容文件确定。产品旧构造器、旧 Provider 适配、源码仓库发现和隐式模式选择均已从生产构建图删除；三类历史语义只由测试内夹具验证等价。普通 `cmd/ownward` 的依赖图不包含三类离线生命周期实现，正常产品二进制与请求路径仍不新增网络、进程、序列化、轮询、扫描或模型调用；候选替换只经既有显式离线入口进入。
+活动产品只消费 [`current-collaborative.json`](../../../manifests/compositions/v1/current-collaborative.json) 封存的显式组合；终态组合身份为 `c068ae20…751e`，由 7 个组件、9 个稳定契约和 68 个直接内容文件确定。产品旧构造器、旧 Provider 适配、源码仓库发现和隐式模式选择均已从生产构建图删除；三类历史语义只由测试内夹具验证等价。普通 `cmd/ownward` 的依赖图不包含三类离线生命周期实现，正常产品二进制与请求路径仍不新增网络、进程、序列化、轮询、扫描或模型调用；候选替换只经既有显式离线入口进入。
 
 Acceptance 活动读取路径只接受 `ownward.acceptance-binding/v6` 与 `ownward.acceptance-state/v3`，并强制通过唯一有效 `active.json` 指向不可变世代；即使 binding 根目录放置结构完整的 v6 文件，正式 load/execute/rebind/verify 仍会拒绝。v4/v5 binding、v1/v2 state、顶层仓库提交绑定和 binding 根目录兼容镜像已退出活动入口；旧格式仅由一次性身份迁移及冻结审计的私有入口只读解释，用于证明历史来源，不构成运行双轨。机器合同的 `execution.binding_fields` 精确固定 v6 的 `schema`、`suite_version`、`product`、`components`、`lifecycle`、`reporting`、`scopes`、`audit`。终态迁移 `9feefe1c…0724` 原子封存活动 binding 世代 `3f3171a2…` 并把唯一 state 收敛为摘要 `b5facb71…29aa`；第二次写入逐字幂等。活动 state 仍精确包含 frontier、core、qualification、full 四个检查点、三条 V0 基线历史和 `baseline=null`。四份报告摘要继续分别为 `edcf96d8…1cdf`、`3b06f5d7…b446`、`50d39201…d21`、`f89024c6…81b7`，报告文件与原始证据没有重写；V0/V1 内核世代身份仍为 `1952f4b8…7b77` 与 `5bf5e617…6b99`。
 
@@ -235,7 +235,7 @@ Acceptance 活动读取路径只接受 `ownward.acceptance-binding/v6` 与 `ownw
 
 ## 六、调度、验证与回退
 
-- 协调者依据本文依赖顺序、未完成项和最新证据，按[“持续协调项目推进”](../workbench/development-workbench.md#持续协调项目推进)选择当前价值最高的一条问题链。工作包必须说明基线、负责边界、不做什么、完成证明和安全回退点；不得跨越未成立的前置边界。
+- 协调者依据本文依赖顺序、未完成项和最新证据，按历史调度提示词 `docs/workbench/development-workbench.md#持续协调项目推进`（历史提交 `3ee9c46`；现行协作规则见[跨会话智能体协作体系](../../workbench/cross-session-collaboration.md)）选择当前价值最高的一条问题链。工作包必须说明基线、负责边界、不做什么、完成证明和安全回退点；不得跨越未成立的前置边界。
 - 开发期间只运行覆盖真实变化的最小充分验证；相同组件和直接依赖复用有效检查点，只重跑失效部分。不得反复准备环境或以数小时正式基准补偿身份、装配或等价性缺陷。
 - 状态迁移和候选准备必须幂等且可从最近有效检查点恢复；重复执行不得重复写入、改变身份或破坏当前能力。
 - V0 与 V1 分别以自身冻结输入对迁移前后入口做差分验证，覆盖输出、资产与派生副作用、冲突、失败恢复、质量、时效、资源、身份映射和状态；其他有效候选采用同一规则。直接依赖未变的证据以等价映射保留，无法证明等价即为迁移失败，不得通过重新优化内核或接受退化关闭。

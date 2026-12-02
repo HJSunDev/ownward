@@ -8,7 +8,7 @@
 
 **核心定位：信息组织与存储策略。** 在完整保留已接收原文的前提下，统筹持久化的信息类型与派生表示、生成与更新时间、组织结构与存储粒度，以及派生数据的体积增长。这些决策共同影响信息覆盖、检索准确性、依据完整性及查询时的计算与推理工作量，是系统质量、响应效率和长期维护成本的核心决定因素之一。
 
-本文说明原文如何成为可检索、可关联的信息，以及这些数据在正式检索中的使用顺序；外部智能的完整取证作答契约见[信息使用协作](../information-use/README.md)。长期约束见[存储架构](architecture.md)，语义职责见[语义理解架构](../semantics/README.md)。正式入口已接入SQLite有界存储；迁移及整体验收状态见[改造任务](../../tasks/bounded-storage-implementation.md)。
+本文说明原文如何成为可检索、可关联的信息，以及这些数据在正式检索中的使用顺序；外部智能的完整取证作答契约见[信息使用协作](../information-use/README.md)。长期约束见[存储架构](architecture.md)，语义职责见[语义理解架构](../semantics/README.md)。正式入口已接入SQLite有界存储；迁移及整体验收状态见[改造任务](../../tasks/archive/bounded-storage-implementation.md)。
 
 ## 处理流程
 
@@ -25,6 +25,7 @@
 
 语义判断仍由外部 AI 完成。存储演进不新增 AI 阶段，不改变组织材料、模型、取证预算或答案形成方式。
 
+<a id="延后组织接口"></a>
 ### 唯一确定性前台写主链与异步语义队列接口
 
 现行版本已废除双轨写入环境变量开关，将**瞬时确定性落盘 + 异步组织待办**定为唯一默认前台写主链（兼容忽略历史 `organization_mode` 入参）。可选宿主侧执行器（见[信息变化架构·可选组织执行器](../information-change/README.md#可选组织执行器)）与外部智能体共用以下队列与工作接口：
@@ -107,7 +108,7 @@
 
 ## 耗时与容量
 
-当前实现的迁移及完整链路测量见[单元四验收](../../tasks/bounded-storage-implementation.md#单元四旧资料迁移与整体交付)。历史数据与SQLite实测分开保存，不跨版本相加或替代。
+当前实现的迁移及完整链路测量见[单元四验收](../../tasks/archive/bounded-storage-implementation.md#单元四旧资料迁移与整体交付)。历史数据与SQLite实测分开保存，不跨版本相加或替代。
 
 ### 累计容量与启动成本评估
 
@@ -122,7 +123,7 @@
 
 2026-09-17 单元四初次 SQLite 装配小样本记录保留备查：当时 48 份真实资料迁移后正文 0.504 MB、SQLite 6.210 MB（较改造前 8.749 MB 减少 29.0%），完整进程树峰值 210.52 MiB、热查询 p95 约 547 毫秒、冷启动 2.02～2.86 秒（[原始记录](../../../benchmarks/acceptance/suite/adapters/product_resource/bounded-unit-four-20260917.json)）。
 
-**当前判断：内存和启动不再依赖全库物化，`20,000` 条稳态规模下的派生存储放大与运行资源均稳定受控于既定门禁内。** 持久紧凑索引采用整数内部行号、紧凑头部与对齐 `16 KiB` 页预算的 15,872 B 筛选页消除页溢出；检索用的小型临时数据仅在共享预算内缓冲，超限即落盘，原文和已提交索引仍耐久保存。[资源门禁阈值定义](../../../benchmarks/acceptance/suite/adapters/product_resource/thresholds.json)。
+**当前判断：内存和启动不再依赖全库物化，`20,000` 条稳态规模下的派生存储放大与运行资源均稳定受控于既定门禁内。** 持久紧凑索引采用整数内部行号、紧凑头部与对齐 `16 KiB` 页预算的 `16,120 B` 筛选页 `data` BLOB（每页 `62` 条 × `260 B`，其中 `15,872 B` 量化码、`248 B` 半径，另有独立摘要列）消除页溢出；检索用的小型临时数据仅在共享预算内缓冲，超限即落盘，原文和已提交索引仍耐久保存。[资源门禁阈值定义](../../../benchmarks/acceptance/suite/adapters/product_resource/thresholds.json)。
 
 ### 历史耗时
 
@@ -145,7 +146,7 @@
 | 长文档，10,479字符 | 27.04 kB | 17.59 kB | 46.77 kB | 1.73倍 |
 | 100题准备资料，4,734份来源 | 49.85 MB | 86.46 MB | 139.08 MB | 2.79倍 |
 
-前两项使用上述单用户实测产物。100题按[固定名单](../../../benchmarks/longmemeval_s/selections/stratified-100-v1.json)统计，含[第387题背景修订](../../tasks/benchmark-material-revisions.md)；在配置的评测环境根目录中，`runs/stratified-100-q387-background-v1-20260916/identity.json` 的 `materials` 固定各准备收据和产品文件身份。仅统计准备快照一次，不叠加答题时的工作副本。
+前两项使用上述单用户实测产物。100题按[固定名单](../../../benchmarks/longmemeval_s/selections/stratified-100-v1.json)统计，含[第387题背景修订](../../tasks/archive/benchmark-material-revisions.md)；在配置的评测环境根目录中，`runs/stratified-100-q387-background-v1-20260916/identity.json` 的 `materials` 固定各准备收据和产品文件身份。仅统计准备快照一次，不叠加答题时的工作副本。
 
 100题派生数据的构成如下，合计约为原文的1.73倍：
 

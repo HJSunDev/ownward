@@ -18,14 +18,14 @@
 
 ## 职责
 
-本文是 V2 大版本的唯一执行与调度状态，负责把[内核持续演进体系](../engineering/kernel-evolution-system.md)落实为可连续派发、复核、恢复和结束的任务。方法、产品、架构和验收定义仍由引用文档负责，本文不建立第二套规则。
+本文是 V2 大版本的唯一执行与调度状态，负责把[内核持续演进体系](../../engineering/kernel-evolution-system.md)落实为可连续派发、复核、恢复和结束的任务。方法、产品、架构和验收定义仍由引用文档负责，本文不建立第二套规则。
 
 固定依据：
 
-- [V1 最终测试质量偏差分析](../incidents/kernel-v1-final-benchmark-quality-gap.md)
-- [V0 版本档案](../engineering/kernel-versions/v0.md)与[V1 版本档案](../engineering/kernel-versions/v1.md)
-- [产品需求](../product/requirements.md)、[整体架构](../architecture/overview.md)与[验收体系](../delivery/acceptance-system.md)
-- [持续协调项目推进](../workbench/development-workbench.md#持续协调项目推进)
+- [V1 最终测试质量偏差分析](../../incidents/kernel-v1-final-benchmark-quality-gap.md)
+- [V0 版本档案](kernel-v0-baseline.md)与[V1 版本档案](kernel-v1-candidate.md)
+- [产品需求](../../product/requirements.md)、[整体架构](../../architecture/overview.md)与[验收体系](../../delivery/acceptance-system.md)
+- 历史调度提示词 `docs/workbench/development-workbench.md#持续协调项目推进`（历史提交 `3ee9c46`；现行协作规则见[跨会话智能体协作体系](../../workbench/cross-session-collaboration.md)）
 
 ## 目标
 
@@ -51,7 +51,7 @@
 - V0 与 V2 是彼此独立的内核身份；比较时只冻结相同的评测数据、工具、模型、提示词、评分器、配置和环境，将内核版本及其专属制品与直接依赖作为唯一预定变量。Git 提交不能替代组件、组合与执行身份。
 - 不读取、复制、改写或针对正式 LongMemEval-S 题目、答案、Gold ID 和正文进行开发；正式结果只允许抽象为通用缺陷。
 - 开发集与回归集必须依据抽象能力和根因独立构造，不得从 V0/V1 正式题目中筛选、转写或保留可还原内容；盲测生成、质量准入和候选评价彼此隔离。
-- 信息组织质量、检索与最终回答质量、端到端效率分别报告。质量优先，错误内容不能用速度抵消；效率超过真实场景可用底线同样不可接受，底线内不得因有限的耗时增加否决已证明的质量收益。按[迭代方法的评价优先级](../engineering/kernel-evolution-system.md#目标)裁决，不强制每次质量修复同时提速，不杜撰性能门槛。局部指标、资产命中或固定开发集满分不得关闭大版本。
+- 信息组织质量、检索与最终回答质量、端到端效率分别报告。质量优先，错误内容不能用速度抵消；效率超过真实场景可用底线同样不可接受，底线内不得因有限的耗时增加否决已证明的质量收益。按[迭代方法的评价优先级](../../engineering/kernel-evolution-system.md#目标)裁决，不强制每次质量修复同时提速，不杜撰性能门槛。局部指标、资产命中或固定开发集满分不得关闭大版本。
 - 已足够优秀或不限制整体结果的方向只建立回归保护，不强行修改；任何优化都必须反绑真实瓶颈。
 - 日常反馈保持分钟级，只重跑真实失效部分；正式 500 题、重复环境准备和无新证据的高成本验证禁止进入本任务。
 - 证据必须按组织准备、语义组织、索引、查询检索、证据读取、回答与裁判分段失效；查询侧候选变化不得重做仍有效的组织、语义或索引证据。高层验收只消费通用候选清单和分段汇总，不得因新增根因修改控制器或增加问题专属角色。
