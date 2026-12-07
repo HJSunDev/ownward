@@ -9,28 +9,36 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 )
 
-func execPurgeAssetForTest(t *testing.T, ctx context.Context, s *Store, opID, id string, rev uint64) {
+var testPurgeOpIDs sync.Map
+
+func execPurgeAssetForTest(t *testing.T, ctx context.Context, s *Store, label, id string, rev uint64) {
 	t.Helper()
-	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: opID,
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: id, ExpectedRevision: rev}},
-	}); err != nil {
+	rec, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: id, ExpectedRevision: rev}},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
+	testPurgeOpIDs.Store(label, rec.OperationID)
 }
 
-func purgeStateForTest(ctx context.Context, s *Store, opID string) (string, error) {
+func purgeStateForTest(ctx context.Context, s *Store, opIDOrLabel string) (string, error) {
+	resolved := opIDOrLabel
+	if v, ok := testPurgeOpIDs.Load(opIDOrLabel); ok {
+		resolved = v.(string)
+	}
 	rec, err := s.Purge(ctx, contract.PurgeRequest{
 		Action:      contract.PurgeActionStatus,
-		OperationID: opID,
+		OperationID: resolved,
 	})
 	return rec.State, err
 }
@@ -186,15 +194,16 @@ func TestLexicalWorkspaceForgetRetiresPostCloseLockedFileAndHoldsWhileBusy(t *te
 	}
 	path2 := handle2.Name()
 
-	if _, err = sB.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "busy-workspace-forget",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: meta2.ID, ExpectedRevision: meta2.Revision}},
-	}); err != nil {
+	busyRec, err := sB.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: meta2.ID, ExpectedRevision: meta2.Revision}},
+	})
+	if err != nil {
 		_ = handle2.Close()
 		t.Fatal(err)
 	}
+	testPurgeOpIDs.Store("busy-workspace-forget", busyRec.OperationID)
 	if err = sB.DrainMaintenance(ctx); err != nil {
 		_ = handle2.Close()
 		t.Fatal(err)
@@ -259,15 +268,16 @@ func TestLexicalWorkspaceCrashContinuationAndZeroNormalResidue(t *testing.T) {
 		t.Fatalf("expected 0 lexical_workspace ledger rows after clean rebuild, got %d", ledgerLeftovers)
 	}
 
-	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "crash-forget",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: meta.ID, ExpectedRevision: meta.Revision}},
-	}); err != nil {
+	crashRec, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: meta.ID, ExpectedRevision: meta.Revision}},
+	})
+	if err != nil {
 		_ = s.Close()
 		t.Fatal(err)
 	}
+	testPurgeOpIDs.Store("crash-forget", crashRec.OperationID)
 	// Simulate an interrupted pre-crash workspace left in staging_owners + on disk across reopen while locked!
 	crashName := "lexical-rebuild-999999000001"
 	crashPath := filepath.Join(dir, crashName)

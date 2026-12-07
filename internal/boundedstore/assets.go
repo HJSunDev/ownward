@@ -53,6 +53,9 @@ func (s *Store) Publish(ctx context.Context, receipt contract.MutationReceipt, v
 }
 
 func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, values []AssetWrite, before, after func(*sql.Tx) error) error {
+	if s.isShuttingDown() {
+		return ErrStoreShuttingDown
+	}
 	if len(values) > 20 || len(receipt.Results) == 0 || len(receipt.Results) > 20 {
 		return errors.New("批量变更数量无效")
 	}
@@ -69,6 +72,9 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 	}
 	return contract.Commit(ctx, func() error {
 		return s.write(ctx, func(tx *sql.Tx) error {
+			if s.isShuttingDown() {
+				return ErrStoreShuttingDown
+			}
 			if err := checkAccess(ctx, tx); err != nil {
 				return err
 			}

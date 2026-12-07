@@ -69,6 +69,20 @@ func (s controlHTTPServer) HasPendingPurge(ctx context.Context) bool {
 	return pending
 }
 
+func (s controlHTTPServer) TryBeginShutdown(ctx context.Context) (bool, error) {
+	st := s.store()
+	stopStore := func() (bool, error) {
+		if st == nil {
+			return true, nil
+		}
+		return st.TryBeginShutdown(ctx)
+	}
+	if s.control != nil {
+		return s.control.TryBeginStop(stopStore)
+	}
+	return stopStore()
+}
+
 func (s controlHTTPServer) requireControlToken(w http.ResponseWriter, r *http.Request) bool {
 	expected := []byte(s.controlToken)
 	provided := []byte(r.Header.Get(controlTokenHeader))

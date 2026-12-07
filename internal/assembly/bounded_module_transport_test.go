@@ -69,9 +69,9 @@ func TestBoundedForgetCleansTransportCopyWithoutDeletingOtherSource(t *testing.T
 	if scope.Disk.Used() < 10000 {
 		t.Fatal("transport fixture not retained")
 	}
-	_ = executePurgeRuntime(t, r, ctx, "forget-copy", []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 1}})
+	started := executePurgeRuntime(t, r, ctx, "forget-copy", []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 1}})
 	for {
-		receipt, e := r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-copy"})
+		receipt, e := r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: started.OperationID})
 		if e != nil {
 			t.Fatal(e)
 		}

@@ -50,12 +50,12 @@ func TestMaintenanceSharedVectorForgetAcrossRestart(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if _, e = s.Purge(ctx, contract.PurgeRequest{
-				Action:      contract.PurgeActionExecute,
-				OperationID: "forget-shared",
-				Scope:       contract.PurgeScopeAsset,
-				Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
-			}); e != nil {
+			sharedPurge, e := s.Purge(ctx, contract.PurgeRequest{
+				Action:  contract.PurgeActionExecute,
+				Scope:   contract.PurgeScopeAsset,
+				Targets: []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+			})
+			if e != nil {
 				t.Fatal(e)
 			}
 			if packed {
@@ -79,7 +79,7 @@ func TestMaintenanceSharedVectorForgetAcrossRestart(t *testing.T) {
 			defer s.Close()
 			s.advanceClockForTest(16 * time.Second)
 			drainTest(t, s)
-			rec, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-shared"})
+			rec, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: sharedPurge.OperationID})
 			if e != nil || rec.State != "completed" {
 				t.Fatal(rec, e)
 			}
@@ -237,16 +237,16 @@ func TestMaintenanceForgetRemovesPackedVectorMaterial(t *testing.T) {
 	if n := countTest(t, s, "SELECT count(*) FROM derived_reclaim"); n != 0 {
 		t.Fatal("baseline queue not drained", n)
 	}
-	if _, e := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "forget-vector",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
-	}); e != nil {
+	vecPurge, e := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+	})
+	if e != nil {
 		t.Fatal(e)
 	}
 	drainTest(t, s)
-	recVec, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-vector"})
+	recVec, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: vecPurge.OperationID})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -410,10 +410,9 @@ func TestMaintenanceRestoreAfterCurateAndPurgeKeepsLexicalStatistics(t *testing.
 		t.Fatal(e)
 	}
 	if _, e := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purged-before-backup",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "c", ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "c", ExpectedRevision: 1}},
 	}); e != nil {
 		t.Fatal(e)
 	}

@@ -76,6 +76,7 @@ func (s *Store) PublishAccess(ctx context.Context, h AccessHeader, expected uint
 }
 
 type accessLease struct {
+	store             *Store
 	system, principal string
 	revision, epoch   uint64
 	permission        int
@@ -95,6 +96,9 @@ var ErrAccess = errors.New("该连接未获准执行此操作，或信息体系�
 
 // BeginAccess binds a local single-system access lease at the start of an operation.
 func (s *Store) BeginAccess(ctx context.Context, _ string, permission contract.Permission) (context.Context, error) {
+	if s.isShuttingDown() {
+		return nil, ErrAccess
+	}
 	if permission == contract.ManagePermission {
 		ctx = workContext(ctx, controlWork)
 	}
@@ -108,6 +112,7 @@ func (s *Store) BeginAccess(ctx context.Context, _ string, permission contract.P
 	}
 	defer done()
 	lease := accessLease{
+		store:      s,
 		principal:  contract.LocalPrincipal,
 		permission: mask,
 	}
@@ -119,7 +124,7 @@ func (s *Store) BeginAccess(ctx context.Context, _ string, permission contract.P
 		}
 		return nil, ErrAccess
 	}
-	if lease.system == "" || stopping {
+	if lease.system == "" || stopping || s.isShuttingDown() {
 		return nil, ErrAccess
 	}
 	if op, ok := contract.Operation(ctx); ok {
@@ -135,6 +140,9 @@ func checkAccess(ctx context.Context, q querier) error {
 	lease, ok := ctx.Value(accessKey{}).(accessLease)
 	if !ok {
 		return nil
+	}
+	if lease.store != nil && lease.store.isShuttingDown() {
+		return ErrAccess
 	}
 	var revision uint64
 	var stopping bool

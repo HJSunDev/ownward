@@ -82,16 +82,16 @@ func setup(t *testing.T) (*controlTestEnv, *informationcontrol.Control, context.
 	return env, c, context.Background(), root
 }
 
-func executePurgeAssetForTest(t *testing.T, p *informationcontrol.Product, ctx context.Context, opID string, targets []contract.PurgeTarget) contract.PurgeReceipt {
+func executePurgeAssetForTest(t *testing.T, p *informationcontrol.Product, ctx context.Context, clientOpID string, targets []contract.PurgeTarget) contract.PurgeReceipt {
 	t.Helper()
 	rec, err := p.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: opID,
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     targets,
+		Action:            contract.PurgeActionExecute,
+		ClientOperationID: clientOpID,
+		Scope:             contract.PurgeScopeAsset,
+		Targets:           targets,
 	})
 	if err != nil {
-		t.Fatalf("Purge(%s): %v", opID, err)
+		t.Fatalf("Purge(%s): %v", clientOpID, err)
 	}
 	return rec
 }
@@ -197,6 +197,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 
 	front := time.Now()
 	op := executePurgeAssetForTest(t, p, owner, "forget-1", []contract.PurgeTarget{{ID: first.Information.ID, ExpectedRevision: 1}})
+	purgeOpID := op.OperationID
 	if op.State != "cleaning" && op.State != "completed" {
 		t.Fatalf("unexpected state %s", op.State)
 	}
@@ -211,7 +212,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 			t.Fatalf("未完成 %v", op)
 		case <-time.After(10 * time.Millisecond):
 		}
-		op, err = p.Purge(owner, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-1"})
+		op, err = p.Purge(owner, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeOpID})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -271,6 +272,7 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t 
 		t.Fatal(err)
 	}
 	op := executePurgeAssetForTest(t, p, ctx, "pre-backup-purge", []contract.PurgeTarget{{ID: erased.Information.ID, ExpectedRevision: 1}})
+	preBackupOpID := op.OperationID
 	deadline := time.After(5 * time.Second)
 	for op.State != "completed" {
 		select {
@@ -278,7 +280,7 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t 
 			t.Fatalf("pre-backup purge incomplete: %+v", op)
 		case <-time.After(10 * time.Millisecond):
 		}
-		op, err = p.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "pre-backup-purge"})
+		op, err = p.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: preBackupOpID})
 		if err != nil {
 			t.Fatal(err)
 		}

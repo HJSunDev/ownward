@@ -105,10 +105,10 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 	if e := initial.Validate(); e != nil {
 		return nil, e
 	}
-	if _, e := s.writer.ExecContext(ctx, authoritySchema); e != nil {
-		return nil, e
-	}
 	e := s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
+		if _, e := tx.ExecContext(ctx, authoritySchema); e != nil {
+			return e
+		}
 		var exists, isActivated, hasExistingAccess, hasAnyAssets bool
 		if e := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM authority_header WHERE singleton=1),

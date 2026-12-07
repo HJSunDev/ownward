@@ -19,6 +19,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -683,16 +684,69 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 		}
 		return ""
 	}
-	hasPendingPurge := func() bool {
-		if pg, ok := server.(interface{ HasPendingPurge(context.Context) bool }); ok {
-			return pg.HasPendingPurge(ctx)
-		}
-		return false
-	}
-
-	var inFlight atomic.Int64
+	var admissionMu sync.Mutex
+	var activeRequests int64
+	var daemonStopping bool
 	var lastActivityUnixNano atomic.Int64
 	lastActivityUnixNano.Store(time.Now().UnixNano())
+
+	isAdmitting := func() bool {
+		admissionMu.Lock()
+		stopping := daemonStopping
+		admissionMu.Unlock()
+		return !stopping
+	}
+
+	tryBeginDaemonShutdown := func(reqCtx context.Context, requireIdle bool) bool {
+		if gate, ok := server.(interface {
+			TryBeginShutdown(context.Context) (bool, error)
+		}); ok {
+			admissionMu.Lock()
+			defer admissionMu.Unlock()
+			if daemonStopping {
+				return true
+			}
+			if requireIdle {
+				if activeRequests > 0 || time.Since(time.Unix(0, lastActivityUnixNano.Load())) < opts.idleTimeout {
+					return false
+				}
+			}
+			allowed, sErr := gate.TryBeginShutdown(reqCtx)
+			if sErr != nil || !allowed {
+				if requireIdle {
+					lastActivityUnixNano.Store(time.Now().UnixNano())
+				}
+				return false
+			}
+			daemonStopping = true
+			return true
+		}
+
+		pg, hasPG := server.(interface{ HasPendingPurge(context.Context) bool })
+		if hasPG && !requireIdle {
+			if pg.HasPendingPurge(reqCtx) {
+				return false
+			}
+		}
+		admissionMu.Lock()
+		defer admissionMu.Unlock()
+		if daemonStopping {
+			return true
+		}
+		if requireIdle {
+			if activeRequests > 0 || time.Since(time.Unix(0, lastActivityUnixNano.Load())) < opts.idleTimeout {
+				return false
+			}
+		}
+		if hasPG && pg.HasPendingPurge(reqCtx) {
+			if requireIdle {
+				lastActivityUnixNano.Store(time.Now().UnixNano())
+			}
+			return false
+		}
+		daemonStopping = true
+		return true
+	}
 
 	baseHandler := server.HTTPHandler()
 	svcIdentity := opts.serviceIdentity
@@ -715,7 +769,7 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 			payload := map[string]string{
 				"service_identity":     svcIdentity,
 				"composition_identity": compIdentity,
-				"admitting":            "true",
+				"admitting":            strconv.FormatBool(isAdmitting()),
 			}
 			if sid := storeID(); sid != "" {
 				payload["store_id"] = sid
@@ -729,7 +783,7 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 				http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
-			if hasPendingPurge() {
+			if !tryBeginDaemonShutdown(request.Context(), false) {
 				http.Error(writer, "物理擦除清理仍在进行中，请等待清理完成后再停止服务", http.StatusConflict)
 				return
 			}
@@ -750,15 +804,27 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 
 	expectedControl := []byte(resolvedCtrlToken)
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		inFlight.Add(1)
-		lastActivityUnixNano.Store(time.Now().UnixNano())
-		defer func() {
-			lastActivityUnixNano.Store(time.Now().UnixNano())
-			inFlight.Add(-1)
-		}()
 		if r.Header.Get("Origin") != "" {
 			http.Error(w, "origin not supported", http.StatusForbidden)
 			return
+		}
+		isStatusOrShutdown := r.URL.Path == sharedMCPStatusPath || r.URL.Path == sharedMCPShutdownPath
+		if !isStatusOrShutdown {
+			admissionMu.Lock()
+			if daemonStopping {
+				admissionMu.Unlock()
+				http.Error(w, "服务正在停止", http.StatusServiceUnavailable)
+				return
+			}
+			activeRequests++
+			lastActivityUnixNano.Store(time.Now().UnixNano())
+			admissionMu.Unlock()
+			defer func() {
+				admissionMu.Lock()
+				activeRequests--
+				lastActivityUnixNano.Store(time.Now().UnixNano())
+				admissionMu.Unlock()
+			}()
 		}
 		if isPrivilegedControlPath(r.URL.Path) {
 			provided := []byte(r.Header.Get(controlTokenHeader))
@@ -785,16 +851,7 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if inFlight.Load() > 0 {
-						lastActivityUnixNano.Store(time.Now().UnixNano())
-						continue
-					}
-					if hasPendingPurge() {
-						lastActivityUnixNano.Store(time.Now().UnixNano())
-						continue
-					}
-					idleFor := time.Since(time.Unix(0, lastActivityUnixNano.Load()))
-					if idleFor >= opts.idleTimeout {
+					if tryBeginDaemonShutdown(ctx, true) {
 						select {
 						case shutdownRequested <- struct{}{}:
 						default:
@@ -828,9 +885,10 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	shutdownErr := httpServer.Shutdown(shutdownCtx)
 	stopRequests()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		return err
+	if shutdownErr != nil {
+		return shutdownErr
 	}
 	serveErr := <-result
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {

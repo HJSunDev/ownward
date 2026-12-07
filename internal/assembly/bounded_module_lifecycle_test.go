@@ -41,10 +41,11 @@ func TestModuleReviewForgottenPendingResultIsCleaned(t *testing.T) {
 	}
 	defer pending.Close()
 	receipt := executePurgeRuntime(t, r, ctx, "forget-pending-result", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
+	purgeOpID := receipt.OperationID
 	deadline := time.Now().Add(5 * time.Second)
 	for receipt.State != "completed" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-pending-result"})
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeOpID})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -217,10 +218,11 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 		t.Fatal("unrelated file removed", e)
 	}
 	receipt := executePurgeRuntime(t, r, ctx, "forget-crash-orphan", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
+	purgeOpID := receipt.OperationID
 	deadline := time.Now().Add(20 * time.Second)
 	for receipt.State != "completed" && time.Now().Before(deadline) {
 		time.Sleep(25 * time.Millisecond)
-		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-crash-orphan"})
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeOpID})
 		if e != nil {
 			t.Fatal(e)
 		}

@@ -18,6 +18,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
@@ -79,9 +80,8 @@ func TestB1BatchReceiptTombstonePreventsPurgedReplay(t *testing.T) {
 	}
 
 	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-a-and-s1",
-		Scope:       contract.PurgeScopeAsset,
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeAsset,
 		Targets: []contract.PurgeTarget{
 			{ID: "asset-a", ExpectedRevision: 1},
 			{ID: "asset-s1", ExpectedRevision: 1},
@@ -339,10 +339,9 @@ func TestB1PurgeHistoryEpochCarryForwardGuardsRetiredAndStaleOrgs(t *testing.T) 
 	// NEITHER retired rev 1 org (epoch=1), retired rev 2 org (epoch=3 == old_source_epoch, state='retired'),
 	// NOR stale active rev 2 org (epoch=2 < old_source_epoch=3) may advance to 4!
 	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-hist-stale",
-		Scope:       contract.PurgeScopeHistory,
-		Targets:     []contract.PurgeTarget{{ID: "c-stale", ExpectedRevision: 2}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeHistory,
+		Targets: []contract.PurgeTarget{{ID: "c-stale", ExpectedRevision: 2}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -413,10 +412,9 @@ func TestB1PurgeHistoryEpochCarryForwardGuardsRetiredAndStaleOrgs(t *testing.T) 
 	})
 
 	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-hist-clean",
-		Scope:       contract.PurgeScopeHistory,
-		Targets:     []contract.PurgeTarget{{ID: "c-clean", ExpectedRevision: 2}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeHistory,
+		Targets: []contract.PurgeTarget{{ID: "c-clean", ExpectedRevision: 2}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -512,9 +510,8 @@ func TestB1PurgeSpanRedactOriginalNeighborDriftGateAndExactScrub(t *testing.T) {
 
 	// 1. Neighbor-drift hard gate: bare "ALPHA_SECRET_7788" exists in asset_originals, but current (prefix, S, suffix) does NOT match original -> MUST reject with zero mutation!
 	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "redact-drift-reject",
-		Scope:       contract.PurgeScopeSpanRedact,
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
 			ID:               "doc-r",
 			ExpectedRevision: 2,
@@ -534,9 +531,8 @@ func TestB1PurgeSpanRedactOriginalNeighborDriftGateAndExactScrub(t *testing.T) {
 	// 2. Disambiguated unique anchor ("门禁码 ", "9527", " 与") + rev2-only secret ("NEW_REV2_ONLY_5566", 0x in original):
 	//    MUST redact "门禁码 9527" -> "门禁码 [PIN]" in BOTH current and original while preserving "订单号 9527" in BOTH!
 	recOK, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "redact-anchored-ok",
-		Scope:       contract.PurgeScopeSpanRedact,
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
 			ID:               "doc-r",
 			ExpectedRevision: 2,
@@ -571,7 +567,7 @@ func TestB1PurgeSpanRedactOriginalNeighborDriftGateAndExactScrub(t *testing.T) {
 	if err != nil || curOrg.ID != freshOrg.ID {
 		t.Fatalf("async invalidation_jobs destroyed post-redaction fresh organization: got %+v (want %s) err=%v", curOrg, freshOrg.ID, err)
 	}
-	stDone, err := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "redact-anchored-ok"})
+	stDone, err := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: recOK.OperationID})
 	if err != nil || stDone.State != "completed" {
 		t.Fatalf("expected span_redact completed after drain, got %+v %v", stDone, err)
 	}
@@ -675,12 +671,12 @@ func TestB1TwoLayerBackupWhiteBoxAndDestinationPreservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	putRetrievalAsset(t, s, domain.Information{ID: "asset-p-purged", Revision: 1, Content: "purgedtoken444 secret"})
-	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "tombstone-p",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "asset-p-purged", ExpectedRevision: 1}},
-	}); err != nil {
+	tombstoneRec, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "asset-p-purged", ExpectedRevision: 1}},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	drainTest(t, s)
@@ -762,7 +758,7 @@ func TestB1TwoLayerBackupWhiteBoxAndDestinationPreservation(t *testing.T) {
 		{"SELECT count(*) FROM lexical_contexts WHERE payload NOT IN (SELECT payload FROM searchable_assets)", &origLexCtx},
 		{"SELECT count(*) FROM explicit_links WHERE payload NOT IN (SELECT payload FROM searchable_assets)", &origLinks},
 		{"SELECT count(*) FROM postings WHERE payload NOT IN (SELECT id FROM lexical_payload_ids)", &orphanPostings},
-		{"SELECT count(*) FROM purge_operations WHERE id='tombstone-p' AND scope='asset' AND state='completed'", &tombstoneOps},
+		{"SELECT count(*) FROM purge_operations WHERE id='" + tombstoneRec.OperationID + "' AND scope='asset' AND state='completed'", &tombstoneOps},
 		{"SELECT count(*) FROM organizations", &orgRows},
 	} {
 		if err := db.QueryRow(q.sql).Scan(q.dst); err != nil {
@@ -818,10 +814,9 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 
 	// Immediately execute Purge(asset, asset-target) at t < 15s -> DrainMaintenance MUST keep state == 'cleaning'!
 	purgeRec, err := s2.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-after-reopen",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "asset-target", ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "asset-target", ExpectedRevision: 1}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -832,7 +827,7 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	if err := s2.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	stEarly, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "purge-after-reopen"})
+	stEarly, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeRec.OperationID})
 	if err != nil || stEarly.State != "cleaning" {
 		t.Fatalf("expected 15s startup observation window to hold state='cleaning', got %+v err=%v", stEarly, err)
 	}
@@ -858,7 +853,7 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	if err := s2.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	stBlocked, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "purge-after-reopen"})
+	stBlocked, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeRec.OperationID})
 	if err != nil || stBlocked.State != "cleaning" {
 		t.Fatalf("expected renewed pre-barrier lease to block completion past 15s window, got %+v err=%v", stBlocked, err)
 	}
@@ -885,7 +880,7 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	if err := s2.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	stFinal, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "purge-after-reopen"})
+	stFinal, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeRec.OperationID})
 	if err != nil || stFinal.State != "completed" {
 		t.Fatalf("expected purge to reach 'completed' once blocking lease released (unrelated lease still held), got %+v err=%v", stFinal, err)
 	}
@@ -926,10 +921,9 @@ func TestB1UpdateCarriedForwardRelationsExemptArchivedAndPurgedTargets(t *testin
 		t.Fatal(err)
 	}
 	if _, err := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-rem",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "rem-purg", ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "rem-purg", ExpectedRevision: 1}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1007,4 +1001,347 @@ func TestB1UpdateCarriedForwardRelationsExemptArchivedAndPurgedTargets(t *testin
 		t.Fatal("expected update adding a NEW relation to archived rem-arch-extra to be rejected")
 	}
 	_ = s.Abandon(ctx, stUpdBad)
+}
+
+type tinyChunkSource struct {
+	data      []byte
+	chunkSize int
+}
+
+func (ts tinyChunkSource) Open(context.Context) (io.ReadCloser, error) {
+	return &tinyChunkReader{data: ts.data, chunkSize: ts.chunkSize}, nil
+}
+
+type tinyChunkReader struct {
+	data      []byte
+	pos       int
+	chunkSize int
+}
+
+func (tr *tinyChunkReader) Read(p []byte) (int, error) {
+	if tr.pos >= len(tr.data) {
+		return 0, io.EOF
+	}
+	n := min(len(p), min(tr.chunkSize, len(tr.data)-tr.pos))
+	copy(p, tr.data[tr.pos:tr.pos+n])
+	tr.pos += n
+	if tr.pos >= len(tr.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (tr *tinyChunkReader) Close() error { return nil }
+
+func TestB1R2SingleByteAndSplitUTF8ChunkPatternMatching(t *testing.T) {
+	ctx := context.Background()
+	text := "前导中文说明一二三四五六七八九十 7 尾部段落"
+	wantStartRune := int64(len([]rune("前导中文说明一二三四五六七八九十 ")))
+	wantStartByte := int64(len("前导中文说明一二三四五六七八九十 "))
+
+	// 1-byte reads force every 3-byte UTF-8 rune to split across chunk boundaries while overlap==0!
+	for _, chunkSz := range []int{1, 2, 5, 16, ChunkBytes} {
+		src := tinyChunkSource{data: []byte(text), chunkSize: chunkSz}
+		gotHit, err := streamMatchPattern(ctx, src, "", "7", "")
+		if err != nil {
+			t.Fatalf("chunk=%d match '7': %v", chunkSz, err)
+		}
+		if gotHit.count != 1 || gotHit.startRune != wantStartRune || gotHit.endRune != wantStartRune+1 || gotHit.startByte != wantStartByte {
+			t.Fatalf("chunk=%d unexpected match: got=%+v wantRune=%d wantByte=%d", chunkSz, gotHit, wantStartRune, wantStartByte)
+		}
+		gotMiss, err := streamMatchPattern(ctx, src, "", "z", "")
+		if err != nil || gotMiss.count != 0 {
+			t.Fatalf("chunk=%d miss 'z': got=%+v err=%v", chunkSz, gotMiss, err)
+		}
+	}
+}
+
+func TestB1R2SpanRedactUnder4MiBRequestSubBudgetAndSingleByteOriginal(t *testing.T) {
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	baseCtx := context.Background()
+
+	op1 := operation("subbudget-c1")
+	st1, err := s.StageForAsset(baseCtx, mustOpKeyB1(t, op1), "subbudget-item", 0, StringSource("项目记录编号 9 初始版本"), StringSource(`{"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(baseCtx, st1, "subbudget-item"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	w1 := AssetWrite{Meta: contract.AssetMeta{ID: "subbudget-item", Revision: 1, CreatedAt: now, UpdatedAt: now, Kind: domain.KindGeneral}, Payload: st1}
+	if err := s.Publish(baseCtx, receipt(op1, w1), []AssetWrite{w1}); err != nil {
+		t.Fatal(err)
+	}
+
+	op2 := operation("subbudget-u2")
+	st2, err := s.StageForAsset(baseCtx, mustOpKeyB1(t, op2), "subbudget-item", 0, StringSource("项目记录编号 9 修订版本，附加标签 X"), StringSource(`{"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(baseCtx, st2, "subbudget-item"); err != nil {
+		t.Fatal(err)
+	}
+	w2 := AssetWrite{Meta: contract.AssetMeta{ID: "subbudget-item", Revision: 2, CreatedAt: now, UpdatedAt: now, Kind: domain.KindGeneral}, ExpectedRevision: 1, KeepOriginal: true, Payload: st2}
+	if err := s.Publish(baseCtx, receipt(op2, w2), []AssetWrite{w2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate ExecuteStream's exact 4 MiB sub-budget WITH 128 KiB already held by parsed request JSON!
+	reqBudget, err := s.budget.Acquire(baseCtx, 4*1024*1024, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reqBudget()
+	subWork, err := resourcebudget.New(4*1024*1024, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedHold, err := subWork.Acquire(baseCtx, 2*ChunkBytes, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parsedHold()
+
+	callCtx, cancel := context.WithTimeout(resourcebudget.WithContext(baseCtx, subWork), 2*time.Second)
+	defer cancel()
+
+	// Redact single-byte '9' (present 1x in original and 1x in current) and single-byte 'X' (0x in original)!
+	rec, err := s.Purge(callCtx, contract.PurgeRequest{
+		Action:            contract.PurgeActionExecute,
+		ClientOperationID: "subbudget-span-op",
+		Scope:             contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "subbudget-item",
+			ExpectedRevision: 2,
+			Spans: []contract.PurgeSpan{
+				{Selector: &domain.TextSelector{Prefix: "编号 ", Exact: "9", Suffix: " "}, Replacement: "[N]"},
+				{Selector: &domain.TextSelector{Prefix: "标签 ", Exact: "X"}, Replacement: ""},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("span_redact under 4 MiB request sub-budget failed: %v", err)
+	}
+	// Exact client_operation_id replay returns same OperationID; conflicting spans return ErrPurgeConflict; execute+operation_id is rejected!
+	replay, err := s.Purge(callCtx, contract.PurgeRequest{
+		Action:            contract.PurgeActionExecute,
+		ClientOperationID: "subbudget-span-op",
+		Scope:             contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "subbudget-item",
+			ExpectedRevision: 2,
+			Spans: []contract.PurgeSpan{
+				{Selector: &domain.TextSelector{Prefix: "编号 ", Exact: "9", Suffix: " "}, Replacement: "[N]"},
+				{Selector: &domain.TextSelector{Prefix: "标签 ", Exact: "X"}, Replacement: ""},
+			},
+		}},
+	})
+	if err != nil || replay.OperationID != rec.OperationID {
+		t.Fatalf("expected direct Store.Purge client_operation_id replay, got %+v err=%v", replay, err)
+	}
+	if _, err := s.Purge(callCtx, contract.PurgeRequest{
+		Action:            contract.PurgeActionExecute,
+		ClientOperationID: "subbudget-span-op",
+		Scope:             contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "subbudget-item",
+			ExpectedRevision: 3,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "修订版本"}, Replacement: "[M]"}},
+		}},
+	}); !errors.Is(err, contract.ErrPurgeConflict) {
+		t.Fatalf("expected ErrPurgeConflict on mismatched spans, got %v", err)
+	}
+	if _, err := s.Purge(callCtx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "disallowed-on-execute",
+		Scope:       contract.PurgeScopeHistory,
+		Targets:     []contract.PurgeTarget{{ID: "subbudget-item", ExpectedRevision: 3}},
+	}); err == nil {
+		t.Fatal("expected execute with operation_id to fail")
+	}
+}
+
+func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLeaseIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := retrievalStore(t)
+	stopMaintenance(s)
+
+	if err := s.PublishAccess(ctx, AccessHeader{System: "sys-r2", Revision: 1}, 0); err != nil {
+		t.Fatal(err)
+	}
+	authCtx, err := s.BeginAccess(ctx, "", contract.MaintainPermission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InitializeGeneration(authCtx, "space"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 3 assets: item-a, item-b, item-org
+	for _, id := range []string{"item-a", "item-b", "item-org"} {
+		op := operation("mk-" + id)
+		st, sErr := s.StageForAsset(authCtx, mustOpKeyB1(t, op), id, 0, StringSource("content for "+id), StringSource(`{"source":{"actor":"user"}}`))
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if sErr := s.prepareLexical(authCtx, st, id); sErr != nil {
+			t.Fatal(sErr)
+		}
+		now := time.Now().UTC()
+		w := AssetWrite{Meta: contract.AssetMeta{ID: id, Revision: 1, CreatedAt: now, UpdatedAt: now, Kind: domain.KindGeneral}, DeferOrganization: true, Payload: st}
+		if sErr := s.Publish(authCtx, receipt(op, w), []AssetWrite{w}); sErr != nil {
+			t.Fatal(sErr)
+		}
+	}
+
+	// Claim an organization lease on item-org BEFORE purging item-a / item-b!
+	orgLease, err := s.ClaimOrganization(authCtx, "item-org", "req-org-1", 120)
+	if err != nil || orgLease == nil {
+		t.Fatalf("ClaimOrganization(item-org): %v %+v", err, orgLease)
+	}
+
+	// Record an unrelated failed batch receipt (Asset.ID == "")!
+	failedOp := operation("unrelated-failed-batch")
+	failedOp.Kind = "ownward_create_batch"
+	if err := s.Publish(authCtx, contract.MutationReceipt{
+		Operation: failedOp,
+		Results:   []contract.MutationOutcome{{Error: "validation error on empty item"}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a delivery lease ONLY on item-a, then issue Purge(asset, item-a) followed by Purge(asset, item-b)!
+	leaseA, err := s.HandleDeliveryLease(authCtx, contract.DeliveryLeaseRequest{
+		Action:         contract.DeliveryLeaseAcquire,
+		TargetAssetIDs: []string{"item-a"},
+	}, func(string) (DeliveryBasis, error) {
+		return DeliveryBasis{Epochs: map[string]uint64{"item-a": 0}}, nil
+	})
+	if err != nil || !leaseA.OK {
+		t.Fatalf("acquire delivery lease on item-a: %+v %v", leaseA, err)
+	}
+
+	recA, err := s.Purge(authCtx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "item-a", ExpectedRevision: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recB, err := s.Purge(authCtx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "item-b", ExpectedRevision: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unrelated failed batch receipt MUST NOT be marked Purged!
+	gotFailed, found, err := s.MutationReceipt(authCtx, failedOp)
+	if err != nil || !found || gotFailed.Results[0].Purged || gotFailed.Results[0].Error != "validation error on empty item" {
+		t.Fatalf("unrelated failed receipt was corrupted by Purge: %+v found=%v err=%v", gotFailed, found, err)
+	}
+
+	// 2. Unrelated item-org organization lease MUST remain valid across Purge(item-a) & Purge(item-b) deletion_epoch advances!
+	if err := s.CheckOrganizationExecution(WithOrganizationExecution(authCtx, "item-org", orgLease.Lease), "item-org"); err != nil {
+		t.Fatalf("unrelated item-org organization lease was broken by deletion_epoch bump: %v", err)
+	}
+
+	// 3. Multi-operation head-of-line isolation: DrainMaintenance MUST complete recB even while recA is held by leaseA!
+	drainTest(t, s)
+	stA, err := s.Purge(authCtx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: recA.OperationID})
+	if err != nil || stA.State != "cleaning" {
+		t.Fatalf("expected recA held in cleaning by leaseA, got %+v err=%v", stA, err)
+	}
+	stB, err := s.Purge(authCtx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: recB.OperationID})
+	if err != nil || stB.State != "completed" {
+		t.Fatalf("recB was head-of-line blocked by recA's lease: got %+v err=%v", stB, err)
+	}
+
+	// 4. TryBeginShutdown MUST refuse while recA is still cleaning, then succeed once leaseA releases and recA completes!
+	if ok, sErr := s.TryBeginShutdown(ctx); ok || !errors.Is(sErr, contract.ErrPurgeCleanupDeferred) {
+		t.Fatalf("expected TryBeginShutdown to refuse while recA cleaning, got ok=%v err=%v", ok, sErr)
+	}
+	_, _ = s.HandleDeliveryLease(authCtx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseRelease, LeaseID: leaseA.LeaseID}, nil)
+	drainTest(t, s)
+	if ok, sErr := s.TryBeginShutdown(ctx); !ok || sErr != nil {
+		t.Fatalf("expected TryBeginShutdown to succeed after recA completed, got ok=%v err=%v", ok, sErr)
+	}
+	if _, pErr := s.Purge(authCtx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeHistory,
+		Targets: []contract.PurgeTarget{{ID: "item-org", ExpectedRevision: 1}},
+	}); !errors.Is(pErr, ErrStoreShuttingDown) {
+		t.Fatalf("expected new Purge after TryBeginShutdown to fail with ErrStoreShuttingDown, got %v", pErr)
+	}
+
+	// 5. F6: RestoreArchive resumes after early interrupted .restore-staging-* directory while still rejecting user files!
+	srcOpts := deploymentOptions()
+	srcOpts.Initialize = func(ctx context.Context, ds *Store, _ string) error {
+		_, iErr := ds.OpenControlAuthority(ctx, testControlInitial("comp-r2", "kern-r2"))
+		return iErr
+	}
+	srcDep, err := OpenDeployment(ctx, t.TempDir(), srcOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcDep.Close()
+	putRetrievalAsset(t, srcDep, domain.Information{ID: "rest-1", Revision: 1, Content: "restore body"})
+	zipPath := filepath.Join(t.TempDir(), "r2-backup.zip")
+	if err := srcDep.ExportArchive(ctx, zipPath); err != nil {
+		t.Fatal(err)
+	}
+
+	destWithStage := t.TempDir()
+	earlyStage := filepath.Join(destWithStage, ".restore-staging-interrupted01")
+	if err := os.MkdirAll(earlyStage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(earlyStage, "ownward.sqlite"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreArchive(ctx, zipPath, destWithStage, Options{Budget: testCompatBudget(t)}); err != nil {
+		t.Fatalf("RestoreArchive failed to recover from pre-journal .restore-staging-*: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(destWithStage, ".restore-staging-*")); len(matches) != 0 {
+		t.Fatalf("leftover .restore-staging-* survived successful RestoreArchive: %v", matches)
+	}
+
+	destWithUserFile := t.TempDir()
+	if err := os.WriteFile(filepath.Join(destWithUserFile, "notes.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreArchive(ctx, zipPath, destWithUserFile, Options{Budget: testCompatBudget(t)}); err == nil {
+		t.Fatal("expected RestoreArchive to reject directory containing user file notes.txt")
+	}
+	if _, statErr := os.Stat(filepath.Join(destWithUserFile, "assets")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected RestoreArchive polluted user directory with assets/: %v", statErr)
+	}
+
+	// 6. F7: Full table/column/PK/view shape gate rejects missing required column with zero disk mutation!
+	shapeStore := retrievalStore(t)
+	stopMaintenance(shapeStore)
+	shapePath := shapeStore.path
+	if _, err := shapeStore.writer.ExecContext(ctx, "ALTER TABLE purge_targets DROP COLUMN revision; PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		t.Fatal(err)
+	}
+	if err := shapeStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(shapePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened, rErr := Open(ctx, shapePath, Options{Budget: testCompatBudget(t), PauseMaintenance: true}); rErr == nil {
+		_ = reopened.Close()
+		t.Fatal("expected Open to reject store missing purge_targets.revision")
+	}
+	afterBytes, err := os.ReadFile(shapePath)
+	if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("rejected Open modified database bytes on disk (before=%d after=%d)", len(beforeBytes), len(afterBytes))
+	}
 }

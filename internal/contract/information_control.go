@@ -19,8 +19,8 @@ var (
 	// copy removal is still in progress and cannot yet be marked completed.
 	ErrPurgeCleanupDeferred = errors.New("物理擦除清理尚未完成全部受控副本与索引清零")
 
-	// ErrPurgeConflict means the caller reused a purge operation_id or
-	// client_operation_id with mismatched parameters.
+	// ErrPurgeConflict means the caller reused a purge client_operation_id with
+	// mismatched parameters.
 	ErrPurgeConflict = errors.New("擦除操作标识与已登记参数不一致")
 )
 
@@ -97,11 +97,11 @@ type PurgeTarget struct {
 }
 
 type PurgeRequest struct {
-	Action            string        `json:"action"`
-	OperationID       string        `json:"operation_id,omitempty"`
-	Scope             string        `json:"scope,omitempty"`
-	Targets           []PurgeTarget `json:"targets,omitempty"`
-	ClientOperationID string        `json:"client_operation_id,omitempty"`
+	Action            string        `json:"action" jsonschema:"物理擦除执行传 execute，按回执查询擦除清理进度传 status"`
+	OperationID       string        `json:"operation_id,omitempty" jsonschema:"仅在 status 查询动作下传入指定擦除操作标识；execute 动作禁止传入"`
+	Scope             string        `json:"scope,omitempty" jsonschema:"在 execute 动作下必填：asset、history 或 span_redact"`
+	Targets           []PurgeTarget `json:"targets,omitempty" jsonschema:"在 execute 动作下必填的一到六十四条待擦除目标"`
+	ClientOperationID string        `json:"client_operation_id,omitempty" jsonschema:"仅在 execute 动作下使用的可选跨进程重试幂等标识"`
 }
 
 type PurgeTargetStatus struct {

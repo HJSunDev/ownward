@@ -20,6 +20,7 @@ type Control struct {
 	mu        sync.Mutex
 	authority contract.ControlAuthority
 	changed   chan struct{}
+	stopping  bool
 }
 
 type credentialKey struct{}
@@ -77,6 +78,32 @@ func (c *Control) NotifyChanged() {
 	c.notifyChangedLocked()
 }
 
+// TryBeginStop atomically runs the underlying store shutdown check under c.mu
+// (preserving the global c.mu -> Store.writeMu lock order) and seals Control
+// against admitting new operations only if no purge cleanup is pending.
+func (c *Control) TryBeginStop(fn func() (bool, error)) (bool, error) {
+	if c == nil {
+		if fn != nil {
+			return fn()
+		}
+		return true, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return true, nil
+	}
+	if fn != nil {
+		ok, err := fn()
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	c.stopping = true
+	c.notifyChangedLocked()
+	return true, nil
+}
+
 // Begin binds local single-system state at request start and verifies control
 // revision continuity through commit and delivery (while per-asset concurrent
 // writes and purges isolate via source_epochs without blocking unrelated assets).
@@ -93,7 +120,7 @@ func (c *Control) Begin(ctx context.Context, permission contract.Permission) (co
 	if state.InformationControl == nil || state.InformationControl.SystemID == "" {
 		return ctx, nil, ErrDenied
 	}
-	if state.Stopping {
+	if c.stopping || state.Stopping {
 		return ctx, nil, errors.New("服务正在停止或恢复屏障，请稍后继续")
 	}
 	if op, ok := contract.Operation(ctx); ok {
@@ -109,7 +136,7 @@ func (c *Control) Begin(ctx context.Context, permission contract.Permission) (co
 		if current.ReadError != nil {
 			return current.ReadError
 		}
-		if current.Stopping || current.InformationControl == nil || current.InformationControl.SystemID != sysID {
+		if c.stopping || current.Stopping || current.InformationControl == nil || current.InformationControl.SystemID != sysID {
 			return ErrDenied
 		}
 		if current.Revision != rev {

@@ -105,12 +105,12 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 	if e := s.ActivateGeneration(ctx, "g", ""); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "forget-a",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
-	}); e != nil {
+	purgeA, e := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+	})
+	if e != nil {
 		t.Fatal(e)
 	}
 	if _, e := s.ReadAssetMeta(ctx, "a", 0); !errors.Is(e, ErrNotFound) {
@@ -126,7 +126,7 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 		t.Fatal("forgotten document still affects scoring", n)
 	}
 	drainTest(t, s)
-	recA, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-a"})
+	recA, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeA.OperationID})
 	if e != nil || recA.State != "completed" {
 		t.Fatal(recA, e)
 	}
@@ -146,9 +146,8 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 	drainTest(t, s)
 	// Forget all remaining instances so a byte scan can distinguish actual copies.
 	if _, e := s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "forget-rest",
-		Scope:       contract.PurgeScopeAsset,
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeAsset,
 		Targets: []contract.PurgeTarget{
 			{ID: "b", ExpectedRevision: 1},
 			{ID: "c", ExpectedRevision: 1},
@@ -201,10 +200,9 @@ func TestSnapshotRestoreKeepsDeletionAndRotatesConfirmSecret(t *testing.T) {
 		t.Fatal(e)
 	}
 	if _, e = s.Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "delete-a",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
 	}); e != nil {
 		t.Fatal(e)
 	}

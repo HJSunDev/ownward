@@ -18,12 +18,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	_ "modernc.org/sqlite"
 )
 
 const ChunkBytes = 64 * 1024
 const schemaVersion = 1
+
+var ErrStoreShuttingDown = errors.New("服务正在停止，拒绝新的写入或擦除操作")
 
 type Options struct {
 	Budget           *resourcebudget.Budget
@@ -95,6 +98,57 @@ type Store struct {
 	leaseObservationReadyAt time.Time
 	deliveryLeasesMu        sync.Mutex
 	deliveryLeases          map[string]*deliveryLeaseEntry
+	purgeGateMu             sync.Mutex
+	activePurgeExecutes     int
+	shuttingDown            bool
+	shuttingDownFlag        atomic.Bool
+}
+
+func (s *Store) isShuttingDown() bool {
+	return s != nil && s.shuttingDownFlag.Load()
+}
+
+// TryBeginShutdown atomically verifies under s.writeMu and s.purgeGateMu that
+// no Purge(execute) is in flight or in state='cleaning', and seals this Store
+// instance against admitting any new writes or purges. If any purge is active
+// or still cleaning, it leaves the Store running and returns false with
+// contract.ErrPurgeCleanupDeferred.
+func (s *Store) TryBeginShutdown(ctx context.Context) (bool, error) {
+	if s == nil {
+		return true, nil
+	}
+	if s.shuttingDownFlag.Load() {
+		return true, nil
+	}
+	ctx = workContext(ctx, controlWork)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return true, nil
+	}
+	if err := s.writeMu.acquire(ctx, controlWork); err != nil {
+		return false, err
+	}
+	defer s.writeMu.Unlock()
+
+	s.purgeGateMu.Lock()
+	defer s.purgeGateMu.Unlock()
+	if s.shuttingDown {
+		return true, nil
+	}
+	if s.activePurgeExecutes > 0 {
+		return false, contract.ErrPurgeCleanupDeferred
+	}
+	var pending bool
+	if err := s.writer.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning')").Scan(&pending); err != nil {
+		return false, err
+	}
+	if pending {
+		return false, contract.ErrPurgeCleanupDeferred
+	}
+	s.shuttingDown = true
+	s.shuttingDownFlag.Store(true)
+	return true, nil
 }
 
 func (s *Store) now() time.Time {
@@ -193,13 +247,74 @@ func (e structureIssueError) Error() string { return e.msg }
 // to inject transient SQLite I/O or busy errors on schema inspection queries.
 var testInspectShapeQueryerHook func(queryer) queryer
 
-func checkIntPKQueryer(ctx context.Context, q queryer, table, col string) error {
-	rows, err := q.QueryContext(ctx, "PRAGMA table_info("+table+")")
+type sqliteTableContract struct {
+	name  string
+	cols  []string
+	pk    []string
+	intPK bool
+}
+
+var sqliteFormat1Tables = []sqliteTableContract{
+	{name: "store_meta", cols: []string{"key", "value"}, pk: []string{"key"}},
+	{name: "store_compat", cols: []string{"key", "value"}, pk: []string{"key"}},
+	{name: "storage_migration", cols: []string{"id", "activated"}, pk: []string{"id"}},
+	{name: "authority_header", cols: []string{"singleton", "data"}, pk: []string{"singleton"}, intPK: true},
+	{name: "access_header", cols: []string{"singleton", "system", "revision", "deletion_epoch", "stopping"}, pk: []string{"singleton"}, intPK: true},
+	{name: "payloads", cols: []string{"id", "operation", "state", "content_bytes", "details_bytes", "digest", "asset_id", "source_epoch"}, pk: []string{"id"}},
+	{name: "content_chunks", cols: []string{"payload", "part", "ordinal", "bytes"}, pk: []string{"payload", "part", "ordinal"}},
+	{name: "assets", cols: []string{"id", "revision", "created", "updated", "kind", "payload", "lifecycle_state", "retrieval_tier", "archived_at", "archive_op"}, pk: []string{"id"}},
+	{name: "asset_originals", cols: []string{"asset", "revision", "payload"}, pk: []string{"asset"}},
+	{name: "explicit_links", cols: []string{"payload", "ordinal", "target", "rel_type", "qualifies", "start_rune", "end_rune"}, pk: []string{"payload", "ordinal"}},
+	{name: "source_epochs", cols: []string{"id", "revision"}, pk: []string{"id"}},
+	{name: "operation_receipts", cols: []string{"system", "principal", "id", "generation", "kind", "digest", "results"}, pk: []string{"system", "principal", "id"}},
+	{name: "semantic_jobs", cols: []string{"asset", "revision", "reason"}, pk: []string{"asset"}},
+	{name: "reclaim_jobs", cols: []string{"payload", "reason", "asset_id", "created_del_epoch"}, pk: []string{"payload"}},
+	{name: "staging_owners", cols: []string{"kind", "id", "epoch"}, pk: []string{"kind", "id"}},
+	{name: "reclaim_estimates", cols: []string{"kind", "id", "bytes"}, pk: []string{"kind", "id"}},
+	{name: "invalidation_jobs", cols: []string{"asset", "revision", "snapshot", "forget", "cursor"}, pk: []string{"asset", "revision", "snapshot", "forget"}},
+	{name: "purge_operations", cols: []string{"id", "principal", "scope", "state", "barrier_del_epoch", "started_at", "completed_at", "error"}, pk: []string{"id"}},
+	{name: "purge_targets", cols: []string{"operation", "asset", "revision", "barrier_source_epoch"}, pk: []string{"operation", "asset"}},
+	{name: "scrub_payloads", cols: []string{"operation", "payload", "reason"}, pk: []string{"operation", "payload"}},
+	{name: "controlled_copies", cols: []string{"id", "epoch", "state", "temp_path", "destination_path"}, pk: []string{"id"}},
+	{name: "organization_heads", cols: []string{"gen_id", "asset", "organization"}, pk: []string{"gen_id", "asset"}},
+	{name: "rebuild_state", cols: []string{"singleton", "generation", "source_generation", "space", "derived_schema", "derived_layout", "kernel_generation", "phase", "cursor", "round", "updated_at"}, pk: []string{"singleton"}, intPK: true},
+	{name: "organization_execution", cols: []string{"asset", "request_id", "token", "system", "principal", "principal_revision", "deletion_epoch", "revision", "generation", "expires", "background", "attempts", "max_attempts", "tokens_used", "max_tokens", "uncertain_state", "last_block_reason", "covered_end_rune"}, pk: []string{"asset"}},
+	{name: "lexical_documents", cols: []string{"payload", "asset", "length"}, pk: []string{"payload"}},
+	{name: "lexical_payload_ids", cols: []string{"id", "payload"}, pk: []string{"id"}, intPK: true},
+	{name: "postings", cols: []string{"term", "payload", "frequency"}, pk: []string{"term", "payload"}},
+	{name: "lexical_contexts", cols: []string{"payload", "ordinal", "key", "value", "lower_key", "lower_value"}, pk: []string{"payload", "ordinal"}},
+	{name: "lexical_stats", cols: []string{"singleton", "documents", "terms"}, pk: []string{"singleton"}, intPK: true},
+	{name: "generations", cols: []string{"seq", "id", "space", "state"}, pk: []string{"seq"}, intPK: true},
+	{name: "derived_state", cols: []string{"singleton", "generation", "epoch"}, pk: []string{"singleton"}, intPK: true},
+	{name: "organizations", cols: []string{"id", "gen_id", "asset", "revision", "source_epoch", "snapshot", "state", "status", "work_id", "expected", "pub_seq"}, pk: []string{"id"}, intPK: true},
+	{name: "organization_headers", cols: []string{"organization", "data"}, pk: []string{"organization"}, intPK: true},
+	{name: "organization_chunks", cols: []string{"organization", "ordinal", "bytes"}, pk: []string{"organization", "ordinal"}},
+	{name: "dependencies", cols: []string{"organization", "asset", "revision", "source_epoch", "snapshot"}, pk: []string{"organization", "asset", "revision", "snapshot"}},
+	{name: "organization_contexts", cols: []string{"organization", "ordinal", "key", "value", "lower_key"}, pk: []string{"organization", "ordinal"}},
+	{name: "vectors", cols: []string{"organization", "data", "digest"}, pk: []string{"organization"}, intPK: true},
+	{name: "vector_delta", cols: []string{"organization", "space"}, pk: []string{"organization"}},
+	{name: "vector_blocks", cols: []string{"id", "space", "dimensions", "state", "header", "digest", "members"}, pk: []string{"id"}, intPK: true},
+	{name: "vector_members", cols: []string{"block", "ordinal", "organization"}, pk: []string{"block", "ordinal"}},
+	{name: "vector_filter_pages", cols: []string{"key", "data", "digest"}, pk: []string{"key"}, intPK: true},
+	{name: "derived_reclaim", cols: []string{"kind", "id", "reason"}, pk: []string{"kind", "id"}},
+	{name: "graph_links", cols: []string{"organization", "ordinal", "source", "target", "type", "grounded", "data"}, pk: []string{"organization", "ordinal"}},
+	{name: "graph_explicit", cols: []string{"organization", "target"}, pk: []string{"organization", "target"}},
+	{name: "graph_units", cols: []string{"organization", "id", "fingerprint", "ordinal", "data"}, pk: []string{"organization", "id"}},
+	{name: "graph_names", cols: []string{"term", "organization"}, pk: []string{"term", "organization"}},
+}
+
+func checkTableContractQueryer(ctx context.Context, q queryer, spec sqliteTableContract) error {
+	rows, err := q.QueryContext(ctx, "PRAGMA table_info("+spec.name+")")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	matched := false
+	type colMeta struct {
+		kind string
+		pk   int
+	}
+	present := make(map[string]colMeta, len(spec.cols))
+	pkByOrd := make(map[int]string, len(spec.pk))
 	for rows.Next() {
 		var cid, notnull, pk int
 		var name, kind string
@@ -207,15 +322,59 @@ func checkIntPKQueryer(ctx context.Context, q queryer, table, col string) error 
 		if err := rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
 			return err
 		}
-		if name == col && pk == 1 && strings.EqualFold(strings.TrimSpace(kind), "INTEGER") {
-			matched = true
+		present[name] = colMeta{kind: strings.TrimSpace(kind), pk: pk}
+		if pk > 0 {
+			pkByOrd[pk] = name
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !matched {
-		return structureIssueError{msg: fmt.Sprintf("表 %s 主键形态不符合存储格式", table)}
+	for _, col := range spec.cols {
+		if _, ok := present[col]; !ok {
+			return structureIssueError{msg: fmt.Sprintf("表 %s 缺少核心字段 %s", spec.name, col)}
+		}
+	}
+	if len(pkByOrd) != len(spec.pk) {
+		return structureIssueError{msg: fmt.Sprintf("表 %s 主键形态不符合存储格式", spec.name)}
+	}
+	for i, wantPK := range spec.pk {
+		if pkByOrd[i+1] != wantPK {
+			return structureIssueError{msg: fmt.Sprintf("表 %s 主键形态不符合存储格式", spec.name)}
+		}
+	}
+	if spec.intPK && len(spec.pk) == 1 {
+		meta := present[spec.pk[0]]
+		if !strings.EqualFold(meta.kind, "INTEGER") {
+			return structureIssueError{msg: fmt.Sprintf("表 %s 主键形态不符合存储格式", spec.name)}
+		}
+	}
+	return nil
+}
+
+func checkViewColumnsQueryer(ctx context.Context, q queryer, view string, requiredCols []string) error {
+	rows, err := q.QueryContext(ctx, "PRAGMA table_info("+view+")")
+	if err != nil {
+		return structureIssueError{msg: fmt.Sprintf("视图 %s 结构无效: %v", view, err)}
+	}
+	defer rows.Close()
+	present := make(map[string]bool, len(requiredCols))
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, kind string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
+			return err
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return structureIssueError{msg: fmt.Sprintf("视图 %s 结构无效: %v", view, err)}
+	}
+	for _, col := range requiredCols {
+		if !present[col] {
+			return structureIssueError{msg: fmt.Sprintf("视图 %s 缺少核心字段 %s", view, col)}
+		}
 	}
 	return nil
 }
@@ -224,32 +383,13 @@ func verifySQLiteShape(ctx context.Context, q queryer) error {
 	if hook := testInspectShapeQueryerHook; hook != nil {
 		q = hook(q)
 	}
-	required := []string{
-		"store_meta", "store_compat", "storage_migration", "authority_header", "access_header",
-		"payloads", "content_chunks", "assets", "asset_originals", "explicit_links",
-		"source_epochs", "operation_receipts", "reclaim_jobs",
-		"purge_operations", "purge_targets", "scrub_payloads",
-		"controlled_copies", "lexical_documents", "lexical_payload_ids", "postings", "generations",
-		"derived_state", "organizations", "organization_headers", "organization_chunks", "dependencies",
-		"vectors", "vector_blocks", "vector_filter_pages", "graph_links", "graph_units",
-		"organization_execution", "rebuild_state",
-	}
-	for _, tbl := range required {
-		ok, err := tableExistsQueryer(ctx, q, tbl)
+	for _, spec := range sqliteFormat1Tables {
+		ok, err := tableExistsQueryer(ctx, q, spec.name)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return structureIssueError{msg: fmt.Sprintf("缺少核心存储表 %s", tbl)}
-		}
-	}
-	for _, vw := range []string{"live_assets", "searchable_assets"} {
-		ok, err := viewExistsQueryer(ctx, q, vw)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return structureIssueError{msg: fmt.Sprintf("缺少核心存储视图 %s", vw)}
+			return structureIssueError{msg: fmt.Sprintf("缺少核心存储表 %s", spec.name)}
 		}
 	}
 	for _, retired := range []string{
@@ -283,44 +423,22 @@ func verifySQLiteShape(ctx context.Context, q queryer) error {
 			return structureIssueError{msg: fmt.Sprintf("表 %s 含已废弃字段 %s", forbiddenCol.tbl, forbiddenCol.col)}
 		}
 	}
-	if err := checkIntPKQueryer(ctx, q, "organizations", "id"); err != nil {
-		return err
+	for _, spec := range sqliteFormat1Tables {
+		if err := checkTableContractQueryer(ctx, q, spec); err != nil {
+			return err
+		}
 	}
-	if err := checkIntPKQueryer(ctx, q, "vector_filter_pages", "key"); err != nil {
-		return err
-	}
-	for _, pair := range []struct{ tbl, col string }{
-		{"assets", "lifecycle_state"},
-		{"assets", "retrieval_tier"},
-		{"assets", "archived_at"},
-		{"assets", "archive_op"},
-		{"payloads", "asset_id"},
-		{"payloads", "source_epoch"},
-		{"reclaim_jobs", "asset_id"},
-		{"reclaim_jobs", "created_del_epoch"},
-		{"explicit_links", "rel_type"},
-		{"purge_operations", "barrier_del_epoch"},
-		{"purge_targets", "barrier_source_epoch"},
-		{"scrub_payloads", "reason"},
-		{"controlled_copies", "temp_path"},
-		{"controlled_copies", "destination_path"},
-		{"organizations", "source_epoch"},
-		{"dependencies", "source_epoch"},
-		{"organization_execution", "background"},
-		{"organization_execution", "attempts"},
-		{"organization_execution", "max_attempts"},
-		{"organization_execution", "tokens_used"},
-		{"organization_execution", "max_tokens"},
-		{"organization_execution", "uncertain_state"},
-		{"organization_execution", "last_block_reason"},
-		{"organization_execution", "covered_end_rune"},
-	} {
-		ok, err := hasColumnQueryer(ctx, q, pair.tbl, pair.col)
+	assetCols := []string{"id", "revision", "created", "updated", "kind", "payload", "lifecycle_state", "retrieval_tier", "archived_at", "archive_op"}
+	for _, vw := range []string{"live_assets", "searchable_assets"} {
+		ok, err := viewExistsQueryer(ctx, q, vw)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return structureIssueError{msg: fmt.Sprintf("表 %s 缺少核心字段 %s", pair.tbl, pair.col)}
+			return structureIssueError{msg: fmt.Sprintf("缺少核心存储视图 %s", vw)}
+		}
+		if err := checkViewColumnsQueryer(ctx, q, vw, assetCols); err != nil {
+			return err
 		}
 	}
 	return nil

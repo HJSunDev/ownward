@@ -143,10 +143,9 @@ func TestStreamingRebuildConcurrentWritesAndControlPreemption(t *testing.T) {
 		// Issue a controlWork purge mid-rebuild and verify rapid execution (never starved by barrier).
 		startForget := time.Now()
 		_, _ = db.Purge(ctx, contract.PurgeRequest{
-			Action:      contract.PurgeActionExecute,
-			OperationID: "forget-mid-rebuild",
-			Scope:       contract.PurgeScopeAsset,
-			Targets:     []contract.PurgeTarget{{ID: createdIDs[0], ExpectedRevision: 1}},
+			Action:  contract.PurgeActionExecute,
+			Scope:   contract.PurgeScopeAsset,
+			Targets: []contract.PurgeTarget{{ID: createdIDs[0], ExpectedRevision: 1}},
 		})
 		forgetLatency = time.Since(startForget)
 	}()

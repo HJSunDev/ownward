@@ -47,6 +47,9 @@ func (s *Store) stage(ctx context.Context, operation string, content, details co
 }
 
 func (s *Store) stageForAsset(ctx context.Context, operation, assetID string, sourceEpoch uint64, content, details contract.ContentSource, allowBlank bool) (Staged, error) {
+	if s.isShuttingDown() {
+		return Staged{}, ErrStoreShuttingDown
+	}
 	if operation == "" || content == nil {
 		return Staged{}, errors.New("暂存操作及正文不能为空")
 	}
@@ -60,6 +63,9 @@ func (s *Store) stageForAsset(ctx context.Context, operation, assetID string, so
 		return Staged{}, err
 	}
 	err = s.write(ctx, func(tx *sql.Tx) error {
+		if s.isShuttingDown() {
+			return ErrStoreShuttingDown
+		}
 		_, e := tx.ExecContext(ctx, "INSERT INTO payloads(id,operation,state,asset_id,source_epoch) VALUES(?,?,'staging',?,?)", id, operation, assetID, sourceEpoch)
 		return e
 	})

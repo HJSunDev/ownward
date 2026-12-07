@@ -387,10 +387,9 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 		t.Fatal(err)
 	}
 	if _, err := s.Purge(manageCtx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-secret-op",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: "asset-secret", ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "asset-secret", ExpectedRevision: 1}},
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -65,7 +65,7 @@ func checkOrganizationCredential(ctx context.Context, q querier, asset string, c
  coalesce(x.token,''), coalesce(x.system,''), coalesce(x.principal,''),
  coalesce(x.principal_revision,0), coalesce(x.deletion_epoch,0),
  coalesce(x.revision,0), coalesce(x.generation,''), coalesce(x.expires,0),
- EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0)
+ EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0)
  FROM live_assets a
  LEFT JOIN derived_state d ON d.singleton=1
  LEFT JOIN organization_execution x ON x.asset=a.id
@@ -93,7 +93,7 @@ func checkOrganizationCredential(ctx context.Context, q querier, asset string, c
 	}
 
 	a, ok := ctx.Value(accessKey{}).(accessLease)
-	if !ok || !leaseContextCurrent || token != guard.token || system != a.system || principal != a.principal || principalRev != a.revision || epoch != a.epoch {
+	if !ok || !leaseContextCurrent || token != guard.token || system != a.system || principal != a.principal || principalRev != a.revision {
 		return ErrOrganizationLease
 	}
 	if expires <= now {
@@ -126,7 +126,7 @@ const availableOrganization = ` FROM semantic_jobs j CROSS JOIN live_assets a ON
  CROSS JOIN derived_state d LEFT JOIN organization_execution x ON x.asset=j.asset
  WHERE d.singleton=1 AND (?='' OR j.asset=?) AND
  (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>d.generation
- OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0))`
+ OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0))`
 
 func (s *Store) ClaimOrganization(ctx context.Context, asset, requestID string, seconds int) (*contract.OrganizationLease, error) {
 	return s.ClaimOrganizationAfter(ctx, asset, requestID, seconds, "", false)
@@ -150,7 +150,7 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 		}
 		v := &contract.OrganizationLease{}
 		var expires int64
-		e := tx.QueryRowContext(ctx, `SELECT x.asset,x.revision,x.generation,x.token,x.expires FROM organization_execution x CROSS JOIN semantic_jobs j ON j.asset=x.asset CROSS JOIN live_assets a ON a.id=x.asset AND a.revision=x.revision CROSS JOIN derived_state d WHERE x.system=? AND x.principal=? AND x.principal_revision=? AND x.deletion_epoch=? AND x.request_id=? AND x.expires>? AND x.token<>'' AND x.generation=d.generation AND (?='' OR x.asset=?) LIMIT 1`, a.system, a.principal, a.revision, a.epoch, requestID, time.Now().UnixMilli(), asset, asset).Scan(&v.AssetID, &v.Revision, &v.Generation, &v.Lease, &expires)
+		e := tx.QueryRowContext(ctx, `SELECT x.asset,x.revision,x.generation,x.token,x.expires FROM organization_execution x CROSS JOIN semantic_jobs j ON j.asset=x.asset CROSS JOIN live_assets a ON a.id=x.asset AND a.revision=x.revision CROSS JOIN derived_state d WHERE x.system=? AND x.principal=? AND x.principal_revision=? AND x.request_id=? AND x.expires>? AND x.token<>'' AND x.generation=d.generation AND (?='' OR x.asset=?) LIMIT 1`, a.system, a.principal, a.revision, requestID, time.Now().UnixMilli(), asset, asset).Scan(&v.AssetID, &v.Revision, &v.Generation, &v.Lease, &expires)
 		if e == nil {
 			v.ExpiresAt = time.UnixMilli(expires).UTC()
 			out = v
@@ -163,7 +163,7 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 			var occupied bool
 			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_execution x
  CROSS JOIN semantic_jobs j ON j.asset=x.asset CROSS JOIN live_assets a ON a.id=x.asset AND a.revision=x.revision
- CROSS JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0
+ CROSS JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0
  CROSS JOIN derived_state d ON d.singleton=1 AND d.generation=x.generation
  WHERE x.background=1 AND x.token<>'' AND x.expires>?)`, time.Now().UnixMilli()).Scan(&occupied); e != nil {
 				return e

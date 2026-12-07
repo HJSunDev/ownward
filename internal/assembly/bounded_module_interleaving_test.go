@@ -86,10 +86,11 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 		t.Fatal("transport copy fixture did not contain long original")
 	}
 	receipt := executePurgeRuntime(t, r, ctx, "forget-while-copying", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
+	purgeOpID := receipt.OperationID
 	observeUntil := time.Now().Add(1500 * time.Millisecond)
 	for receipt.State != "completed" && time.Now().Before(observeUntil) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-while-copying"})
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeOpID})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -112,7 +113,7 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 			t.Fatal(ctx.Err())
 		case <-time.After(10 * time.Millisecond):
 		}
-		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-while-copying"})
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeOpID})
 		if e != nil {
 			t.Fatal(e)
 		}

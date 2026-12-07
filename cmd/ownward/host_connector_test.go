@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -294,13 +295,12 @@ func TestHostZeroControlKeyFirstConnectAndPrivilegeSeparation(t *testing.T) {
 	}, true)
 
 	purgeRes := hostCall(t, session, "ownward_purge", contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "zero-ctrl-purge",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: aid, ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: aid, ExpectedRevision: 1}},
 	}, true)
 	var prgOut contract.PurgeReceipt
-	if err := decodeTool(purgeRes, &prgOut); err != nil || prgOut.OperationID != "zero-ctrl-purge" {
+	if err := decodeTool(purgeRes, &prgOut); err != nil || strings.TrimSpace(prgOut.OperationID) == "" {
 		t.Fatalf("ownward_purge failed without control token: %+v %v", prgOut, err)
 	}
 	hostCall(t, session, "ownward_read", map[string]any{"id": aid}, false)
@@ -369,12 +369,14 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 	idA := bOut1.Results[0].Result.Information.ID
 	idB := bOut1.Results[1].Result.Information.ID
 
-	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-batch-a",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: idA, ExpectedRevision: 1}},
-	}, true)
+	var purgeBatchOut contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: idA, ExpectedRevision: 1}},
+	}, true), &purgeBatchOut); err != nil || purgeBatchOut.OperationID == "" {
+		t.Fatalf("purge idA failed: %v %+v", err, purgeBatchOut)
+	}
 
 	batch2 := hostCall(t, session, "ownward_create_batch", batchArgs, true)
 	var bOut2 mcpserver.CreateBatchOutput
@@ -402,10 +404,9 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 	}
 	idS := sOut.Result.Information.ID
 	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-single-s",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: idS, ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: idS, ExpectedRevision: 1}},
 	}, true)
 	singleReplay := hostCall(t, session, "ownward_create", singleArgs, false)
 	if raw := extractRawHostText(t, singleReplay); !strings.Contains(raw, boundedstore.ErrPurgedReplayMessage) {
@@ -433,10 +434,9 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 		Targets: []contract.CurateTarget{{ID: r1Out.Result.Information.ID, ExpectedRevision: 1}},
 	}, true)
 	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: "purge-r2",
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: r2Out.Result.Information.ID, ExpectedRevision: 1}},
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: r2Out.Result.Information.ID, ExpectedRevision: 1}},
 	}, true)
 
 	// Both omitting explicit_relations AND passing identical carried-forward explicit_relations MUST succeed!
@@ -470,7 +470,7 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 	for {
 		statusRes := hostCall(t, session, "ownward_purge", contract.PurgeRequest{
 			Action:      contract.PurgeActionStatus,
-			OperationID: "purge-batch-a",
+			OperationID: purgeBatchOut.OperationID,
 		}, true)
 		var prg contract.PurgeReceipt
 		if err := decodeTool(statusRes, &prg); err != nil {
@@ -680,5 +680,187 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 	var subOut mcpserver.SemanticSubmitOutput
 	if err := decodeTool(submitOK, &subOut); err != nil || subOut.Organization.Status != "ready" {
 		t.Fatalf("expected fresh basis submission to reach ready, got err=%v out=%+v", err, subOut)
+	}
+}
+
+func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerialization(t *testing.T) {
+	f := newHostFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	session, _ := f.connect(t, "b1-r2-mcp-host")
+
+	// 1. Standard MCP span_redact (including single-byte pattern) succeeds within 4 MiB request sub-budget;
+	//    execute rejects operation_id and enforces client_operation_id replay + conflict detection!
+	var created struct {
+		Result contract.MutationResult `json:"result"`
+	}
+	if err := decodeTool(hostCall(t, session, "ownward_create", map[string]any{
+		"content": "项目配置编号 8 与端口 1234 说明",
+	}, true), &created); err != nil {
+		t.Fatal(err)
+	}
+	aid := created.Result.Information.ID
+
+	// Reject operation_id on action="execute" over standard MCP!
+	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "query-only-id",
+		Scope:       contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               aid,
+			ExpectedRevision: 1,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[P]"}},
+		}},
+	}, false)
+
+	spanReq := contract.PurgeRequest{
+		Action:            contract.PurgeActionExecute,
+		ClientOperationID: "mcp-span-r2-1",
+		Scope:             contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               aid,
+			ExpectedRevision: 1,
+			Spans: []contract.PurgeSpan{
+				{Selector: &domain.TextSelector{Prefix: "编号 ", Exact: "8", Suffix: " "}, Replacement: "[N]"},
+				{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[P]"},
+			},
+		}},
+	}
+	var spanRec1, spanRec2 contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", spanReq, true), &spanRec1); err != nil {
+		t.Fatalf("standard MCP span_redact failed: %v", err)
+	}
+	if err := decodeTool(hostCall(t, session, "ownward_purge", spanReq, true), &spanRec2); err != nil || spanRec2.OperationID != spanRec1.OperationID {
+		t.Fatalf("standard MCP span_redact client_operation_id replay mismatch: %+v vs %+v err=%v", spanRec2, spanRec1, err)
+	}
+	// Mismatched spans with same client_operation_id MUST fail!
+	conflictReq := spanReq
+	conflictReq.Targets = []contract.PurgeTarget{{
+		ID:               aid,
+		ExpectedRevision: 2,
+		Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "说明"}, Replacement: "[S]"}},
+	}}
+	hostCall(t, session, "ownward_purge", conflictReq, false)
+
+	// 2. Real controlHTTPServer + runHTTPMCPWithOptions shutdown serialization (both explicit /__ownward/shutdown and idleTimeout):
+	//    While a Purge is held in 'cleaning' by an active delivery lease, both idleTimeout AND explicit /__ownward/shutdown
+	//    MUST keep the daemon alive (returning 409 Conflict on explicit shutdown); once released and completed, shutdown accepts 202 and fences further Purges!
+	var shutdownTarget struct {
+		Result contract.MutationResult `json:"result"`
+	}
+	if err := decodeTool(hostCall(t, session, "ownward_create", map[string]any{
+		"content": "停服准入串行化验证记录",
+	}, true), &shutdownTarget); err != nil {
+		t.Fatal(err)
+	}
+	sid := shutdownTarget.Result.Information.ID
+
+	lease, err := f.store.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
+		Action:         contract.DeliveryLeaseAcquire,
+		TargetAssetIDs: []string{sid},
+	}, nil)
+	if err != nil || !lease.OK {
+		t.Fatalf("acquire delivery lease: %+v %v", lease, err)
+	}
+
+	daemonCtx, stopDaemon := context.WithCancel(ctx)
+	defer stopDaemon()
+	secured := &controlHTTPServer{
+		server:          mcpserver.NewStreamingStorage(f.kernel, "test", f.kernel.Scratch, f.kernel.Budget, f.kernel.DiskBytes),
+		control:         f.control,
+		product:         f.product,
+		kernel:          f.kernel,
+		generation:      func() uint64 { g, _ := f.store.OperationGeneration(context.Background()); return g },
+		dataDir:         f.root,
+		serviceIdentity: "sha256:test",
+		controlToken:    "ctrl-r2-token",
+	}
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	daemonEnded := make(chan error, 1)
+	go func() {
+		daemonEnded <- runHTTPMCPWithOptions(daemonCtx, secured, "127.0.0.1:0", "svc-r2-token", writer, httpMCPOptions{
+			controlToken: "ctrl-r2-token",
+			idleTimeout:  120 * time.Millisecond,
+		})
+	}()
+	var ep struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if err := json.NewDecoder(reader).Decode(&ep); err != nil {
+		t.Fatal(err)
+	}
+
+	var holdPurge contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: sid, ExpectedRevision: 1}},
+	}, true), &holdPurge); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait past 2x idleTimeout while holdPurge is cleaning -> daemon MUST NOT idle-exit!
+	time.Sleep(260 * time.Millisecond)
+	select {
+	case dErr := <-daemonEnded:
+		t.Fatalf("daemon idle-exited while purge %s remained cleaning: %v", holdPurge.OperationID, dErr)
+	default:
+	}
+
+	postShutdown := func() int {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, ep.Endpoint+sharedMCPShutdownPath, nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set(controlTokenHeader, "ctrl-r2-token")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := postShutdown(); code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on /__ownward/shutdown while cleaning, got %d", code)
+	}
+
+	// Release delivery lease and wait for cleaning -> completed, then verify explicit shutdown returns 202 and fences Store!
+	_, _ = f.store.HandleDeliveryLease(context.Background(), contract.DeliveryLeaseRequest{
+		Action:  contract.DeliveryLeaseRelease,
+		LeaseID: lease.LeaseID,
+	}, nil)
+	for {
+		st, sErr := f.store.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: holdPurge.OperationID})
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if st.State == "completed" {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("purge did not complete: %+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if code := postShutdown(); code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted after purge completed, got %d", code)
+	}
+	select {
+	case dErr := <-daemonEnded:
+		if dErr != nil {
+			t.Fatalf("daemon shutdown returned error: %v", dErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("daemon did not exit after 202 Accepted")
+	}
+	if pending, _ := f.store.HasPendingPurge(context.Background()); pending {
+		t.Fatal("HasPendingPurge true after daemon shutdown completed")
+	}
+	if _, pErr := f.product.Create(context.Background(), contract.CreateInput{Content: "after stop"}); pErr == nil {
+		t.Fatal("expected Control/Store to reject new mutations after TryBeginShutdown")
 	}
 }

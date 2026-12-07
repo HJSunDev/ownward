@@ -47,6 +47,9 @@ func IsDeploymentArchive(path string) (bool, error) {
 }
 
 func (s *Store) ExportArchive(ctx context.Context, destination string) error {
+	if s.isShuttingDown() {
+		return ErrStoreShuttingDown
+	}
 	if !filepath.IsAbs(destination) {
 		return errors.New("备份路径必须为绝对路径")
 	}
@@ -72,7 +75,9 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 		return e
 	}
 	var id string
-	if e = s.writer.QueryRowContext(ctx, "SELECT id FROM storage_migration WHERE activated=1").Scan(&id); e != nil {
+	if e = s.view(workContext(ctx, controlWork), func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT id FROM storage_migration WHERE activated=1").Scan(&id)
+	}); e != nil {
 		return e
 	}
 	if e = os.MkdirAll(filepath.Dir(destination), 0700); e != nil {
@@ -138,6 +143,9 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 		return e
 	}
 	e = s.write(workContext(ctx, controlWork), func(tx *sql.Tx) error {
+		if s.isShuttingDown() {
+			return ErrStoreShuttingDown
+		}
 		if err := management(ctx, tx); err != nil {
 			return err
 		}
@@ -191,7 +199,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	journalPath := filepath.Join(destination, "restore.json")
 	_, preJournalErr := os.Lstat(journalPath)
 	if errors.Is(preJournalErr, os.ErrNotExist) {
-		blank, bErr := isBlankDeploymentRoot(destination)
+		blank, bErr := isBlankDeploymentRootWithOptions(destination, true)
 		if bErr != nil {
 			return zero, bErr
 		}
@@ -251,7 +259,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		return zero, journalErr
 	}
 	if !hasExistingJournal {
-		blank, bErr := isBlankDeploymentRoot(destination)
+		blank, bErr := isBlankDeploymentRootWithOptions(destination, true)
 		if bErr != nil {
 			return zero, bErr
 		}
@@ -260,13 +268,15 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		}
 	}
 
-	// Clean any leftover .restore-staging-* directories from an interrupted prior run under the lock.
+	// Clean any leftover .restore-staging-* directories from an interrupted prior run under the exclusive lock.
 	if leftovers, _ := filepath.Glob(filepath.Join(destination, ".restore-staging-*")); len(leftovers) > 0 {
 		for _, oldStage := range leftovers {
 			if err := rejectSymlinkTree(oldStage); err != nil {
 				return zero, err
 			}
-			_ = os.RemoveAll(oldStage)
+			if err := os.RemoveAll(oldStage); err != nil {
+				return zero, err
+			}
 		}
 	}
 

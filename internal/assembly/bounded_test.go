@@ -17,16 +17,16 @@ import (
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
-func executePurgeRuntime(t *testing.T, r *Runtime, ctx context.Context, opID string, targets []contract.PurgeTarget) contract.PurgeReceipt {
+func executePurgeRuntime(t *testing.T, r *Runtime, ctx context.Context, clientOpID string, targets []contract.PurgeTarget) contract.PurgeReceipt {
 	t.Helper()
 	rec, err := r.Management().Purge(ctx, contract.PurgeRequest{
-		Action:      contract.PurgeActionExecute,
-		OperationID: opID,
-		Scope:       contract.PurgeScopeAsset,
-		Targets:     targets,
+		Action:            contract.PurgeActionExecute,
+		ClientOperationID: clientOpID,
+		Scope:             contract.PurgeScopeAsset,
+		Targets:           targets,
 	})
 	if err != nil {
-		t.Fatalf("Purge(%s): %v", opID, err)
+		t.Fatalf("Purge(%s): %v", clientOpID, err)
 	}
 	return rec
 }

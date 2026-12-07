@@ -12,7 +12,9 @@ import (
 // unactivated fresh deployment store.
 func (s *Store) InitializeDeploymentSpace(ctx context.Context, space string) error {
 	var active bool
-	if e := s.writer.QueryRowContext(ctx, "SELECT activated FROM storage_migration").Scan(&active); e != nil {
+	if e := s.view(workContext(ctx, controlWork), func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT activated FROM storage_migration").Scan(&active)
+	}); e != nil {
 		return e
 	}
 	if active {

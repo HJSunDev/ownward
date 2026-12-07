@@ -58,12 +58,12 @@ func (s *Store) startMaintenance() {
 	done := make(chan struct{})
 	s.maintenanceDone = done
 	s.maintenanceLifecycleMu.Unlock()
-	var hasUrgentPurge bool
-	if s.writer != nil {
-		_ = s.writer.QueryRowContext(context.Background(), "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning' LIMIT 1)").Scan(&hasUrgentPurge)
-	}
 	go func() {
 		defer close(done)
+		var hasUrgentPurge bool
+		_ = s.view(workContext(ctx, controlWork), func(q queryer) error {
+			return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning' LIMIT 1)").Scan(&hasUrgentPurge)
+		})
 		if !hasUrgentPurge {
 			select {
 			case <-ctx.Done():
@@ -130,9 +130,6 @@ func (s *Store) startMaintenance() {
 			}
 		}
 	}()
-	if hasUrgentPurge {
-		s.wakeMaintenance()
-	}
 }
 
 // Maintain executes one bounded batch. Durable jobs remain authoritative across
