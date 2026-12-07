@@ -126,10 +126,11 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				var bytes int64
 				var stagedEpoch uint64
 				var hash string
-				if err = tx.QueryRowContext(ctx, "SELECT state,operation,asset_id,source_epoch,content_bytes,digest FROM payloads WHERE id=?", v.Payload.ID).Scan(&state, &operation, &stagedAsset, &stagedEpoch, &bytes, &hash); err != nil {
+				var scrubbing bool
+				if err = tx.QueryRowContext(ctx, "SELECT state,operation,asset_id,source_epoch,content_bytes,digest,EXISTS(SELECT 1 FROM scrub_payloads WHERE payload=payloads.id) FROM payloads WHERE id=?", v.Payload.ID).Scan(&state, &operation, &stagedAsset, &stagedEpoch, &bytes, &hash, &scrubbing); err != nil {
 					return err
 				}
-				if state != "ready" || operation != v.Payload.Operation || operation != operationKey(receipt.Operation) || (stagedAsset != "" && stagedAsset != m.ID) {
+				if state != "ready" || scrubbing || operation != v.Payload.Operation || operation != operationKey(receipt.Operation) || (stagedAsset != "" && stagedAsset != m.ID) {
 					return errors.New("暂存不属于当前操作或尚未完成")
 				}
 				if v.ExpectedRevision > 0 && stagedEpoch > 0 {

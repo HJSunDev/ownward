@@ -306,6 +306,9 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 	}
 	ctx = boundedstore.WithRebuildAccess(ctx)
 	if rebuild {
+		if e := s.Store.DrainMaintenance(ctx); e != nil {
+			return nil, e
+		}
 		if e := s.rebuildStreaming(ctx); e != nil {
 			return nil, e
 		}

@@ -326,43 +326,28 @@ func streamMatchPattern(ctx context.Context, src contract.ContentSource, prefix,
 	return res, nil
 }
 
-var selectorContextSteps = [6]int64{0, 4, 12, 32, 64, 256}
-
-const maxSelectorContextRunes = 256
-
-type selectorCandidateBounds struct {
-	exactStartByte int64
-	exactEndByte   int64
-	prefStartByte  [len(selectorContextSteps)]int64
-	suffEndByte    [len(selectorContextSteps)]int64
-}
-
-// locateSelectorCandidateBounds locates byte bounds for [startRune, endRune) and all
-// candidate prefix/suffix context widths in {0, 4, 12, 32, 64, 256} runes in one 64 KiB
-// streaming pass without retaining any target exact text in memory or imposing a 256 KiB cap.
-func locateSelectorCandidateBounds(ctx context.Context, bodyFile *resourcebudget.File, bodyLen, startRune, endRune int64) (selectorCandidateBounds, error) {
-	var out selectorCandidateBounds
+// locateRuneSpanBytes locates [exactStartByte, exactEndByte) for [startRune, endRune)
+// in one 64 KiB streaming UTF-8 pass without retaining target text in memory.
+func locateRuneSpanBytes(ctx context.Context, bodyFile *resourcebudget.File, bodyLen, startRune, endRune int64) (int64, int64, error) {
 	if startRune < 0 || endRune <= startRune {
-		return out, errors.New("字符区间无效")
+		return 0, 0, errors.New("字符区间无效")
 	}
 	buf, bufRel, err := acquireWorkBuffer(ctx, ChunkBytes)
 	if err != nil {
-		return out, err
+		return 0, 0, err
 	}
 	defer bufRel()
 
 	r := io.NewSectionReader(bodyFile, 0, bodyLen)
-	var recentByte [maxSelectorContextRunes]int64
-	var suffFound [len(selectorContextSteps)]bool
 	var carry []byte
 	var curByte int64
 	var curRune int64
+	var startByte int64
 	foundStart := false
-	foundEnd := false
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return out, err
+			return 0, 0, err
 		}
 		n, rErr := r.Read(buf)
 		if n > 0 {
@@ -374,37 +359,13 @@ func locateSelectorCandidateBounds(ctx context.Context, bodyFile *resourcebudget
 				}
 				_, sz := utf8.DecodeRune(carry[pos:])
 				if !foundStart && curRune == startRune {
-					out.exactStartByte = curByte
-					out.prefStartByte[0] = curByte
-					for idx := 1; idx < len(selectorContextSteps); idx++ {
-						k := selectorContextSteps[idx]
-						if curRune >= k {
-							out.prefStartByte[idx] = recentByte[(curRune-k)%maxSelectorContextRunes]
-						} else {
-							out.prefStartByte[idx] = 0
-						}
-					}
+					startByte = curByte
 					foundStart = true
 				}
-				recentByte[curRune%maxSelectorContextRunes] = curByte
 				curByte += int64(sz)
 				curRune++
-				if foundStart && !foundEnd && curRune == endRune {
-					out.exactEndByte = curByte
-					out.suffEndByte[0] = curByte
-					suffFound[0] = true
-					foundEnd = true
-				}
-				if foundEnd {
-					for idx := 1; idx < len(selectorContextSteps); idx++ {
-						if !suffFound[idx] && curRune == endRune+selectorContextSteps[idx] {
-							out.suffEndByte[idx] = curByte
-							suffFound[idx] = true
-						}
-					}
-					if suffFound[len(selectorContextSteps)-1] {
-						return out, nil
-					}
+				if foundStart && curRune == endRune {
+					return startByte, curByte, nil
 				}
 				pos += sz
 			}
@@ -414,77 +375,146 @@ func locateSelectorCandidateBounds(ctx context.Context, bodyFile *resourcebudget
 			break
 		}
 		if rErr != nil {
-			return out, rErr
+			return 0, 0, rErr
 		}
 	}
-	if !foundStart || !foundEnd {
-		return out, errors.New("字符区间越界")
-	}
-	for idx := range selectorContextSteps {
-		if !suffFound[idx] {
-			out.suffEndByte[idx] = curByte
-			suffFound[idx] = true
-		}
-	}
-	return out, nil
+	return 0, 0, errors.New("字符区间越界")
 }
 
-func selectMinimalCandidateIdx(ctx context.Context, bodyFile *resourcebudget.File, bodyLen int64, b selectorCandidateBounds) (int, error) {
-	eStart := b.exactStartByte
-	eLen := b.exactEndByte - b.exactStartByte
-	if eLen <= 0 {
-		return -1, errors.New("定位原文不能为空")
+func alignUTF8PrefixStart(bodyFile *resourcebudget.File, exactStartByte, windowBytes int64) (int64, error) {
+	if windowBytes <= 0 {
+		return exactStartByte, nil
 	}
-	for idx := range selectorContextSteps {
-		if idx > 0 && b.prefStartByte[idx] == b.prefStartByte[idx-1] && b.suffEndByte[idx] == b.suffEndByte[idx-1] {
-			continue
+	if windowBytes >= exactStartByte {
+		return 0, nil
+	}
+	raw := exactStartByte - windowBytes
+	probeLen := int(min(int64(utf8.UTFMax), exactStartByte-raw))
+	var probe [utf8.UTFMax]byte
+	n, err := bodyFile.ReadAt(probe[:probeLen], raw)
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
+	for i := 0; i < n; i++ {
+		if utf8.RuneStart(probe[i]) {
+			return raw + int64(i), nil
 		}
-		pStart := b.prefStartByte[idx]
-		pLen := eStart - pStart
-		sStart := b.exactEndByte
-		sLen := b.suffEndByte[idx] - b.exactEndByte
+	}
+	return exactStartByte, nil
+}
+
+func alignUTF8SuffixEnd(bodyFile *resourcebudget.File, bodyLen, exactEndByte, windowBytes int64) (int64, error) {
+	if windowBytes <= 0 {
+		return exactEndByte, nil
+	}
+	if windowBytes >= bodyLen-exactEndByte {
+		return bodyLen, nil
+	}
+	raw := exactEndByte + windowBytes
+	probeLen := int(min(int64(utf8.UTFMax), bodyLen-raw))
+	var probe [utf8.UTFMax]byte
+	n, err := bodyFile.ReadAt(probe[:probeLen], raw)
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
+	for i := 0; i < n; i++ {
+		if utf8.RuneStart(probe[i]) {
+			return raw + int64(i), nil
+		}
+	}
+	return bodyLen, nil
+}
+
+// selectMinimalUTF8WindowBounds expands surrounding UTF-8 byte windows exponentially
+// (0 -> 16B -> 64B -> 256B -> 1KiB -> 4KiB -> ... -> [0, bodyLen)) without any fixed
+// context-length cap, guaranteeing unique disambiguation for every valid span in bodyFile.
+func selectMinimalUTF8WindowBounds(ctx context.Context, bodyFile *resourcebudget.File, bodyLen, exactStartByte, exactEndByte int64) (int64, int64, error) {
+	eLen := exactEndByte - exactStartByte
+	if eLen <= 0 || exactStartByte < 0 || exactEndByte > bodyLen {
+		return 0, 0, errors.New("定位原文不能为空")
+	}
+	checkBounds := func(pStart, sEnd int64) (bool, error) {
+		pLen := exactStartByte - pStart
+		sLen := sEnd - exactEndByte
 		m, err := matchBufferedFilePatternOpts(
 			ctx,
 			bodyFile,
 			bodyLen,
 			func() io.Reader { return io.NewSectionReader(bodyFile, pStart, pLen) },
 			pLen,
-			func() io.Reader { return io.NewSectionReader(bodyFile, eStart, eLen) },
+			func() io.Reader { return io.NewSectionReader(bodyFile, exactStartByte, eLen) },
 			eLen,
-			func() io.Reader { return io.NewSectionReader(bodyFile, sStart, sLen) },
+			func() io.Reader { return io.NewSectionReader(bodyFile, exactEndByte, sLen) },
 			sLen,
 			false,
 		)
 		if err != nil {
-			return -1, err
+			return false, err
 		}
-		if m.count == 1 && m.startByte == eStart && m.endByte == b.exactEndByte {
-			return idx, nil
+		return m.count == 1 && m.startByte == exactStartByte && m.endByte == exactEndByte, nil
+	}
+
+	prevP, prevS := int64(-1), int64(-1)
+	for windowBytes := int64(0); ; {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		pStart, err := alignUTF8PrefixStart(bodyFile, exactStartByte, windowBytes)
+		if err != nil {
+			return 0, 0, err
+		}
+		sEnd, err := alignUTF8SuffixEnd(bodyFile, bodyLen, exactEndByte, windowBytes)
+		if err != nil {
+			return 0, 0, err
+		}
+		if pStart != prevP || sEnd != prevS {
+			prevP, prevS = pStart, sEnd
+			unique, cErr := checkBounds(pStart, sEnd)
+			if cErr != nil {
+				return 0, 0, cErr
+			}
+			if unique {
+				// Trim unnecessary one-sided suffix or prefix on normal-sized bodies.
+				if bodyLen <= 1024*1024 && pStart < exactStartByte && sEnd > exactEndByte {
+					if okPrefOnly, pErr := checkBounds(pStart, exactEndByte); pErr != nil {
+						return 0, 0, pErr
+					} else if okPrefOnly {
+						return pStart, exactEndByte, nil
+					}
+					if okSuffOnly, sErr := checkBounds(exactStartByte, sEnd); sErr != nil {
+						return 0, 0, sErr
+					} else if okSuffOnly {
+						return exactStartByte, sEnd, nil
+					}
+				}
+				return pStart, sEnd, nil
+			}
+		}
+		if pStart == 0 && sEnd == bodyLen {
+			break
+		}
+		if windowBytes == 0 {
+			windowBytes = 16
+		} else {
+			windowBytes *= 4
 		}
 	}
-	return -1, errors.New("重提说明定位仍存在重复段落歧义")
+	return 0, 0, errors.New("重提说明定位仍存在重复段落歧义")
 }
 
-func writeMinimalSelectorStreamJSON(ctx context.Context, w io.Writer, bodyFile *resourcebudget.File, bodyLen, startRune, endRune int64) error {
-	bounds, err := locateSelectorCandidateBounds(ctx, bodyFile, bodyLen, startRune, endRune)
+func writeMinimalSelectorAtBytesStreamJSON(ctx context.Context, w io.Writer, bodyFile *resourcebudget.File, bodyLen, exactStartByte, exactEndByte int64) error {
+	pStart, sEnd, err := selectMinimalUTF8WindowBounds(ctx, bodyFile, bodyLen, exactStartByte, exactEndByte)
 	if err != nil {
 		return err
 	}
-	idx, err := selectMinimalCandidateIdx(ctx, bodyFile, bodyLen, bounds)
-	if err != nil {
-		return err
-	}
-	eStart := bounds.exactStartByte
-	eLen := bounds.exactEndByte - bounds.exactStartByte
-	pStart := bounds.prefStartByte[idx]
-	pLen := eStart - pStart
-	sStart := bounds.exactEndByte
-	sLen := bounds.suffEndByte[idx] - bounds.exactEndByte
+	eLen := exactEndByte - exactStartByte
+	pLen := exactStartByte - pStart
+	sLen := sEnd - exactEndByte
 
 	if _, err := io.WriteString(w, `{"exact":`); err != nil {
 		return err
 	}
-	if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, eStart, eLen)); err != nil {
+	if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, exactStartByte, eLen)); err != nil {
 		return err
 	}
 	if pLen > 0 {
@@ -499,7 +529,7 @@ func writeMinimalSelectorStreamJSON(ctx context.Context, w io.Writer, bodyFile *
 		if _, err := io.WriteString(w, `,"suffix":`); err != nil {
 			return err
 		}
-		if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, sStart, sLen)); err != nil {
+		if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, exactEndByte, sLen)); err != nil {
 			return err
 		}
 	}
@@ -507,20 +537,71 @@ func writeMinimalSelectorStreamJSON(ctx context.Context, w io.Writer, bodyFile *
 	return err
 }
 
+func writePreservedSelectorSourcesStreamJSON(
+	ctx context.Context,
+	w io.Writer,
+	bodyFile *resourcebudget.File,
+	exactStartByte, exactEndByte int64,
+	hasPref bool,
+	prefSrc contract.ContentSource,
+	hasSuff bool,
+	suffSrc contract.ContentSource,
+) error {
+	eLen := exactEndByte - exactStartByte
+	if _, err := io.WriteString(w, `{"exact":`); err != nil {
+		return err
+	}
+	if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, exactStartByte, eLen)); err != nil {
+		return err
+	}
+	if hasPref {
+		rc, err := prefSrc.Open(ctx)
+		if err != nil {
+			return err
+		}
+		if _, wErr := io.WriteString(w, `,"prefix":`); wErr != nil {
+			_ = rc.Close()
+			return wErr
+		}
+		wErr := streamjson.WriteString(ctx, w, rc)
+		_ = rc.Close()
+		if wErr != nil {
+			return wErr
+		}
+	}
+	if hasSuff {
+		rc, err := suffSrc.Open(ctx)
+		if err != nil {
+			return err
+		}
+		if _, wErr := io.WriteString(w, `,"suffix":`); wErr != nil {
+			_ = rc.Close()
+			return wErr
+		}
+		wErr := streamjson.WriteString(ctx, w, rc)
+		_ = rc.Close()
+		if wErr != nil {
+			return wErr
+		}
+	}
+	_, err := io.WriteString(w, "}")
+	return err
+}
+
 // ExtractMinimalSelector extracts a minimal unambiguous {exact, prefix, suffix}
-// selector for [startRune, endRune) from src using bounded buffered files without
-// imposing a 256 KiB exact-length cap.
+// selector for [startRune, endRune) from src using bounded buffered files and
+// exponential UTF-8 window expansion without any exact-length or context-length cap.
 func ExtractMinimalSelector(ctx context.Context, src contract.ContentSource, startRune, endRune int64) (domain.TextSelector, error) {
 	bodyFile, bodyLen, err := copySourceToBufferedFile(ctx, "", resourcebudget.FromContext(ctx, nil), src, ChunkBytes)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
 	defer bodyFile.Close()
-	bounds, err := locateSelectorCandidateBounds(ctx, bodyFile, bodyLen, startRune, endRune)
+	exactStartByte, exactEndByte, err := locateRuneSpanBytes(ctx, bodyFile, bodyLen, startRune, endRune)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
-	idx, err := selectMinimalCandidateIdx(ctx, bodyFile, bodyLen, bounds)
+	pStart, sEnd, err := selectMinimalUTF8WindowBounds(ctx, bodyFile, bodyLen, exactStartByte, exactEndByte)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
@@ -534,15 +615,15 @@ func ExtractMinimalSelector(ctx context.Context, src contract.ContentSource, sta
 		}
 		return string(raw), nil
 	}
-	exactStr, err := readSlice(bounds.exactStartByte, bounds.exactEndByte-bounds.exactStartByte)
+	exactStr, err := readSlice(exactStartByte, exactEndByte-exactStartByte)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
-	prefStr, err := readSlice(bounds.prefStartByte[idx], bounds.exactStartByte-bounds.prefStartByte[idx])
+	prefStr, err := readSlice(pStart, exactStartByte-pStart)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
-	suffStr, err := readSlice(bounds.exactEndByte, bounds.suffEndByte[idx]-bounds.exactEndByte)
+	suffStr, err := readSlice(exactEndByte, sEnd-exactEndByte)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
@@ -884,6 +965,18 @@ func matchSourcesOnBufferedBody(
 	bodyLen int64,
 	prefSrc, exactSrc, suffSrc contract.ContentSource,
 ) (patternMatch, error) {
+	return matchSourcesOnBufferedBodyOpts(ctx, scratchDir, budget, bodyFile, bodyLen, prefSrc, exactSrc, suffSrc, true)
+}
+
+func matchSourcesOnBufferedBodyOpts(
+	ctx context.Context,
+	scratchDir string,
+	budget *resourcebudget.Budget,
+	bodyFile *resourcebudget.File,
+	bodyLen int64,
+	prefSrc, exactSrc, suffSrc contract.ContentSource,
+	needRunes bool,
+) (patternMatch, error) {
 	prefFile, prefLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, prefSrc, 8192)
 	if err != nil {
 		return patternMatch{}, err
@@ -899,7 +992,7 @@ func matchSourcesOnBufferedBody(
 		return patternMatch{}, err
 	}
 	defer suffFile.Close()
-	return matchBufferedFilePattern(
+	return matchBufferedFilePatternOpts(
 		ctx,
 		bodyFile,
 		bodyLen,
@@ -909,6 +1002,7 @@ func matchSourcesOnBufferedBody(
 		exactLen,
 		func() io.Reader { return io.NewSectionReader(suffFile, 0, suffLen) },
 		suffLen,
+		needRunes,
 	)
 }
 
@@ -1155,15 +1249,26 @@ func RewriteDetailsStreamForSplices(
 				}
 
 				var prefSrc, suffSrc contract.ContentSource = StringSource(""), StringSource("")
+				hasPrefBytes, hasSuffBytes := false, false
 				if pNode, pOK, pErr := selNode.Field("prefix"); pErr != nil {
 					return pErr
 				} else if pOK && pNode.Kind == '"' {
-					prefSrc = pNode
+					if hasPrefBytes, pErr = stringNodeHasBytes(ctx, pNode); pErr != nil {
+						return pErr
+					}
+					if hasPrefBytes {
+						prefSrc = pNode
+					}
 				}
 				if sNode, sOK, sErr := selNode.Field("suffix"); sErr != nil {
 					return sErr
 				} else if sOK && sNode.Kind == '"' {
-					suffSrc = sNode
+					if hasSuffBytes, sErr = stringNodeHasBytes(ctx, sNode); sErr != nil {
+						return sErr
+					}
+					if hasSuffBytes {
+						suffSrc = sNode
+					}
 				}
 
 				if e := ensureOldBody(); e != nil {
@@ -1201,6 +1306,16 @@ func RewriteDetailsStreamForSplices(
 				if e := ensureNewBody(); e != nil {
 					return e
 				}
+				exactStartByte, exactEndByte, bErr := locateRuneSpanBytes(ctx, newBodyFile, newBodyLen, newStart, newEnd)
+				if bErr != nil {
+					return bErr
+				}
+				mKeep, kErr := matchSourcesOnBufferedBodyOpts(ctx, scratchDir, budget, newBodyFile, newBodyLen, prefSrc, exactNode, suffSrc, false)
+				if kErr != nil {
+					return kErr
+				}
+				keepAccepted := mKeep.count == 1 && mKeep.startByte == exactStartByte && mKeep.endByte == exactEndByte
+
 				if e := writeRelPrefix(); e != nil {
 					return e
 				}
@@ -1219,8 +1334,14 @@ func RewriteDetailsStreamForSplices(
 				if _, e := io.WriteString(w, `,"selector":`); e != nil {
 					return e
 				}
-				if e := writeMinimalSelectorStreamJSON(ctx, w, newBodyFile, newBodyLen, newStart, newEnd); e != nil {
-					return e
+				if keepAccepted {
+					if e := writePreservedSelectorSourcesStreamJSON(ctx, w, newBodyFile, exactStartByte, exactEndByte, hasPrefBytes, prefSrc, hasSuffBytes, suffSrc); e != nil {
+						return e
+					}
+				} else {
+					if e := writeMinimalSelectorAtBytesStreamJSON(ctx, w, newBodyFile, newBodyLen, exactStartByte, exactEndByte); e != nil {
+						return e
+					}
 				}
 				if _, e := io.WriteString(w, "}"); e != nil {
 					return e
@@ -1557,7 +1678,7 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 					if _, e := tx.ExecContext(ctx, "UPDATE organization_execution SET request_id='',token='',expires=0,covered_end_rune=0 WHERE asset=?", id); e != nil {
 						return e
 					}
-					if err := cascadeOutgoingQualifiersTx(ctx, tx, id, []string{curPayload}, false); err != nil {
+					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, id, "SELECT ? AS payload WHERE ? <> ''", []any{curPayload, curPayload}, false); err != nil {
 						return err
 					}
 					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',0,0)", id); e != nil {
@@ -1600,7 +1721,7 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 					if _, e := tx.ExecContext(ctx, "UPDATE assets SET lifecycle_state=0,archived_at='',archive_op='' WHERE id=?", id); e != nil {
 						return e
 					}
-					if err := cascadeOutgoingQualifiersTx(ctx, tx, id, []string{curPayload}, false); err != nil {
+					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, id, "SELECT ? AS payload WHERE ? <> ''", []any{curPayload, curPayload}, false); err != nil {
 						return err
 					}
 					hasSem, e := hasActiveSemanticResultTx(ctx, tx, id, curRev)
@@ -1649,77 +1770,40 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 	return out, err
 }
 
-func cascadeOutgoingQualifiersTx(ctx context.Context, tx *sql.Tx, sourceID string, payloads []string, isPurge bool) error {
-	cleanPayloads := make([]any, 0, len(payloads))
-	var ph strings.Builder
-	seen := map[string]bool{}
-	for _, p := range payloads {
-		if p == "" || seen[p] {
-			continue
-		}
-		seen[p] = true
-		if len(cleanPayloads) > 0 {
-			ph.WriteByte(',')
-		}
-		ph.WriteByte('?')
-		cleanPayloads = append(cleanPayloads, p)
-	}
-	if len(cleanPayloads) == 0 {
-		return nil
-	}
-	forgetInt := 0
+func cascadeOutgoingQualifiersFromSubqueryTx(ctx context.Context, tx *sql.Tx, sourceID string, payloadSubquery string, payloadArgs []any, isPurge bool) error {
+	forgetLiteral := "0"
 	if isPurge {
-		forgetInt = 1
+		forgetLiteral = "1"
 	}
-	const pageSize = 64
-	lastTarget := ""
-	targets := make([]string, 0, pageSize)
-	querySQL := "SELECT DISTINCT target FROM explicit_links WHERE payload IN (" + ph.String() + ") AND qualifies=1 AND target<>? AND target>? ORDER BY target LIMIT 64"
-	for {
-		targets = targets[:0]
-		pageArgs := append(append([]any(nil), cleanPayloads...), sourceID, lastTarget)
-		rows, err := tx.QueryContext(ctx, querySQL, pageArgs...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var tgt string
-			if sErr := rows.Scan(&tgt); sErr != nil {
-				rows.Close()
-				return sErr
-			}
-			targets = append(targets, tgt)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return rErr
-		}
-		rows.Close()
-		if len(targets) == 0 {
-			break
-		}
-		for _, tgt := range targets {
-			if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", tgt); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',?,0)", tgt, forgetInt); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
- SELECT id,revision,'qualifier_changed' FROM live_assets WHERE id=?
- ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, tgt); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, `UPDATE organization_execution
+	distinctTargetsSQL := `SELECT DISTINCT l.target AS id
+ FROM (` + payloadSubquery + `) s
+ CROSS JOIN explicit_links l ON l.payload=s.payload
+ WHERE l.qualifies=1 AND l.target<>?`
+	args := make([]any, 0, len(payloadArgs)+1)
+	args = append(args, payloadArgs...)
+	args = append(args, sourceID)
+
+	if _, e := tx.ExecContext(ctx, `INSERT INTO source_epochs(id,revision)
+ SELECT id,1 FROM (`+distinctTargetsSQL+`) WHERE true
+ ON CONFLICT(id) DO UPDATE SET revision=source_epochs.revision+1`, args...); e != nil {
+		return e
+	}
+	if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor)
+ SELECT id,0,'',`+forgetLiteral+`,0 FROM (`+distinctTargetsSQL+`)`, args...); e != nil {
+		return e
+	}
+	if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
+ SELECT a.id,a.revision,'qualifier_changed'
+ FROM (`+distinctTargetsSQL+`) q
+ JOIN live_assets a ON a.id=q.id
+ WHERE true
+ ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, args...); e != nil {
+		return e
+	}
+	if _, e := tx.ExecContext(ctx, `UPDATE organization_execution
  SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0
- WHERE asset=?`, tgt); e != nil {
-				return e
-			}
-		}
-		if len(targets) < pageSize {
-			break
-		}
-		lastTarget = targets[len(targets)-1]
+ WHERE asset IN (`+distinctTargetsSQL+`)`, args...); e != nil {
+		return e
 	}
 	return nil
 }
@@ -2423,12 +2507,22 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					if _, e := tx.ExecContext(ctx, "UPDATE lexical_stats SET documents=max(0,documents-1),terms=max(0,terms-?) WHERE singleton=1", docTerms); e != nil {
 						return e
 					}
-					allPayloads, e := collectAssetPayloadsTx(ctx, tx, vt.id, vt.curPayload, vt.origPayload, "")
-					if e != nil {
-						return e
-					}
-					if err := cascadeOutgoingQualifiersTx(ctx, tx, vt.id, allPayloads, true); err != nil {
+					const assetPayloadsSQL = `SELECT payload FROM (
+ SELECT ? AS payload WHERE ?<>''
+ UNION
+ SELECT ? AS payload WHERE ?<>''
+ UNION
+ SELECT id AS payload FROM payloads WHERE asset_id=?
+ UNION
+ SELECT payload FROM reclaim_jobs WHERE asset_id=?
+) WHERE payload<>''`
+					assetPayloadArgs := []any{vt.curPayload, vt.curPayload, vt.origPayload, vt.origPayload, vt.id, vt.id}
+					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, vt.id, assetPayloadsSQL, assetPayloadArgs, true); err != nil {
 						return err
+					}
+					scrubArgs := append([]any{opID}, assetPayloadArgs...)
+					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) SELECT ?,payload,'purge_asset' FROM ("+assetPayloadsSQL+")", scrubArgs...); e != nil {
+						return e
 					}
 					if _, e := tx.ExecContext(ctx, "DELETE FROM semantic_jobs WHERE asset=?", vt.id); e != nil {
 						return e
@@ -2442,11 +2536,6 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					if _, e := tx.ExecContext(ctx, "DELETE FROM assets WHERE id=?", vt.id); e != nil {
 						return e
 					}
-					for _, p := range allPayloads {
-						if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) VALUES(?,?,'purge_asset')", opID, p); e != nil {
-							return e
-						}
-					}
 					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',1,0)", vt.id); e != nil {
 						return e
 					}
@@ -2459,21 +2548,24 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					if _, e := tx.ExecContext(ctx, "UPDATE dependencies SET source_epoch=? WHERE asset=? AND revision=? AND source_epoch=?", newEpoch, vt.id, vt.curRev, vt.oldEpoch); e != nil {
 						return e
 					}
-					histPayloads, e := collectAssetPayloadsTx(ctx, tx, vt.id, "", vt.origPayload, vt.curPayload)
-					if e != nil {
-						return e
-					}
+					const histPayloadsSQL = `SELECT payload FROM (
+ SELECT ? AS payload WHERE ?<>''
+ UNION
+ SELECT id AS payload FROM payloads WHERE asset_id=?
+ UNION
+ SELECT payload FROM reclaim_jobs WHERE asset_id=?
+) WHERE payload<>'' AND payload<>?`
+					histPayloadArgs := []any{vt.origPayload, vt.origPayload, vt.id, vt.id, vt.curPayload}
 					// Cascade only historical-only outgoing qualifies -> B_old that no longer exist on vt.curPayload (§4.2.4 #1 ②).
-					if err := cascadeHistoricalOnlyQualifiersTx(ctx, tx, vt.id, vt.curPayload, histPayloads); err != nil {
+					if err := cascadeHistoricalOnlyQualifiersFromSubqueryTx(ctx, tx, vt.id, vt.curPayload, histPayloadsSQL, histPayloadArgs); err != nil {
 						return err
+					}
+					scrubArgs := append([]any{opID}, histPayloadArgs...)
+					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) SELECT ?,payload,'purge_history' FROM ("+histPayloadsSQL+")", scrubArgs...); e != nil {
+						return e
 					}
 					if _, e := tx.ExecContext(ctx, "DELETE FROM asset_originals WHERE asset=?", vt.id); e != nil {
 						return e
-					}
-					for _, p := range histPayloads {
-						if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) VALUES(?,?,'purge_history')", opID, p); e != nil {
-							return e
-						}
 					}
 					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,?,'before_revision',1,0)", vt.id, vt.curRev); e != nil {
 						return e
@@ -2505,17 +2597,28 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 							return e
 						}
 					}
-					scrubList, e := collectRedactScrubPayloadsTx(ctx, tx, vt.id, vt.curPayload, vt.origPayload, ps.replaceOriginal, ps.stagedCurrent.ID, keepOrigPayload)
-					if e != nil {
-						return e
+					origToScrub := ""
+					if ps.replaceOriginal {
+						origToScrub = vt.origPayload
 					}
-					if err := cascadeOutgoingQualifiersTx(ctx, tx, vt.id, append(scrubList, ps.stagedCurrent.ID), true); err != nil {
+					const redactScrubSQL = `SELECT payload FROM (
+ SELECT ? AS payload WHERE ?<>''
+ UNION
+ SELECT ? AS payload WHERE ?<>''
+ UNION
+ SELECT id AS payload FROM payloads WHERE asset_id=?
+ UNION
+ SELECT payload FROM reclaim_jobs WHERE asset_id=?
+) WHERE payload<>'' AND payload<>? AND payload<>?`
+					redactScrubArgs := []any{vt.curPayload, vt.curPayload, origToScrub, origToScrub, vt.id, vt.id, ps.stagedCurrent.ID, keepOrigPayload}
+					redactCascadeSQL := redactScrubSQL + " UNION SELECT ? AS payload WHERE ?<>''"
+					redactCascadeArgs := append(append([]any(nil), redactScrubArgs...), ps.stagedCurrent.ID, ps.stagedCurrent.ID)
+					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, vt.id, redactCascadeSQL, redactCascadeArgs, true); err != nil {
 						return err
 					}
-					for _, p := range scrubList {
-						if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) VALUES(?,?,'purge_span_redact')", opID, p); e != nil {
-							return e
-						}
+					scrubArgs := append([]any{opID}, redactScrubArgs...)
+					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) SELECT ?,payload,'purge_span_redact' FROM ("+redactScrubSQL+")", scrubArgs...); e != nil {
+						return e
 					}
 					// Only enqueue semantic_jobs when the redacted asset is active (lifecycle_state == 0).
 					if vt.curLifecycle == 0 {
@@ -2578,145 +2681,32 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 	return out, err
 }
 
-func collectAssetPayloadsTx(ctx context.Context, tx *sql.Tx, assetID, curPayload, origPayload, excludePayload string) ([]string, error) {
-	seen := map[string]bool{}
-	var out []string
-	add := func(p string) {
-		if p == "" || p == excludePayload || seen[p] {
-			return
-		}
-		seen[p] = true
-		out = append(out, p)
-	}
-	add(curPayload)
-	add(origPayload)
+func cascadeHistoricalOnlyQualifiersFromSubqueryTx(ctx context.Context, tx *sql.Tx, sourceID, curPayload string, histSubquery string, histArgs []any) error {
+	distinctOldTargetsSQL := `SELECT DISTINCT l.target AS id
+ FROM (` + histSubquery + `) s
+ CROSS JOIN explicit_links l ON l.payload=s.payload
+ WHERE l.qualifies=1 AND l.target<>?
+   AND NOT EXISTS(SELECT 1 FROM explicit_links cur WHERE cur.payload=? AND cur.qualifies=1 AND cur.target=l.target)`
+	args := make([]any, 0, len(histArgs)+2)
+	args = append(args, histArgs...)
+	args = append(args, sourceID, curPayload)
 
-	for _, q := range []string{
-		"SELECT id FROM payloads WHERE asset_id=? ORDER BY id",
-		"SELECT payload FROM reclaim_jobs WHERE asset_id=? ORDER BY payload",
-	} {
-		rows, err := tx.QueryContext(ctx, q, assetID)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var p string
-			if sErr := rows.Scan(&p); sErr != nil {
-				rows.Close()
-				return nil, sErr
-			}
-			add(p)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return nil, rErr
-		}
-		rows.Close()
+	if _, e := tx.ExecContext(ctx, `INSERT INTO source_epochs(id,revision)
+ SELECT id,1 FROM (`+distinctOldTargetsSQL+`) WHERE true
+ ON CONFLICT(id) DO UPDATE SET revision=source_epochs.revision+1`, args...); e != nil {
+		return e
 	}
-	return out, nil
-}
-
-func collectRedactScrubPayloadsTx(ctx context.Context, tx *sql.Tx, assetID, oldCurPayload, oldOrigPayload string, replacedOrig bool, newCurPayload, keepOrigPayload string) ([]string, error) {
-	seen := map[string]bool{}
-	var out []string
-	add := func(p string) {
-		if p == "" || p == newCurPayload || p == keepOrigPayload || seen[p] {
-			return
-		}
-		seen[p] = true
-		out = append(out, p)
+	if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor)
+ SELECT id,0,'',1,0 FROM (`+distinctOldTargetsSQL+`)`, args...); e != nil {
+		return e
 	}
-	add(oldCurPayload)
-	if replacedOrig {
-		add(oldOrigPayload)
-	}
-	for _, q := range []string{
-		"SELECT id FROM payloads WHERE asset_id=? AND state='published' ORDER BY id",
-		"SELECT payload FROM reclaim_jobs WHERE asset_id=? ORDER BY payload",
-	} {
-		rows, err := tx.QueryContext(ctx, q, assetID)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var p string
-			if sErr := rows.Scan(&p); sErr != nil {
-				rows.Close()
-				return nil, sErr
-			}
-			add(p)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return nil, rErr
-		}
-		rows.Close()
-	}
-	return out, nil
-}
-
-func cascadeHistoricalOnlyQualifiersTx(ctx context.Context, tx *sql.Tx, sourceID, curPayload string, histPayloads []string) error {
-	if len(histPayloads) == 0 {
-		return nil
-	}
-	baseArgs := make([]any, 0, len(histPayloads)+3)
-	var ph strings.Builder
-	for i, p := range histPayloads {
-		if i > 0 {
-			ph.WriteByte(',')
-		}
-		ph.WriteByte('?')
-		baseArgs = append(baseArgs, p)
-	}
-	baseArgs = append(baseArgs, sourceID, curPayload)
-	const pageSize = 64
-	lastTarget := ""
-	oldTargets := make([]string, 0, pageSize)
-	querySQL := `SELECT DISTINCT l.target FROM explicit_links l
- WHERE l.payload IN (` + ph.String() + `) AND l.qualifies=1 AND l.target<>?
-   AND NOT EXISTS(SELECT 1 FROM explicit_links cur WHERE cur.payload=? AND cur.qualifies=1 AND cur.target=l.target)
-   AND l.target>?
- ORDER BY l.target LIMIT 64`
-	for {
-		oldTargets = oldTargets[:0]
-		pageArgs := append(append([]any(nil), baseArgs...), lastTarget)
-		rows, err := tx.QueryContext(ctx, querySQL, pageArgs...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var tgt string
-			if sErr := rows.Scan(&tgt); sErr != nil {
-				rows.Close()
-				return sErr
-			}
-			oldTargets = append(oldTargets, tgt)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return rErr
-		}
-		rows.Close()
-		if len(oldTargets) == 0 {
-			break
-		}
-		for _, tgt := range oldTargets {
-			if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", tgt); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',1,0)", tgt); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
- SELECT id,revision,'qualifier_changed' FROM live_assets WHERE id=?
- ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, tgt); e != nil {
-				return e
-			}
-		}
-		if len(oldTargets) < pageSize {
-			break
-		}
-		lastTarget = oldTargets[len(oldTargets)-1]
+	if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
+ SELECT a.id,a.revision,'qualifier_changed'
+ FROM (`+distinctOldTargetsSQL+`) q
+ JOIN live_assets a ON a.id=q.id
+ WHERE true
+ ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, args...); e != nil {
+		return e
 	}
 	return nil
 }

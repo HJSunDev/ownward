@@ -255,6 +255,12 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return DeploymentInspection{}, err
 	}
+	if _, _, hasUnpubRestore, uErr := findUnpublishedRestoreJournal(root); uErr != nil {
+		return DeploymentInspection{}, uErr
+	} else if hasUnpubRestore {
+		out.Kind = DeploymentPendingRestore
+		return out, nil
+	}
 
 	var pointer storagePointer
 	pointerErr := readSmallJSON(filepath.Join(root, "storage.json"), &pointer)
@@ -267,6 +273,13 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 			return out, nil
 		} else if !errors.Is(initErr, os.ErrNotExist) {
 			return DeploymentInspection{}, initErr
+		}
+		if _, _, hasUnpubInit := findUnpublishedInitJournal(root); hasUnpubInit {
+			out.Kind = DeploymentUnsupported
+			out.HasUnfinishedInit = true
+			out.StructureValid = false
+			out.StructureIssue = "uninitialized_incomplete: 资料初始化上次未完成，需持独占锁重新打开以自动清理"
+			return out, nil
 		}
 		blank, bErr := isBlankDeploymentRoot(root)
 		if bErr != nil {

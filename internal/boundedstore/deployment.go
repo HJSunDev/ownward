@@ -56,6 +56,10 @@ func isKnownRuntimeStartupEntry(entry os.DirEntry) bool {
 }
 
 func isBlankDeploymentRoot(root string) (bool, error) {
+	return isBlankDeploymentRootAllowingInit(root, false)
+}
+
+func isBlankDeploymentRootAllowingInit(root string, allowInit bool) (bool, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
@@ -65,6 +69,9 @@ func isBlankDeploymentRoot(root string) (bool, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if allowInit && name == ".init.json" && entry.Type().IsRegular() {
+			continue
+		}
 		if name != "assets" && name != "runtime" && name != "scratch" {
 			return false, nil
 		}
@@ -158,6 +165,119 @@ func validStoreID(id string) bool {
 	return len(id) == 48 && err == nil && strings.ToLower(id) == id
 }
 
+func decodeStrictInitStateFile(path string) (deploymentInitState, bool) {
+	var st deploymentInitState
+	if !readStrictRegularJSON(path, 1024, &st) {
+		return deploymentInitState{}, false
+	}
+	if !validStoreID(st.ID) {
+		return deploymentInitState{}, false
+	}
+	return st, true
+}
+
+func findUnpublishedInitJournal(root string) (string, deploymentInitState, bool) {
+	if err := rejectSymlinkTree(root); err != nil {
+		return "", deploymentInitState{}, false
+	}
+	for _, existing := range []string{"storage.json", "restore.json", ".init.json"} {
+		if _, err := os.Lstat(filepath.Join(root, existing)); !errors.Is(err, os.ErrNotExist) {
+			return "", deploymentInitState{}, false
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", deploymentInitState{}, false
+	}
+	var chosenPath string
+	var chosenState deploymentInitState
+	found := false
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return "", deploymentInitState{}, false
+		}
+		name := entry.Name()
+		if !entry.IsDir() {
+			if !entry.Type().IsRegular() || !isDurableWriteTempFile(name) {
+				return "", deploymentInitState{}, false
+			}
+			full := filepath.Join(root, name)
+			st, ok := decodeStrictInitStateFile(full)
+			if !ok {
+				return "", deploymentInitState{}, false
+			}
+			if !found {
+				chosenPath = full
+				chosenState = st
+				found = true
+			} else if st.ID != chosenState.ID {
+				return "", deploymentInitState{}, false
+			}
+			continue
+		}
+		if name != "assets" && name != "runtime" && name != "scratch" {
+			return "", deploymentInitState{}, false
+		}
+		sub, sErr := os.ReadDir(filepath.Join(root, name))
+		if sErr != nil {
+			return "", deploymentInitState{}, false
+		}
+		for _, item := range sub {
+			if name == "assets" && item.Name() == ".ownward.lock" && item.Type().IsRegular() {
+				continue
+			}
+			if name == "runtime" && isKnownRuntimeStartupEntry(item) {
+				continue
+			}
+			return "", deploymentInitState{}, false
+		}
+	}
+	return chosenPath, chosenState, found
+}
+
+func cleanupVerifiedOwnedInitTemps(root, storeID string) error {
+	rootEntries, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, entry := range rootEntries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() || !isDurableWriteTempFile(entry.Name()) {
+			continue
+		}
+		full := filepath.Join(root, entry.Name())
+		ok := false
+		if st, sOK := decodeStrictInitStateFile(full); sOK && st.ID == storeID {
+			ok = true
+		} else if p, pOK := decodeStrictStoragePointerFile(full, storageFormat); pOK && p.ID == storeID {
+			ok = true
+		}
+		if !ok {
+			continue
+		}
+		if rErr := os.Remove(full); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+	}
+	assetsDir := filepath.Join(root, "assets")
+	assetEntries, aErr := os.ReadDir(assetsDir)
+	if aErr != nil && !errors.Is(aErr, os.ErrNotExist) {
+		return aErr
+	}
+	for _, item := range assetEntries {
+		if item.IsDir() || item.Type()&os.ModeSymlink != 0 || !item.Type().IsRegular() || !isDurableWriteTempFile(item.Name()) {
+			continue
+		}
+		full := filepath.Join(assetsDir, item.Name())
+		if !isVerifiedOwnedAssetsTempFile(full, storeID) {
+			continue
+		}
+		if rErr := os.Remove(full); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+	}
+	return nil
+}
+
 func sourceDigest(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -234,7 +354,11 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 						return nil, bErr
 					}
 					if !blank {
-						return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开")
+						_, _, hasUnpubRestore, _ := findUnpublishedRestoreJournal(root)
+						_, _, hasUnpubInit := findUnpublishedInitJournal(root)
+						if !hasUnpubRestore && !hasUnpubInit {
+							return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开")
+						}
 					}
 				}
 			}
@@ -267,10 +391,33 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
 	}
+	if _, _, hasUnpubRestore, uErr := findUnpublishedRestoreJournal(root); uErr != nil {
+		return nil, uErr
+	} else if hasUnpubRestore {
+		return nil, errors.New("备份恢复尚未完成，请使用同一备份继续恢复")
+	}
 
 	initPath := filepath.Join(root, ".init.json")
 	var initState deploymentInitState
 	initErr := readSmallJSON(initPath, &initState)
+	if errors.Is(initErr, os.ErrNotExist) {
+		if tmpInitPath, unpubInit, ok := findUnpublishedInitJournal(root); ok {
+			if pErr := replaceDurable(tmpInitPath, initPath); pErr != nil {
+				return nil, pErr
+			}
+			if entries, rErr := os.ReadDir(root); rErr == nil {
+				for _, entry := range entries {
+					if !entry.IsDir() && entry.Type().IsRegular() && isDurableWriteTempFile(entry.Name()) {
+						full := filepath.Join(root, entry.Name())
+						if st, ok := decodeStrictInitStateFile(full); ok && st.ID == unpubInit.ID {
+							_ = os.Remove(full)
+						}
+					}
+				}
+			}
+			initErr = readSmallJSON(initPath, &initState)
+		}
+	}
 	if initErr != nil && !errors.Is(initErr, os.ErrNotExist) {
 		return nil, initErr
 	}
@@ -293,6 +440,9 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			if pointer.ID != initState.ID {
 				return nil, errors.New("初始化状态与活动存储身份冲突")
 			}
+			if err := cleanupVerifiedOwnedInitTemps(root, initState.ID); err != nil {
+				return nil, err
+			}
 			_ = os.Remove(initPath)
 			hasInit = false
 		} else {
@@ -304,7 +454,28 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 				return nil, err
 			}
 			_ = os.Remove(filepath.Join(root, "stores"))
-			_ = os.Remove(filepath.Join(assets, "manifest.json"))
+			manifestPath := filepath.Join(assets, "manifest.json")
+			var marker storagePointer
+			if mErr := readSmallJSON(manifestPath, &marker); mErr == nil {
+				if marker.Format != ActiveMarkerFormat || marker.ID != initState.ID {
+					return nil, errors.New("存储隔离标记与初始化身份冲突")
+				}
+				if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return nil, err
+				}
+			} else if !errors.Is(mErr, os.ErrNotExist) {
+				return nil, mErr
+			}
+			if err := cleanupVerifiedOwnedInitTemps(root, initState.ID); err != nil {
+				return nil, err
+			}
+			blank, bErr := isBlankDeploymentRootAllowingInit(root, true)
+			if bErr != nil {
+				return nil, bErr
+			}
+			if !blank {
+				return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开")
+			}
 			if err := os.Remove(initPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
@@ -401,6 +572,7 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 		if err = writeDurableJSON(filepath.Join(root, "storage.json"), storagePointer{Format: storageFormat, ID: id}); err != nil {
 			return nil, err
 		}
+		_ = cleanupVerifiedOwnedInitTemps(root, id)
 		if err = os.Remove(initPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}

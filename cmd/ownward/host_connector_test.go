@@ -791,7 +791,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	go func() {
 		daemonEnded <- runHTTPMCPWithOptions(daemonCtx, secured, "127.0.0.1:0", "svc-r2-token", writer, httpMCPOptions{
 			controlToken: "ctrl-r2-token",
-			idleTimeout:  120 * time.Millisecond,
+			idleTimeout:  400 * time.Millisecond,
 		})
 	}()
 	var ep struct {
@@ -802,7 +802,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	}
 
 	// Wait past 2x idleTimeout while holdPurge is cleaning -> daemon MUST NOT idle-exit!
-	time.Sleep(260 * time.Millisecond)
+	time.Sleep(850 * time.Millisecond)
 	select {
 	case dErr := <-daemonEnded:
 		t.Fatalf("daemon idle-exited while purge %s remained cleaning: %v", holdPurge.OperationID, dErr)
@@ -814,6 +814,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 		if rErr != nil {
 			t.Fatal(rErr)
 		}
+		req.Close = true
 		req.Header.Set(controlTokenHeader, "ctrl-r2-token")
 		resp, dErr := http.DefaultClient.Do(req)
 		if dErr != nil {
@@ -822,12 +823,27 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 		_ = resp.Body.Close()
 		return resp.StatusCode
 	}
+	touchDaemonActivity := func() {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, ep.Endpoint+"/mcp", nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Close = true
+		req.Header.Set("Authorization", "Bearer svc-r2-token")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		_ = resp.Body.Close()
+	}
 
 	if code := postShutdown(); code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict on /__ownward/shutdown while cleaning, got %d", code)
 	}
 
-	// Release delivery lease and wait for cleaning -> completed, then verify explicit shutdown returns 202 and fences Store!
+	// Refresh foreground /mcp activity window so explicit /__ownward/shutdown (not an expiring idle timer) drives Phase B,
+	// then release delivery lease, wait for cleaning -> completed, and verify explicit shutdown returns 202 and fences Store!
+	touchDaemonActivity()
 	_, _ = f.store.HandleDeliveryLease(context.Background(), contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseRelease,
 		LeaseID: lease.LeaseID,
@@ -845,6 +861,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	touchDaemonActivity()
 
 	if code := postShutdown(); code != http.StatusAccepted {
 		t.Fatalf("expected 202 Accepted after purge completed, got %d", code)
@@ -1014,5 +1031,82 @@ func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing
 	_ = origDetRC.Close()
 	if decErr != nil || len(origDet.Relations) != 1 || origDet.Relations[0].Selector == nil || origDet.Relations[0].Selector.Exact != exact {
 		t.Fatalf("307,200-byte selector was not preserved on retained original details: err=%v rels=%d", decErr, len(origDet.Relations))
+	}
+}
+
+func TestHostB1R5PreserveAndReextractLongContextSelectorAcrossStandardMCP(t *testing.T) {
+	f := newHostFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sameBefore := strings.Repeat("甲", 400)
+	sameAfter := strings.Repeat("乙", 400)
+	origBody := "A1234" + sameBefore + "quote" + sameAfter + "B9999" + sameBefore + "quote" + sameAfter + " tail 5678 v1"
+	acceptedPrefix := "A1234" + sameBefore
+
+	created, err := f.product.Create(ctx, contract.CreateInput{
+		Content: origBody,
+		Relations: []domain.ExplicitRelation{{
+			Type:     "qualifies",
+			TargetID: "$self",
+			Selector: &domain.TextSelector{Exact: "quote", Prefix: acceptedPrefix},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Create with 405-rune disambiguating prefix failed: %v", err)
+	}
+
+	updatedBody := "A1234" + sameBefore + "quote" + sameAfter + "B9999" + sameBefore + "quote" + sameAfter + " tail 5678 v2"
+	if _, err := f.product.Update(ctx, contract.UpdateInput{
+		ID:               created.Information.ID,
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+		Content:          &updatedBody,
+	}); err != nil {
+		t.Fatalf("Update keeping original failed: %v", err)
+	}
+
+	session, _ := f.connect(t, "b1-r5-long-context-host")
+
+	// 1. Redact distant "5678" -> "[T]": 405-rune accepted prefix must be preserved verbatim!
+	var rec1 contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               created.Information.ID,
+			ExpectedRevision: 2,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "5678"}, Replacement: "[T]"}},
+		}},
+	}, true), &rec1); err != nil {
+		t.Fatalf("standard MCP Purge(span_redact) on distant span failed with 405-rune selector: %v", err)
+	}
+	read1, err := f.product.Read(ctx, created.Information.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(read1.Relations) != 1 || read1.Relations[0].Selector == nil || read1.Relations[0].Selector.Prefix != acceptedPrefix {
+		t.Fatalf("expected verbatim preservation of 405-rune accepted prefix, got %+v", read1.Relations)
+	}
+
+	// 2. Redact "1234" -> "[P]" INSIDE the 405-rune prefix: exponential UTF-8 window expansion must re-extract cleanly across current and original!
+	var rec2 contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               created.Information.ID,
+			ExpectedRevision: 3,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[P]"}},
+		}},
+	}, true), &rec2); err != nil {
+		t.Fatalf("standard MCP Purge(span_redact) inside >400-rune selector prefix failed: %v", err)
+	}
+	read2, err := f.product.Read(ctx, created.Information.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(read2.Relations) != 1 || read2.Relations[0].Selector == nil || !strings.Contains(read2.Relations[0].Selector.Prefix, "A[P]") {
+		t.Fatalf("expected exponential re-extraction of >400-rune prefix containing A[P], got %+v", read2.Relations)
 	}
 }

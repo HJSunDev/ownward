@@ -61,6 +61,180 @@ func isDurableWriteTempFile(name string) bool {
 		strings.HasSuffix(name, ".tmp")
 }
 
+func isLowerHex64(s string) bool {
+	if len(s) != 64 || strings.ToLower(s) != s {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func isValidDeploymentArchiveMeta(meta deploymentArchive) bool {
+	return meta.Format == archiveFormat && validStoreID(meta.ID) && isLowerHex64(meta.SHA256)
+}
+
+func readStrictRegularJSON(path string, maxBytes int64, dst any) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return false
+	}
+	var extra any
+	return dec.Decode(&extra) == io.EOF
+}
+
+func decodeStrictRestoreJournalFile(path string) (restoreJournal, bool) {
+	var j restoreJournal
+	if !readStrictRegularJSON(path, 4096, &j) {
+		return restoreJournal{}, false
+	}
+	if !isValidDeploymentArchiveMeta(j.Archive) {
+		return restoreJournal{}, false
+	}
+	if j.Stage != "" && !isValidRestoreStageDirName(j.Stage) {
+		return restoreJournal{}, false
+	}
+	return j, true
+}
+
+func decodeStrictStoragePointerFile(path string, wantFormat string) (storagePointer, bool) {
+	var p storagePointer
+	if !readStrictRegularJSON(path, 4096, &p) {
+		return storagePointer{}, false
+	}
+	if p.Format != wantFormat || !validStoreID(p.ID) {
+		return storagePointer{}, false
+	}
+	return p, true
+}
+
+func isVerifiedOwnedRestoreRootTempFile(fullPath string, archive deploymentArchive) (restoreJournal, bool, bool) {
+	if j, ok := decodeStrictRestoreJournalFile(fullPath); ok && j.Archive == archive {
+		return j, true, true
+	}
+	if p, ok := decodeStrictStoragePointerFile(fullPath, storageFormat); ok && p.ID == archive.ID {
+		return restoreJournal{}, false, true
+	}
+	return restoreJournal{}, false, false
+}
+
+func isVerifiedOwnedAssetsTempFile(fullPath, storeID string) bool {
+	p, ok := decodeStrictStoragePointerFile(fullPath, ActiveMarkerFormat)
+	return ok && p.ID == storeID
+}
+
+// findUnpublishedRestoreJournal detects an interrupted first writeDurableJSON(restore.json)
+// where a complete, identity-verifiable .storage-*.tmp restoreJournal exists on disk before
+// atomic rename, rejecting any unverified or unknown files without deleting them.
+func findUnpublishedRestoreJournal(root string) (string, restoreJournal, bool, error) {
+	if err := rejectSymlinkTree(root); err != nil {
+		return "", restoreJournal{}, false, err
+	}
+	if _, err := os.Lstat(filepath.Join(root, "restore.json")); err == nil {
+		return "", restoreJournal{}, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", restoreJournal{}, false, err
+	}
+	if _, err := os.Lstat(filepath.Join(root, "storage.json")); !errors.Is(err, os.ErrNotExist) {
+		return "", restoreJournal{}, false, nil
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".init.json")); !errors.Is(err, os.ErrNotExist) {
+		return "", restoreJournal{}, false, nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", restoreJournal{}, false, nil
+		}
+		return "", restoreJournal{}, false, err
+	}
+	var chosenPath string
+	var chosenJournal restoreJournal
+	foundJournal := false
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return "", restoreJournal{}, false, nil
+		}
+		if entry.IsDir() || !entry.Type().IsRegular() || !isDurableWriteTempFile(entry.Name()) {
+			continue
+		}
+		full := filepath.Join(root, entry.Name())
+		j, ok := decodeStrictRestoreJournalFile(full)
+		if !ok {
+			return "", restoreJournal{}, false, nil
+		}
+		if !foundJournal {
+			chosenPath = full
+			chosenJournal = j
+			foundJournal = true
+		} else if j.Archive != chosenJournal.Archive {
+			return "", restoreJournal{}, false, nil
+		} else if chosenJournal.Stage == "" && j.Stage != "" {
+			chosenPath = full
+			chosenJournal = j
+		}
+	}
+	if !foundJournal {
+		return "", restoreJournal{}, false, nil
+	}
+	if err := validateOwnedRestoreDestination(root, chosenJournal); err != nil {
+		return "", restoreJournal{}, false, nil
+	}
+	return chosenPath, chosenJournal, true, nil
+}
+
+func cleanupVerifiedOwnedRestoreTemps(destination string, archive deploymentArchive, activeStageName string) error {
+	rootEntries, err := os.ReadDir(destination)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, entry := range rootEntries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() || !isDurableWriteTempFile(entry.Name()) {
+			continue
+		}
+		full := filepath.Join(destination, entry.Name())
+		j, isJournal, ok := isVerifiedOwnedRestoreRootTempFile(full, archive)
+		if !ok {
+			continue
+		}
+		if isJournal && j.Stage != "" && j.Stage != activeStageName {
+			if sErr := removeOwnedStage(filepath.Join(destination, j.Stage), archive.ID); sErr != nil {
+				return sErr
+			}
+		}
+		if rErr := os.Remove(full); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+	}
+	assetsDir := filepath.Join(destination, "assets")
+	assetEntries, aErr := os.ReadDir(assetsDir)
+	if aErr != nil && !errors.Is(aErr, os.ErrNotExist) {
+		return aErr
+	}
+	for _, item := range assetEntries {
+		if item.IsDir() || item.Type()&os.ModeSymlink != 0 || !item.Type().IsRegular() || !isDurableWriteTempFile(item.Name()) {
+			continue
+		}
+		full := filepath.Join(assetsDir, item.Name())
+		if !isVerifiedOwnedAssetsTempFile(full, archive.ID) {
+			continue
+		}
+		if rErr := os.Remove(full); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+	}
+	return nil
+}
+
 func validateOwnedStageDir(stageDir, storeID string) error {
 	if err := rejectSymlinkTree(stageDir); err != nil {
 		return err
@@ -157,8 +331,13 @@ func validateOwnedRestoreDestination(destination string, j restoreJournal) error
 		}
 		name := entry.Name()
 		if !entry.IsDir() {
-			if entry.Type().IsRegular() && (name == "restore.json" || name == "storage.json" || isDurableWriteTempFile(name)) {
+			if entry.Type().IsRegular() && (name == "restore.json" || name == "storage.json") {
 				continue
+			}
+			if entry.Type().IsRegular() && isDurableWriteTempFile(name) {
+				if _, _, ok := isVerifiedOwnedRestoreRootTempFile(filepath.Join(destination, name), j.Archive); ok {
+					continue
+				}
 			}
 			return errors.New("恢复目标目录包含未知文件")
 		}
@@ -176,9 +355,13 @@ func validateOwnedRestoreDestination(destination string, j restoreJournal) error
 				if item.IsDir() || item.Type()&os.ModeSymlink != 0 || !item.Type().IsRegular() {
 					return errors.New("恢复目标 assets 目录包含未知条目")
 				}
-				if item.Name() != ".ownward.lock" && item.Name() != "manifest.json" && !isDurableWriteTempFile(item.Name()) {
-					return errors.New("恢复目标 assets 目录包含未知文件")
+				if item.Name() == ".ownward.lock" || item.Name() == "manifest.json" {
+					continue
 				}
+				if isDurableWriteTempFile(item.Name()) && isVerifiedOwnedAssetsTempFile(filepath.Join(destination, "assets", item.Name()), j.Archive.ID) {
+					continue
+				}
+				return errors.New("恢复目标 assets 目录包含未知文件")
 			}
 		case name == "runtime":
 			sub, sErr := os.ReadDir(filepath.Join(destination, "runtime"))
@@ -215,7 +398,7 @@ func validateOwnedRestoreDestination(destination string, j restoreJournal) error
 					if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !f.Type().IsRegular() {
 						return errors.New("恢复目标存储目录包含未知条目")
 					}
-					if !isKnownSQLiteStageFile(f.Name()) && !isDurableWriteTempFile(f.Name()) {
+					if !isKnownSQLiteStageFile(f.Name()) {
 						return errors.New("恢复目标存储目录包含未知文件")
 					}
 				}
@@ -445,7 +628,16 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 			return zero, bErr
 		}
 		if !blank {
-			return zero, errors.New("恢复目标必须为空目录")
+			_, unpubJ, hasUnpub, uErr := findUnpublishedRestoreJournal(destination)
+			if uErr != nil {
+				return zero, uErr
+			}
+			if !hasUnpub {
+				return zero, errors.New("恢复目标必须为空目录")
+			}
+			if unpubJ.Archive != meta {
+				return zero, errors.New("恢复中的备份身份不匹配")
+			}
 		}
 	} else if preJournalErr != nil {
 		return zero, preJournalErr
@@ -538,6 +730,21 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	// Re-verify blankness / owned journal under the exclusive directory lock BEFORE creating staging.
 	var existingJournal restoreJournal
 	journalErr := readSmallJSON(journalPath, &existingJournal)
+	if errors.Is(journalErr, os.ErrNotExist) {
+		tmpJournalPath, unpubJ, hasUnpub, uErr := findUnpublishedRestoreJournal(destination)
+		if uErr != nil {
+			return zero, uErr
+		}
+		if hasUnpub {
+			if unpubJ.Archive != meta {
+				return zero, errors.New("恢复中的备份身份不匹配")
+			}
+			if pErr := replaceDurable(tmpJournalPath, journalPath); pErr != nil {
+				return zero, pErr
+			}
+			journalErr = readSmallJSON(journalPath, &existingJournal)
+		}
+	}
 	hasExistingJournal = journalErr == nil
 	if journalErr != nil && !errors.Is(journalErr, os.ErrNotExist) {
 		return zero, journalErr
@@ -553,6 +760,9 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 			if err := removeOwnedStage(filepath.Join(destination, existingJournal.Stage), meta.ID); err != nil {
 				return zero, err
 			}
+		}
+		if err := cleanupVerifiedOwnedRestoreTemps(destination, meta, ""); err != nil {
+			return zero, err
 		}
 	} else {
 		blank, bErr := isBlankDeploymentRoot(destination)
@@ -682,6 +892,9 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		return zero, fmt.Errorf("清理恢复暂存目录未完成，已保留恢复归属记录: %w", e)
 	}
 	stageCreated = false
+	if e = cleanupVerifiedOwnedRestoreTemps(destination, meta, ""); e != nil {
+		return zero, e
+	}
 	if e = os.Remove(journalPath); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return zero, e
 	}

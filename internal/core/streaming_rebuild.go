@@ -87,6 +87,9 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 		return err
 	}
 	ctx = boundedstore.WithRebuildAccess(ctx)
+	if err := s.Store.DrainMaintenance(ctx); err != nil {
+		return err
+	}
 	if s.Embedder == nil {
 		return s.Store.RebuildLexicalOnly(ctx)
 	}
@@ -117,7 +120,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if !errors.Is(sErr, boundedstore.ErrRebuildBusyRetryable) {
+			if !errors.Is(sErr, boundedstore.ErrRebuildBusyRetryable) && !errors.Is(sErr, boundedstore.ErrSnapshotInterrupted) {
 				return sErr
 			}
 		}
@@ -174,6 +177,9 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			}
 			page, err := s.Store.ScanSearchableAssets(ctx, cursor, 64*1024)
 			if err != nil {
+				if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil {
+					continue
+				}
 				return err
 			}
 			for _, m := range page.Items {
@@ -188,8 +194,8 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 					}
 				}
 				if err := s.rebuildStreamingAsset(ctx, reuseOldGen, candGen, m); err != nil {
-					// If an asset disappeared concurrently during Phase 1, Phase 2 catch-up handles it.
-					if errors.Is(err, boundedstore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+					// If an asset disappeared or read snapshot yielded to purge cleanup during Phase 1, Phase 2 catch-up handles it.
+					if errors.Is(err, boundedstore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) || (errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil) {
 						continue
 					}
 					return err
@@ -237,11 +243,15 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			}
 			delta, err := s.Store.ScanRebuildDelta(ctx, reuseOldGen, candGen)
 			if err != nil {
+				if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil {
+					evictedDuringCatchUp = true
+					break
+				}
 				return err
 			}
 			lexRem, err := lexSession.CatchUpOnline(ctx, 16)
 			if err != nil {
-				if lexSession.WasEvicted() && errors.Is(err, boundedstore.ErrRebuildBusyRetryable) {
+				if (lexSession.WasEvicted() && errors.Is(err, boundedstore.ErrRebuildBusyRetryable)) || (errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil) {
 					evictedDuringCatchUp = true
 					break
 				}
@@ -265,6 +275,10 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			// Drain the round in strictly bounded O(1)-memory batches.
 			for {
 				if err := s.applyRebuildDelta(ctx, reuseOldGen, candGen, delta); err != nil {
+					if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil {
+						evictedDuringCatchUp = true
+						break
+					}
 					return err
 				}
 				if !delta.HasMore {
@@ -278,11 +292,18 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 				}
 				delta, err = s.Store.ScanRebuildDelta(ctx, reuseOldGen, candGen)
 				if err != nil {
+					if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil {
+						evictedDuringCatchUp = true
+						break
+					}
 					return err
 				}
 				if delta.TotalItems() == 0 {
 					break
 				}
+			}
+			if evictedDuringCatchUp {
+				break
 			}
 		}
 		if evictedDuringCatchUp {
@@ -320,7 +341,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 		}
 		// Only retry barrier when preempted by controlWork (forget/revocation),
 		// barrier timeout, or transient epoch drift; never mask genuine errors.
-		if errors.Is(switchErr, boundedstore.ErrRebuildBusyRetryable) || errors.Is(switchErr, context.Canceled) || errors.Is(switchErr, context.DeadlineExceeded) {
+		if errors.Is(switchErr, boundedstore.ErrRebuildBusyRetryable) || errors.Is(switchErr, boundedstore.ErrSnapshotInterrupted) || errors.Is(switchErr, context.Canceled) || errors.Is(switchErr, context.DeadlineExceeded) {
 			barrierRetries++
 			if barrierRetries > rebuildMaxBarrierRetries {
 				return fmt.Errorf("%w: barrier switch retries exceeded: %v", boundedstore.ErrRebuildBusyRetryable, switchErr)

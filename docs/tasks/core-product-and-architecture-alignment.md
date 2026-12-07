@@ -183,7 +183,7 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 以下主流程单与统一代码批次模板遵循[流程执行单](../../.agents/skills/workflow-sheet/SKILL.md)、[§3.1 审查标准](#31-审查标准)与[§3.2 角色分工与推进规则](#32-角色分工与推进规则)，推进与回退均在此单原位落盘状态及依据，严禁跳步、合并勾选或无审查签收放行。
 
 ```text
-当前所在：第 14 步 · B1.3（第 4 轮 · B1.2 R4 已成批完成显式关系有界流/批事务入库、无 256 KiB 上限 selector 流式重提与恢复三出口归属保留、反例实测与组合密封，移交协作搭档第 4 轮独立复核）
+当前所在：第 14 步 · B1.2（第 5 轮 · B1.1 已补齐纯 SQL 载荷集合级联、已接受 selector 原样保留+指数 UTF-8 窗口消歧与首份持久日志核验晋升全量 7 个代码/清单文件清单，正在成批实施并跑通反例验证）
 
 ┌────────► [x] 1. 纳管全量起点资产并划定核心系统四切面全貌审视边界
 │           │     冻结挂起 information-deletion-optimization.md、历史重整单 core-memory-foundation-convergence.md 与仓外
@@ -236,7 +236,7 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 ┌────────► [x] 8. 确立（或升轨重核）全局终局设计前提、硬约束与零垃圾准则
 │           │     汇总已净源上游 8 文、封账 §2 总账及单库/预算/不可丢资产不变量；若因同轨连退 2 次或实测推翻假设升轨至此，须先深查根因补核影响面
 │           │     并复用未变动有效证据后再更换更优架构/实现解法（严禁调低 §1.2/1.3 预期或缩水体验指标凑过关；遇客观物理硬限制须改边界的停机标（待用户确认））。
-│           │     依据：B1.3 R2 升轨重核通过——保留 R7 已确立的分批准则与 F1-F7 有效成果，针对 R2-1..R2-4 彻底替换局部内存捷径为四项有界根因解法：① byteSplice 剥离全部原文/锚点字符串字段，单遍 64 KiB 流式定位全部字符区间，原件核验改用 BufferedTempFileSized（64 KiB 内存额度 + 瞬态落盘）配滚动哈希与分块逐字节比对；② 删除 1 MiB 硬上限 readBoundedDetailsSlice，part=1 详情改用 streamjson.Parse + streamjson.Build 流式重写；③ 恢复先校验备份清单并落盘绑定 {archive,stage} 的 restore.json 再建暂存目录，无有效归属记录或含未知条目一律拒止保留且仅按已知文件白名单清理；④ finishPurge（128 KiB 预算准入 + LIMIT 32 键集环游标）、tombstoneOperationReceiptsTx（LIMIT 64 键集分页）与 cleanLexicalWorkspaces（LIMIT 32 键集分页）全面收敛为 O(1) 有界批处理
+│           │     依据：B1.3 R4 升轨重核通过——保留 R1–R4 已验证有效成果，针对 R4-1..R4-3 将最后三处局部近似彻底更换为根因解法：① 删除 collectAssetPayloadsTx 与 collectRedactScrubPayloadsTx 内存切片及动态 IN (?,...) 拼参，asset/history/span_redact 三种擦除与 Curate 级联及 scrub_payloads 入队全部改为固定参数纯 SQLite 集合子查询（零 Go 切片、零 SQL 变量膨胀）；② 保留关系优先核验并原样保留仍唯一命中新正文的已接受 (prefix, exact, suffix)，邻文被编辑或直接调用 ExtractMinimalSelector 时改用按 UTF-8 字符边界对齐的指数倍增字节窗（0→16B→64B→…→全文首尾）流式消歧，彻底消除固定 256 字符上限；③ 对 writeDurableJSON 首份持久日志（restore.json 与 .init.json）建立基于严格结构+身份校验（DisallowUnknownFields + Archive==meta / validStoreID）的未发布临时日志核验晋升与清理闭环，贯穿 RestoreArchiveWithOptions、OpenDeployment 与 InspectDeployment，严禁按前缀盲删未知文件
 │           ▼
 │       ┌► [x] 9. 在本任务文档新增第四节一次性通盘定透《全局终局产品与架构总方案》、零返工分批与展开子图并自纠
 │       │   │     在 §1 锁定范围内基于封账后完整 §2 做整体通盘设计（落盘本文第四节长期留档，不预锁局部补丁或固定批次名目，代码期不重写模块长篇设计）：
@@ -245,7 +245,7 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 │       │   │     ③ 一次定型首发 sqlite_format = 1 统一存储表结构与格式硬门禁，列清旧 worktree 67+6 改动“白名单净取底座 / 黑名单清零旧审批与跨代迁移”及主仓前朝兼容清退清单；
 │       │   │     ④ 按定案后的真实代码与表耦合域排定零返工代码分批（确保无前批空置死表且后批零回改前批契约/表结构）及套用下方模板预展开的批 1..N 子图；
 │       │   │     送审前主责方须先拿高频连续调用与并发异常反例自审自纠至零已知缺口。
-│       │   │     依据：第四节总方案（§4.2.4 已明确规定单请求 4 MiB / 64 KiB 流式预暂存、已接受资产完整维护、空白目录或同备份未完结 restore.json 归属续接及有界物理清零）与分批子图零字节变动（相对 8eb7551 第四节 0 行差异），原样复用 R8 定稿
+│       │   │     依据：第四节总方案（§4.2.4 已明确要求三类擦除有界物理清零、已接受记录与关系完整维护、空白或同备份未完结恢复归属续接）与分批子图零字节变动（相对 8eb7551 第四节 0 行差异），原样复用 R8 定稿
 │       │   ├───┐  三路并行同版严审（零诱导 + 做好做优 + 零垃圾）
 │       │   │   ├─► [x] 10.1 盲审核心闭环做好做优、连续高频体验与硬底线  （全新零背景冷读子智能体 · 每轮单用）
 │       │   │   │            判据：死守 §1 范围，对照 §1.2/1.3 按首日到高频长期全链路推演——产品逻辑通透、工具极简正交、功能精准顺滑、无拼凑缝合感与死账/断路/宿主绑定；
@@ -292,14 +292,14 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 │ │         │     依据：已按第 11 步过审子图原位展开 B1..B4（待 B4.5 完成后回勾本顶层 14.）
 │ │         ▼
 │ │   ┌──► [x] B1.1 摸清批 1 受影响全链路、跨代迁移/死服务前置清退与 worktree 黑白名单边界（禁改坏正常链路）
-│ │   │     │     核清删 migrate.go/forget.go/LegacyDigests/非流式 Server/hostmaterials（拆留 TestHostCheckBatchWaitingCost 并刷新全仓 LocalPrincipalV2）与拆留 D1/D2/D3 单测、contract 存储/控制/维护切片定型、首发 sqlite_format=1 全表与 boundedstore 全包存活 .go/*_test.go searchable_assets 可见性、update 结转关系豁免、o.state<>'retired' AND ==old_source_epoch 纪元结转、原件唯一锚点+裸串零残留门禁、两层剥离保墓碑 backup、无条件 15s 观测窗交付租约〔兼容空 action〕、离线跨派生 backup 与从零 rebuild、8 命令 CLI 及全包 Forget 单测同步清单；依据：R4 在保留 R1–R3 有效清单基础上，补齐 R3-1..R3-3 及同类 qualifies 级联分页全量 6 文件清单（links.go 有界 ExplicitLinkStream+StageLinksStream、lifecycle.go 无 256 KiB 上限 selector 流式重提与 qualifies 级联 LIMIT 64 分页、deployment_archive.go 恢复三出口暂存未排空保留 {Archive,Stage} 归属，详见 collab/threads/20261207-core-alignment-b1-v2/10-owner-sheet-r4.md 第 3 步）
+│ │   │     │     核清删 migrate.go/forget.go/LegacyDigests/非流式 Server/hostmaterials（拆留 TestHostCheckBatchWaitingCost 并刷新全仓 LocalPrincipalV2）与拆留 D1/D2/D3 单测、contract 存储/控制/维护切片定型、首发 sqlite_format=1 全表与 boundedstore 全包存活 .go/*_test.go searchable_assets 可见性、update 结转关系豁免、o.state<>'retired' AND ==old_source_epoch 纪元结转、原件唯一锚点+裸串零残留门禁、两层剥离保墓碑 backup、无条件 15s 观测窗交付租约〔兼容空 action〕、离线跨派生 backup 与从零 rebuild、8 命令 CLI 及全包 Forget 单测同步清单；依据：R5 按第 8 步升轨结论与冷读倒查补齐 R4-1..R4-3、全态暂存擦除/禁发、writeDurableJSON 全切点核验清理及在线 rebuild 并发擦除快照中断全量 10 个代码/清单文件清单（lifecycle.go、assets.go、deployment_archive.go、deployment.go、compat.go、b1_counterexamples_test.go、streaming_product.go、streaming_rebuild.go、host_connector_test.go、current-collaborative.json，详见 collab/threads/20261207-core-alignment-b1-v2/13-owner-sheet-r5.md 第 3 步）
 │ │   │     ▼
 │ │   │ ┌► [x] B1.2 严格按清单成批完成批 1 改码、做透反例自纠与最小定向快测
-│ │   │ │   │     一次性删净跨代迁移/非流式死服务并落地首发 sqlite_format=1 全包可见性与控制面；以无控制密钥首连验真、同批 A/B 重放防复活、远端已归档/已擦除下 update 结转关系零阻断、归档资产经 maintain/rebuild 保词法与向量且过交付门禁、先加外部更正暂停退役再 purge(history) 不复活已失效旧组织且不刷改已退役 o.state='retired' 行而正常有效 C/D 即刻过交付核验、邻文漂移下原件仍含裸串 S 拒止防漏清、Go 存储单测断言备份两层剥离无孤儿词法/关系、跨派生离线 backup 反例自纠至零缺口，跑通全仓 go build/test ./... 与 ownward-composition seal/verify；依据：R4 在保留 R1–R3 有效成果基础上，成批落地 8 KiB 有界落盘 ExplicitLinkStream+64 行批事务 StageLinksStream、无 256 KiB 上限 256 槽环单遍定位与 streamjson.WriteString 流式 selector 重提、qualifies 级联 LIMIT 64 键集分页及恢复三出口暂存未排空保留 {Archive,Stage} 归属，跑通整包单测与 R3/R4 反例集，ownward-composition verify（4e30d04b351d1808c21624fd0a53316c7e7f0c9b536271408a641d13f160d864）通过
+│ │   │ │   │     一次性删净跨代迁移/非流式死服务并落地首发 sqlite_format=1 全包可见性与控制面；以无控制密钥首连验真、同批 A/B 重放防复活、远端已归档/已擦除下 update 结转关系零阻断、归档资产经 maintain/rebuild 保词法与向量且过交付门禁、先加外部更正暂停退役再 purge(history) 不复活已失效旧组织且不刷改已退役 o.state='retired' 行而正常有效 C/D 即刻过交付核验、邻文漂移下原件仍含裸串 S 拒止防漏清、Go 存储单测断言备份两层剥离无孤儿词法/关系、跨派生离线 backup 反例自纠至零缺口，跑通全仓 go build/test ./... 与 ownward-composition seal/verify；依据：R5 在保留 R1–R4 有效成果基础上，成批落地固定参数 SQLite 集合子查询擦除与级联（全态覆盖 payloads+reclaim_jobs 并在 Publish 禁发已入 scrub_payloads 暂存）、已接受 selector 原样流式保留+UTF-8 字符对齐指数字节窗无上限消歧、严格内容身份核验的首份未发布 restore.json/.init.json 与中途临时文件接续清理、以及在线 rebuild 并发擦除快照中断安全重试，跑通整包与搭档 overlay-r4.json 及 R5 全套反例，ownward-composition verify（27df560a48d0da3409a269bb638e913d56a4f7908f3324dd8f3f4a520431da45）通过
 │ │   │ │   ▼
 │ │   │ │  [ ] B1.3 独立复核批 1 源码、契约与反例快测  （协作搭档 · 按审查方交接单 · 打回待重做）  ← 正在做
 │ │   │ │   │     判据：对照第四节总方案与 §1.2/1.3，首发 sqlite_format=1 表列全有消费者无死列、跨代迁移与旧审批遗产 100% 清零、单批编译及备份恢复/从零重建/擦除屏障严密无回归；唯搭档针对同一冻结 SHA-256 显式签通过方可放行（禁同义挑刺与主责方自放行）
-│ │   │ │   │     依据：R3（09-from-codex-b1-r3.md）针对 1f35c64bed...（45cdecef43...，316 文件 0 差异）确认 R2-1..R2-4 闭合并交回 R3-1（显式关系流有界化）、R3-2（>256 KiB 已接受 selector 流式重提）、R3-3（恢复清理失败保留 {archive,stage} 归属）共 3 项，沿中轨回 B1.1 补齐关联清单
+│ │   │ │   │     依据：R4（12-from-codex-b1-r4.md）针对 d5fe9b1094...（77d2aede88...，316 文件 0 差异）确认 R3 反例与 R4 关系流/长 selector/三出口恢复通过，交回 R4-1（源载荷集合 SQLite 集合处理）、R4-2（保留仍有效已接受 selector 与无固定窗口上限消歧）、R4-3（首份持久归属日志未发布切点核验接续）共 3 项，连续第 2 次未过，按第 0 列外轨升回第 8 步更换根因解法
 │ │   │ └───┤  未过（局部代码/快测瑕疵或纯反驳仍须复核；修后重测或附事实交搭档复审至显式通过）
 │ │   ├─────┤  未过（漏查影响面或须改清单外位置；回 B1.1 补清单再重走）
 ├───────────┤  未过（B1.3 同轨连退 2 次未收敛，沿主单第 0 列外轨升第 8 步更换解法，禁降标）

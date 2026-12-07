@@ -1998,3 +1998,453 @@ func TestB1R4BoundedExplicitLinkStreamLongSelectorAndPaginatedQualifierCascade(t
 		t.Fatalf("expected all %d paginated qualifies targets to advance source_epochs == 6, got %d", qualTargets, bumpedTargets)
 	}
 }
+
+func TestB1R5DatabasePayloadSetPurgeExponentialSelectorAndFirstJournalRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. R4-1: 40,000 abandoned payloads (< 64 MiB reclaim_bytes threshold) across history, span_redact, and asset scopes
+	// plus full DrainMaintenance zeroing reclaim_bytes.
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	putRetrievalAsset(t, s, domain.Information{ID: "peer-q", Revision: 1, Content: "peer target"})
+
+	created40k := time.Now().UTC()
+	op1 := operation("c-item-40k")
+	st1, err := s.StageForAsset(ctx, mustOpKeyB1(t, op1), "item-40k", 0, StringSource("initial body"), StringSource(`{"explicit_relations":[{"type":"qualifies","target_id":"peer-q"}],"source":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, st1, ExplicitLink{Ordinal: 0, Target: "peer-q", Type: "qualifies", Qualifies: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, st1, "item-40k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Publish(ctx, receipt(op1, AssetWrite{Meta: contract.AssetMeta{ID: "item-40k", Revision: 1}}), []AssetWrite{{
+		Meta:    contract.AssetMeta{ID: "item-40k", Revision: 1, CreatedAt: created40k, UpdatedAt: created40k, Kind: domain.KindGeneral},
+		Payload: st1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	op2 := operation("u-item-40k")
+	st2, err := s.StageForAsset(ctx, mustOpKeyB1(t, op2), "item-40k", 0, StringSource("alpha 1234 omega"), StringSource(`{"explicit_relations":[{"type":"qualifies","target_id":"peer-q"}],"source":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, st2, ExplicitLink{Ordinal: 0, Target: "peer-q", Type: "qualifies", Qualifies: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, st2, "item-40k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Publish(ctx, receipt(op2, AssetWrite{Meta: contract.AssetMeta{ID: "item-40k", Revision: 2}}), []AssetWrite{{
+		Meta:             contract.AssetMeta{ID: "item-40k", Revision: 2, CreatedAt: created40k, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		Payload:          st2,
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedAbandonedBatch := func(store *Store, prefix string, count int) {
+		if err := store.write(ctx, func(tx *sql.Tx) error {
+			_, e := tx.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
+INSERT INTO payloads(id,operation,state,asset_id,source_epoch,content_bytes,details_bytes,digest)
+SELECT printf('%s-%08d',?,i),'["system","principal","cancelled-update"]','ready','item-40k',1,1,2,'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb' FROM seq;`, count, prefix)
+			if e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT INTO content_chunks(payload,part,ordinal,bytes) SELECT id,0,0,X'61' FROM payloads WHERE id LIKE ?", prefix+"-%"); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT INTO content_chunks(payload,part,ordinal,bytes) SELECT id,1,0,X'7B7D' FROM payloads WHERE id LIKE ?", prefix+"-%"); e != nil {
+				return e
+			}
+			_, e = tx.ExecContext(ctx, "INSERT INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch) SELECT id,'abandoned','item-40k',0 FROM payloads WHERE id LIKE ?", prefix+"-%")
+			return e
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedAbandonedBatch(s, "ab1", 40000)
+	storePath := s.path
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(ctx, storePath, Options{Budget: testCompatBudget(t), PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeHistory,
+		Targets: []contract.PurgeTarget{{ID: "item-40k", ExpectedRevision: 2}},
+	}); err != nil {
+		t.Fatalf("Purge(history) failed over 40,000 abandoned payloads: %v", err)
+	}
+
+	seedAbandonedBatch(s, "ab2", 40000)
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "item-40k",
+			ExpectedRevision: 2,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[X]"}},
+		}},
+	}); err != nil {
+		t.Fatalf("Purge(span_redact) failed over >40,000 abandoned payloads: %v", err)
+	}
+
+	seedAbandonedBatch(s, "ab3", 40000)
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "item-40k", ExpectedRevision: 3}},
+	}); err != nil {
+		t.Fatalf("Purge(asset) failed over >40,000 abandoned payloads: %v", err)
+	}
+	var totalScrubQueued int
+	if err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM scrub_payloads").Scan(&totalScrubQueued)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if totalScrubQueued < 120000 {
+		t.Fatalf("expected >= 120,000 payloads queued in scrub_payloads across 3 purges, got %d", totalScrubQueued)
+	}
+	_ = s.Close()
+	s = nil
+
+	// Verify DrainMaintenance zeroes reclaim_bytes cleanly on abandoned payloads scrubbed via Purge!
+	sDrain := retrievalStore(t)
+	stopMaintenance(sDrain)
+	putRetrievalAsset(t, sDrain, domain.Information{ID: "item-40k", Revision: 1, Content: "drain check"})
+	seedAbandonedBatch(sDrain, "abd", 200)
+	if _, err := sDrain.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "item-40k", ExpectedRevision: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sDrain.DrainMaintenance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var reclaimAfter int64
+	if err := sDrain.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='reclaim_bytes'").Scan(&reclaimAfter)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reclaimAfter != 0 {
+		t.Fatalf("expected reclaim_bytes == 0 after DrainMaintenance, got %d", reclaimAfter)
+	}
+
+	// 2. R4-2: 1,200-rune shared surrounding context (> 256 runes!) — both verbatim preservation of accepted
+	// selector AND exponential UTF-8 byte-window re-extraction when an edit modifies inside the long prefix!
+	sameBefore := strings.Repeat("甲", 1200)
+	sameAfter := strings.Repeat("乙", 1200)
+	oldLongCtxBody := "A1234" + sameBefore + "quote" + sameAfter + "B9999" + sameBefore + "quote" + sameAfter + " tail 5678 end"
+	firstStartRune := int64(utf8.RuneCountInString("A1234" + sameBefore))
+	firstEndRune := firstStartRune + int64(len("quote"))
+
+	minSel, err := ExtractMinimalSelector(ctx, StringSource(oldLongCtxBody), firstStartRune, firstEndRune)
+	if err != nil {
+		t.Fatalf("ExtractMinimalSelector failed on 1,200-rune shared context: %v", err)
+	}
+	if minSel.Exact != "quote" || !strings.Contains(minSel.Prefix, "A1234") {
+		t.Fatalf("expected >1,200-rune disambiguating prefix containing A1234, got prefixLen=%d", len(minSel.Prefix))
+	}
+
+	acceptedPref := "A1234" + sameBefore
+	encPref, _ := json.Marshal(acceptedPref)
+	longCtxDetails := `{"explicit_relations":[{"type":"qualifies","target_id":"$self","selector":{"exact":"quote","prefix":` + string(encPref) + `}}],"source":{}}`
+
+	// Case 2A: Edit distant "5678" -> "[T]": accepted 1,205-rune prefix must be preserved verbatim!
+	spDistant, err := resolveSpanRedactSplices(ctx, StringSource(oldLongCtxBody), []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "5678"}, Replacement: "[T]"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDistantSrc := splicedContentSource{base: StringSource(oldLongCtxBody), splices: spDistant}
+	docA, lsA, err := RewriteDetailsStreamForSplices(ctx, t.TempDir(), nil, "self-1", StringSource(oldLongCtxBody), newDistantSrc, strings.NewReader(longCtxDetails), spDistant, true)
+	if err != nil {
+		t.Fatalf("RewriteDetailsStreamForSplices failed preserving 1,205-rune selector: %v", err)
+	}
+	var parsedA struct {
+		Relations []domain.ExplicitRelation `json:"explicit_relations"`
+	}
+	if err := json.NewDecoder(docA.Root().Raw()).Decode(&parsedA); err != nil {
+		_ = docA.Close()
+		_ = lsA.Close()
+		t.Fatal(err)
+	}
+	_ = docA.Close()
+	_ = lsA.Close()
+	if len(parsedA.Relations) != 1 || parsedA.Relations[0].Selector == nil || parsedA.Relations[0].Selector.Prefix != acceptedPref {
+		t.Fatalf("expected verbatim preservation of accepted 1,205-rune prefix")
+	}
+
+	// Case 2B: Edit "1234" -> "[P]" INSIDE the 1,205-rune prefix: exponential UTF-8 window expansion must re-extract!
+	spInPrefix, err := resolveSpanRedactSplices(ctx, StringSource(oldLongCtxBody), []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[P]"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newInPrefixSrc := splicedContentSource{base: StringSource(oldLongCtxBody), splices: spInPrefix}
+	docB, lsB, err := RewriteDetailsStreamForSplices(ctx, t.TempDir(), nil, "self-1", StringSource(oldLongCtxBody), newInPrefixSrc, strings.NewReader(longCtxDetails), spInPrefix, true)
+	if err != nil {
+		t.Fatalf("RewriteDetailsStreamForSplices failed re-extracting >1,200-rune edited-prefix selector: %v", err)
+	}
+	var parsedB struct {
+		Relations []domain.ExplicitRelation `json:"explicit_relations"`
+	}
+	if err := json.NewDecoder(docB.Root().Raw()).Decode(&parsedB); err != nil {
+		_ = docB.Close()
+		_ = lsB.Close()
+		t.Fatal(err)
+	}
+	_ = docB.Close()
+	_ = lsB.Close()
+	if len(parsedB.Relations) != 1 || parsedB.Relations[0].Selector == nil || !strings.Contains(parsedB.Relations[0].Selector.Prefix, "A[P]") {
+		t.Fatalf("expected exponential re-extraction to capture 'A[P]' across 1,200 shared runes, got %+v", parsedB.Relations)
+	}
+
+	// 3. R4-3: First restore.json & .init.json unpublished .storage-*.tmp recovery + strict content verification!
+	depOpts := deploymentOptions()
+	depOpts.Initialize = func(ctx context.Context, ds *Store, _ string) error {
+		_, e := ds.OpenControlAuthority(ctx, testControlInitial("comp-r5", "kern-r5"))
+		return e
+	}
+	depA, err := OpenDeployment(ctx, t.TempDir(), depOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depA.Close()
+	putRetrievalAsset(t, depA, domain.Information{ID: "sample-a", Revision: 1, Content: "alpha"})
+	zipA := filepath.Join(t.TempDir(), "r5-a.zip")
+	if err := depA.ExportArchive(ctx, zipA); err != nil {
+		t.Fatal(err)
+	}
+	metaA, _, err := readArchiveManifest(zipA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	depB, err := OpenDeployment(ctx, t.TempDir(), depOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depB.Close()
+	putRetrievalAsset(t, depB, domain.Information{ID: "sample-b", Revision: 1, Content: "beta"})
+	zipB := filepath.Join(t.TempDir(), "r5-b.zip")
+	if err := depB.ExportArchive(ctx, zipB); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3A: Unpublished first restore.json (.storage-123456.tmp written & synced before replaceDurable).
+	destFirst := t.TempDir()
+	if err := os.Mkdir(filepath.Join(destFirst, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destFirst, "assets", ".ownward.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonceFirst, err := newInstanceID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJournalA, err := json.Marshal(restoreJournal{Archive: metaA, Stage: ".restore-staging-" + nonceFirst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpJournalA := filepath.Join(destFirst, ".storage-123456.tmp")
+	if err := os.WriteFile(tmpJournalA, rawJournalA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ins, iErr := InspectDeployment(ctx, destFirst); iErr != nil || ins.Kind != DeploymentPendingRestore {
+		t.Fatalf("expected InspectDeployment=DeploymentPendingRestore on unpublished first restore.json, got %+v err=%v", ins, iErr)
+	}
+	if opened, oErr := OpenDeployment(ctx, destFirst, depOpts); oErr == nil {
+		_ = opened.Close()
+		t.Fatal("expected OpenDeployment to block while unpublished first restore.json is pending")
+	}
+	if _, bErr := RestoreArchive(ctx, zipB, destFirst, Options{Budget: testCompatBudget(t)}); bErr == nil {
+		t.Fatal("expected mismatched backup zipB to be rejected against unpublished journal for metaA")
+	}
+	if _, rErr := RestoreArchive(ctx, zipA, destFirst, Options{Budget: testCompatBudget(t)}); rErr != nil {
+		t.Fatalf("same-backup retry failed on unpublished first restore.json: %v", rErr)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(destFirst, ".storage-*.tmp")); len(leftovers) != 0 {
+		t.Fatalf("leftover .storage-*.tmp after successful restore: %v", leftovers)
+	}
+
+	// 3B: Unverified / user .storage-user.tmp rejected & untouched BOTH without restore.json and alongside restore.json!
+	destUserTmp := t.TempDir()
+	userTmpPath := filepath.Join(destUserTmp, ".storage-user.tmp")
+	if err := os.WriteFile(userTmpPath, []byte(`{"custom":"keep"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, uErr := RestoreArchive(ctx, zipA, destUserTmp, Options{Budget: testCompatBudget(t)}); uErr == nil {
+		t.Fatal("expected unverified .storage-user.tmp without restore.json to be rejected")
+	}
+	if _, stErr := os.Stat(filepath.Join(destUserTmp, "assets")); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("rejected restore polluted user dir containing .storage-user.tmp: %v", stErr)
+	}
+	if got, rErr := os.ReadFile(userTmpPath); rErr != nil || string(got) != `{"custom":"keep"}` {
+		t.Fatalf("user .storage-user.tmp was altered: got=%q err=%v", string(got), rErr)
+	}
+
+	destMixedTmp := t.TempDir()
+	if err := writeDurableJSON(filepath.Join(destMixedTmp, "restore.json"), restoreJournal{Archive: metaA}); err != nil {
+		t.Fatal(err)
+	}
+	mixedTmpPath := filepath.Join(destMixedTmp, ".storage-unknown.tmp")
+	if err := os.WriteFile(mixedTmpPath, []byte(`{"custom":"keep2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, mErr := RestoreArchive(ctx, zipA, destMixedTmp, Options{Budget: testCompatBudget(t)}); mErr == nil {
+		t.Fatal("expected unverified .storage-unknown.tmp alongside restore.json to be rejected")
+	}
+	if got, rErr := os.ReadFile(mixedTmpPath); rErr != nil || string(got) != `{"custom":"keep2"}` {
+		t.Fatalf("unverified .storage-unknown.tmp alongside restore.json was altered: got=%q err=%v", string(got), rErr)
+	}
+
+	// 3C: Unpublished first .init.json (.storage-init.tmp before replaceDurable) recovered cleanly by OpenDeployment!
+	destInit := t.TempDir()
+	if err := os.Mkdir(filepath.Join(destInit, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destInit, "assets", ".ownward.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	initStoreID, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawInit, err := json.Marshal(deploymentInitState{ID: initStoreID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destInit, ".storage-init.tmp"), rawInit, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ins, iErr := InspectDeployment(ctx, destInit); iErr != nil || !ins.HasUnfinishedInit {
+		t.Fatalf("expected InspectDeployment HasUnfinishedInit on unpublished .init.json, got %+v err=%v", ins, iErr)
+	}
+	recoveredDep, err := OpenDeployment(ctx, destInit, depOpts)
+	if err != nil {
+		t.Fatalf("OpenDeployment failed to recover unpublished first .init.json: %v", err)
+	}
+	_ = recoveredDep.Close()
+	if leftovers, _ := filepath.Glob(filepath.Join(destInit, ".storage-*.tmp")); len(leftovers) != 0 {
+		t.Fatalf("leftover .storage-*.tmp after OpenDeployment recovery: %v", leftovers)
+	}
+
+	// 3D: Published .init.json with interrupted writeDurableJSON(assets/manifest.json) / storage.json temps
+	// recovers cleanly, while unknown file alongside .init.json preserves .init.json and refuses overwrite!
+	destMidInit := t.TempDir()
+	midID, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDurableJSON(filepath.Join(destMidInit, ".init.json"), deploymentInitState{ID: midID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(destMidInit, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawManifestTmp, _ := json.Marshal(storagePointer{Format: ActiveMarkerFormat, ID: midID})
+	rawPointerTmp, _ := json.Marshal(storagePointer{Format: storageFormat, ID: midID})
+	if err := os.WriteFile(filepath.Join(destMidInit, "assets", ".storage-manifest.tmp"), rawManifestTmp, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destMidInit, ".storage-pointer.tmp"), rawPointerTmp, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	midDep, err := OpenDeployment(ctx, destMidInit, depOpts)
+	if err != nil {
+		t.Fatalf("OpenDeployment failed to clean verified mid-init temps: %v", err)
+	}
+	_ = midDep.Close()
+
+	destDirtyInit := t.TempDir()
+	dirtyID, _ := newID()
+	if err := writeDurableJSON(filepath.Join(destDirtyInit, ".init.json"), deploymentInitState{ID: dirtyID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destDirtyInit, ".storage-unknown.tmp"), []byte(`{"custom":"keep3"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, dErr := OpenDeployment(ctx, destDirtyInit, depOpts); dErr == nil {
+		t.Fatal("expected OpenDeployment to reject unknown file alongside .init.json")
+	}
+	if _, stErr := os.Stat(filepath.Join(destDirtyInit, ".init.json")); stErr != nil {
+		t.Fatalf("expected .init.json to be preserved when unknown file blocked cleanup: %v", stErr)
+	}
+
+	// 1B: In-flight ready/staging payload (not yet in reclaim_jobs) is enrolled by Purge(span_redact)
+	// and blocked from Publish even with stagedEpoch == 0!
+	sInflight := retrievalStore(t)
+	stopMaintenance(sInflight)
+	tInf := time.Now().UTC()
+	opInf1 := operation("inflight-create")
+	stInf1, err := sInflight.StageForAsset(ctx, mustOpKeyB1(t, opInf1), "inflight-doc", 0, StringSource("prefix token999 suffix"), StringSource(`{"source":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sInflight.prepareLexical(ctx, stInf1, "inflight-doc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sInflight.Publish(ctx, receipt(opInf1, AssetWrite{Meta: contract.AssetMeta{ID: "inflight-doc", Revision: 1}}), []AssetWrite{{
+		Meta:    contract.AssetMeta{ID: "inflight-doc", Revision: 1, CreatedAt: tInf, UpdatedAt: tInf, Kind: domain.KindGeneral},
+		Payload: stInf1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	opInf := operation("inflight-upd")
+	stInf, err := sInflight.StageForAsset(ctx, mustOpKeyB1(t, opInf), "inflight-doc", 0, StringSource("prefix token999 unredacted draft"), StringSource(`{"source":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sInflight.Purge(ctx, contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "inflight-doc",
+			ExpectedRevision: 1,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "token999"}, Replacement: "[X]"}},
+		}},
+	}); err != nil {
+		t.Fatalf("Purge(span_redact) with in-flight staged payload failed: %v", err)
+	}
+	var inflightQueued int
+	if err := sInflight.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM scrub_payloads WHERE payload=?", stInf.ID).Scan(&inflightQueued)
+	}); err != nil || inflightQueued != 1 {
+		t.Fatalf("expected in-flight staged payload %s in scrub_payloads, count=%d err=%v", stInf.ID, inflightQueued, err)
+	}
+	if pErr := sInflight.Publish(ctx, receipt(opInf, AssetWrite{Meta: contract.AssetMeta{ID: "inflight-doc", Revision: 3}}), []AssetWrite{{
+		Meta:             contract.AssetMeta{ID: "inflight-doc", Revision: 3, CreatedAt: tInf, UpdatedAt: tInf, Kind: domain.KindGeneral},
+		Payload:          stInf,
+		ExpectedRevision: 2,
+	}}); pErr == nil {
+		t.Fatal("expected Publish to reject staged payload already enrolled in scrub_payloads")
+	}
+	if err := sInflight.DrainMaintenance(ctx); err != nil {
+		t.Fatalf("sInflight DrainMaintenance failed: %v", err)
+	}
+	var remChunks int
+	if err := sInflight.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM content_chunks WHERE payload=?", stInf.ID).Scan(&remChunks)
+	}); err != nil || remChunks != 0 {
+		t.Fatalf("expected 0 content_chunks remaining for scrubbed in-flight payload, got %d err=%v", remChunks, err)
+	}
+}
