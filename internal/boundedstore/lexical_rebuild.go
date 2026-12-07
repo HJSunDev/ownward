@@ -615,71 +615,91 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 		id    string
 		epoch uint64
 	}
-	var owners []ownerEntry
-	if err := s.view(ctx, func(q queryer) error {
-		rows, e := q.QueryContext(ctx, "SELECT id, epoch FROM staging_owners WHERE kind='lexical_workspace' ORDER BY epoch, id")
-		if e != nil {
-			return e
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var o ownerEntry
-			if sErr := rows.Scan(&o.id, &o.epoch); sErr != nil {
-				return sErr
+	const ownerBatchSize = 32
+	var cursorEpoch uint64
+	var cursorID string
+	hasCursor := false
+	for {
+		owners := make([]ownerEntry, 0, ownerBatchSize)
+		if err := s.view(ctx, func(q queryer) error {
+			var rows *sql.Rows
+			var e error
+			if !hasCursor {
+				rows, e = q.QueryContext(ctx, "SELECT id, epoch FROM staging_owners WHERE kind='lexical_workspace' ORDER BY epoch, id LIMIT ?", ownerBatchSize)
+			} else {
+				rows, e = q.QueryContext(ctx, "SELECT id, epoch FROM staging_owners WHERE kind='lexical_workspace' AND (epoch > ? OR (epoch = ? AND id > ?)) ORDER BY epoch, id LIMIT ?", cursorEpoch, cursorEpoch, cursorID, ownerBatchSize)
 			}
-			owners = append(owners, o)
+			if e != nil {
+				return e
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var o ownerEntry
+				if sErr := rows.Scan(&o.id, &o.epoch); sErr != nil {
+					return sErr
+				}
+				owners = append(owners, o)
+			}
+			return rows.Err()
+		}); err != nil {
+			return false, err
 		}
-		return rows.Err()
-	}); err != nil {
-		return false, err
-	}
-	for _, o := range owners {
-		s.lexSessionsMu.Lock()
-		activeSess := s.lexSessions[o.id]
-		s.lexSessionsMu.Unlock()
-		if activeSess != nil {
-			if hasCleaningPurge {
-				activeSess.mu.Lock()
-				preBarrier := activeSess.hasEpoch && activeSess.startDelEpoch < maxCleaningDelEpoch
-				activeSess.mu.Unlock()
-				if preBarrier {
-					activeSess.evictForForget(ctx)
+		if len(owners) == 0 {
+			break
+		}
+		last := owners[len(owners)-1]
+		cursorEpoch, cursorID, hasCursor = last.epoch, last.id, true
+		for _, o := range owners {
+			s.lexSessionsMu.Lock()
+			activeSess := s.lexSessions[o.id]
+			s.lexSessionsMu.Unlock()
+			if activeSess != nil {
+				if hasCleaningPurge {
+					activeSess.mu.Lock()
+					preBarrier := activeSess.hasEpoch && activeSess.startDelEpoch < maxCleaningDelEpoch
+					activeSess.mu.Unlock()
+					if preBarrier {
+						activeSess.evictForForget(ctx)
+						return true, nil
+					}
+				}
+				if activeSess.tryRetryScratchCleanup(ctx) {
 					return true, nil
 				}
+				continue
 			}
-			if activeSess.tryRetryScratchCleanup(ctx) {
+			removed := true
+			if isLexicalWorkspaceFilename(o.id) {
+				rmErr := os.Remove(filepath.Join(s.directory, o.id))
+				removed = rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+			}
+			cleanCtx := withBookkeepingSeq(workContext(ctx, controlWork))
+			if removed {
+				if err := s.write(cleanCtx, func(tx *sql.Tx) error {
+					if _, e := tx.ExecContext(cleanCtx, "DELETE FROM staging_owners WHERE kind='lexical_workspace' AND id=?", o.id); e != nil {
+						return e
+					}
+					_, e := tx.ExecContext(cleanCtx, "DELETE FROM derived_reclaim WHERE kind='lexical_workspace' AND id=?", o.id)
+					return e
+				}); err != nil {
+					return false, err
+				}
 				return true, nil
 			}
-			continue
-		}
-		removed := true
-		if isLexicalWorkspaceFilename(o.id) {
-			rmErr := os.Remove(filepath.Join(s.directory, o.id))
-			removed = rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
-		}
-		cleanCtx := withBookkeepingSeq(workContext(ctx, controlWork))
-		if removed {
 			if err := s.write(cleanCtx, func(tx *sql.Tx) error {
-				if _, e := tx.ExecContext(cleanCtx, "DELETE FROM staging_owners WHERE kind='lexical_workspace' AND id=?", o.id); e != nil {
+				if _, e := tx.ExecContext(cleanCtx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('lexical_workspace',?,'abandoned_locked')", o.id); e != nil {
 					return e
 				}
-				_, e := tx.ExecContext(cleanCtx, "DELETE FROM derived_reclaim WHERE kind='lexical_workspace' AND id=?", o.id)
+				_, e := tx.ExecContext(cleanCtx, "DELETE FROM staging_owners WHERE kind='lexical_workspace' AND id=?", o.id)
 				return e
 			}); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
-		if err := s.write(cleanCtx, func(tx *sql.Tx) error {
-			if _, e := tx.ExecContext(cleanCtx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('lexical_workspace',?,'abandoned_locked')", o.id); e != nil {
-				return e
-			}
-			_, e := tx.ExecContext(cleanCtx, "DELETE FROM staging_owners WHERE kind='lexical_workspace' AND id=?", o.id)
-			return e
-		}); err != nil {
-			return false, err
+		if len(owners) < ownerBatchSize {
+			break
 		}
-		return true, nil
 	}
 
 	var reclaimIDs []string

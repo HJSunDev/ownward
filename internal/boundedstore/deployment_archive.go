@@ -28,8 +28,239 @@ const archiveFormat = "ownward.sqlite-backup/v1"
 
 type RestoreOptions struct {
 	Options
-	DataContract   *DataContract
-	InitialControl *contract.ControlState
+	DataContract       *DataContract
+	InitialControl     *contract.ControlState
+	afterStagePrepared func(stage, dbpath string) error
+}
+
+var errSimulatedRestoreCrash = errors.New("simulated restore crash")
+
+type restoreJournal struct {
+	Archive deploymentArchive `json:"archive"`
+	Stage   string            `json:"stage,omitempty"`
+}
+
+func isValidRestoreStageDirName(name string) bool {
+	return strings.HasPrefix(name, ".restore-staging-") &&
+		len(name) > len(".restore-staging-") &&
+		filepath.Base(name) == name &&
+		!strings.ContainsAny(name, `/\`)
+}
+
+func isKnownSQLiteStageFile(name string) bool {
+	switch name {
+	case "ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", ".ownward.lock":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDurableWriteTempFile(name string) bool {
+	return (strings.HasPrefix(name, ".storage-") || strings.HasPrefix(name, ".replace-")) &&
+		strings.HasSuffix(name, ".tmp")
+}
+
+func validateOwnedStageDir(stageDir, storeID string) error {
+	if err := rejectSymlinkTree(stageDir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(stageDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("资料目录不得包含符号链接")
+		}
+		if !entry.IsDir() {
+			if entry.Type().IsRegular() && isKnownSQLiteStageFile(entry.Name()) {
+				continue
+			}
+			return errors.New("恢复暂存目录包含未知文件，拒绝覆盖或清理")
+		}
+		if entry.Name() != "stores" {
+			return errors.New("恢复暂存目录包含未知子目录，拒绝覆盖或清理")
+		}
+		storeDirs, sErr := os.ReadDir(filepath.Join(stageDir, "stores"))
+		if sErr != nil {
+			return sErr
+		}
+		for _, sd := range storeDirs {
+			if !sd.IsDir() || sd.Type()&os.ModeSymlink != 0 || sd.Name() != storeID {
+				return errors.New("恢复暂存目录包含未归属存储条目，拒绝覆盖或清理")
+			}
+			files, fErr := os.ReadDir(filepath.Join(stageDir, "stores", storeID))
+			if fErr != nil {
+				return fErr
+			}
+			for _, f := range files {
+				if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !f.Type().IsRegular() || !isKnownSQLiteStageFile(f.Name()) {
+					return errors.New("恢复暂存目录包含未知文件，拒绝覆盖或清理")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func removeOwnedStage(stageDir, storeID string) error {
+	if err := validateOwnedStageDir(stageDir, storeID); err != nil {
+		return err
+	}
+	storeSubdir := filepath.Join(stageDir, "stores", storeID)
+	for _, name := range []string{"ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", ".ownward.lock"} {
+		if err := os.Remove(filepath.Join(storeSubdir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Remove(filepath.Join(stageDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.Remove(storeSubdir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(filepath.Join(stageDir, "stores")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(stageDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func validateOwnedRestoreDestination(destination string, j restoreJournal) error {
+	if err := rejectSymlinkTree(destination); err != nil {
+		return err
+	}
+	if !validStoreID(j.Archive.ID) {
+		return errors.New("恢复记录中的备份身份无效")
+	}
+	if j.Stage != "" && !isValidRestoreStageDirName(j.Stage) {
+		return errors.New("恢复记录中的暂存目录名无效")
+	}
+	entries, err := os.ReadDir(destination)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("资料目录不得包含符号链接")
+		}
+		name := entry.Name()
+		if !entry.IsDir() {
+			if entry.Type().IsRegular() && (name == "restore.json" || name == "storage.json" || isDurableWriteTempFile(name)) {
+				continue
+			}
+			return errors.New("恢复目标目录包含未知文件")
+		}
+		switch {
+		case j.Stage != "" && name == j.Stage:
+			if err := validateOwnedStageDir(filepath.Join(destination, name), j.Archive.ID); err != nil {
+				return err
+			}
+		case name == "assets":
+			sub, sErr := os.ReadDir(filepath.Join(destination, "assets"))
+			if sErr != nil {
+				return sErr
+			}
+			for _, item := range sub {
+				if item.IsDir() || item.Type()&os.ModeSymlink != 0 || !item.Type().IsRegular() {
+					return errors.New("恢复目标 assets 目录包含未知条目")
+				}
+				if item.Name() != ".ownward.lock" && item.Name() != "manifest.json" && !isDurableWriteTempFile(item.Name()) {
+					return errors.New("恢复目标 assets 目录包含未知文件")
+				}
+			}
+		case name == "runtime":
+			sub, sErr := os.ReadDir(filepath.Join(destination, "runtime"))
+			if sErr != nil {
+				return sErr
+			}
+			for _, item := range sub {
+				if !isKnownRuntimeStartupEntry(item) {
+					return errors.New("恢复目标 runtime 目录包含未知条目")
+				}
+			}
+		case name == "scratch":
+			sub, sErr := os.ReadDir(filepath.Join(destination, "scratch"))
+			if sErr != nil {
+				return sErr
+			}
+			if len(sub) > 0 {
+				return errors.New("恢复目标 scratch 目录非空")
+			}
+		case name == "stores":
+			sub, sErr := os.ReadDir(filepath.Join(destination, "stores"))
+			if sErr != nil {
+				return sErr
+			}
+			for _, sd := range sub {
+				if !sd.IsDir() || sd.Type()&os.ModeSymlink != 0 || sd.Name() != j.Archive.ID {
+					return errors.New("恢复目标 stores 目录包含未归属存储")
+				}
+				files, fErr := os.ReadDir(filepath.Join(destination, "stores", j.Archive.ID))
+				if fErr != nil {
+					return fErr
+				}
+				for _, f := range files {
+					if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !f.Type().IsRegular() {
+						return errors.New("恢复目标存储目录包含未知条目")
+					}
+					if !isKnownSQLiteStageFile(f.Name()) && !isDurableWriteTempFile(f.Name()) {
+						return errors.New("恢复目标存储目录包含未知文件")
+					}
+				}
+			}
+		default:
+			return errors.New("恢复目标目录包含未知目录或无归属暂存区")
+		}
+	}
+	return nil
+}
+
+func readArchiveManifest(archivePath string) (deploymentArchive, uint64, error) {
+	var meta deploymentArchive
+	z, e := zip.OpenReader(archivePath)
+	if e != nil {
+		return meta, 0, e
+	}
+	defer z.Close()
+	var db *zip.File
+	seen := map[string]bool{}
+	for _, f := range z.File {
+		if seen[f.Name] || f.Mode()&os.ModeSymlink != 0 || f.FileInfo().IsDir() {
+			return meta, 0, errors.New("备份条目无效")
+		}
+		seen[f.Name] = true
+		switch f.Name {
+		case "storage.json":
+			if f.UncompressedSize64 > 4096 {
+				return meta, 0, errors.New("备份清单过大")
+			}
+			r, oErr := f.Open()
+			if oErr != nil {
+				return meta, 0, oErr
+			}
+			dErr := json.NewDecoder(r).Decode(&meta)
+			_ = r.Close()
+			if dErr != nil {
+				return meta, 0, dErr
+			}
+		case "ownward.sqlite":
+			db = f
+		default:
+			return meta, 0, errors.New("备份含未声明条目")
+		}
+	}
+	_, hexErr := hex.DecodeString(meta.SHA256)
+	if db == nil || meta.Format != archiveFormat || !validStoreID(meta.ID) || len(meta.SHA256) != 64 || hexErr != nil {
+		return meta, 0, errors.New("备份身份无效")
+	}
+	return meta, db.UncompressedSize64, nil
 }
 
 func IsDeploymentArchive(path string) (bool, error) {
@@ -196,10 +427,15 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		}
 	}
 
+	meta, _, e := readArchiveManifest(path)
+	if e != nil {
+		return zero, e
+	}
+
 	journalPath := filepath.Join(destination, "restore.json")
-	_, preJournalErr := os.Lstat(journalPath)
+	preJournalInfo, preJournalErr := os.Lstat(journalPath)
 	if errors.Is(preJournalErr, os.ErrNotExist) {
-		blank, bErr := isBlankDeploymentRootWithOptions(destination, true)
+		blank, bErr := isBlankDeploymentRoot(destination)
 		if bErr != nil {
 			return zero, bErr
 		}
@@ -208,6 +444,8 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		}
 	} else if preJournalErr != nil {
 		return zero, preJournalErr
+	} else if preJournalInfo.Mode()&os.ModeSymlink != 0 || !preJournalInfo.Mode().IsRegular() {
+		return zero, errors.New("恢复状态文件无效")
 	}
 
 	_, destStatErr := os.Stat(destination)
@@ -232,10 +470,34 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		}
 		return zero, fmt.Errorf("无法独占锁定恢复目标目录（请确认目标目录无运行中的服务）: %w", e)
 	}
-	committedJournal := false
+	var stage string
+	stageCreated := false
+	wroteNewStageJournal := false
+	hasExistingJournal := false
+	durableInstallStarted := false
+	completed := false
+	simulatedCrash := false
 	defer func() {
+		if simulatedCrash {
+			lock.Close()
+			return
+		}
+		if stageCreated {
+			_ = removeOwnedStage(stage, meta.ID)
+		}
+		removeCreatedShell := false
+		if !completed && wroteNewStageJournal {
+			if !durableInstallStarted && !hasExistingJournal {
+				_ = os.Remove(journalPath)
+				removeCreatedShell = true
+			} else {
+				_ = writeDurableJSON(journalPath, restoreJournal{Archive: meta})
+			}
+		} else if !completed && !hasExistingJournal {
+			removeCreatedShell = true
+		}
 		lock.Close()
-		if !committedJournal && errors.Is(preJournalErr, os.ErrNotExist) {
+		if removeCreatedShell {
 			if !hadLock {
 				_ = os.Remove(lockPath)
 			}
@@ -248,18 +510,27 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		}
 	}()
 
-	// Re-verify blankness / journal under the exclusive directory lock BEFORE creating staging.
-	type restoreJournal struct {
-		Archive deploymentArchive `json:"archive"`
-	}
+	// Re-verify blankness / owned journal under the exclusive directory lock BEFORE creating staging.
 	var existingJournal restoreJournal
 	journalErr := readSmallJSON(journalPath, &existingJournal)
-	hasExistingJournal := journalErr == nil
+	hasExistingJournal = journalErr == nil
 	if journalErr != nil && !errors.Is(journalErr, os.ErrNotExist) {
 		return zero, journalErr
 	}
-	if !hasExistingJournal {
-		blank, bErr := isBlankDeploymentRootWithOptions(destination, true)
+	if hasExistingJournal {
+		if existingJournal.Archive != meta {
+			return zero, errors.New("恢复中的备份身份不匹配")
+		}
+		if err := validateOwnedRestoreDestination(destination, existingJournal); err != nil {
+			return zero, err
+		}
+		if existingJournal.Stage != "" {
+			if err := removeOwnedStage(filepath.Join(destination, existingJournal.Stage), meta.ID); err != nil {
+				return zero, err
+			}
+		}
+	} else {
+		blank, bErr := isBlankDeploymentRoot(destination)
 		if bErr != nil {
 			return zero, bErr
 		}
@@ -268,30 +539,32 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		}
 	}
 
-	// Clean any leftover .restore-staging-* directories from an interrupted prior run under the exclusive lock.
-	if leftovers, _ := filepath.Glob(filepath.Join(destination, ".restore-staging-*")); len(leftovers) > 0 {
-		for _, oldStage := range leftovers {
-			if err := rejectSymlinkTree(oldStage); err != nil {
-				return zero, err
+	stageNonce, e := newInstanceID()
+	if e != nil {
+		return zero, e
+	}
+	stageName := ".restore-staging-" + stageNonce
+	stage = filepath.Join(destination, stageName)
+	if e = writeDurableJSON(journalPath, restoreJournal{Archive: meta, Stage: stageName}); e != nil {
+		return zero, e
+	}
+	wroteNewStageJournal = true
+	if e = os.Mkdir(stage, 0700); e != nil {
+		return zero, e
+	}
+	stageCreated = true
+
+	_, dbpath, e := extractArchiveToStage(ctx, path, stage)
+	if e != nil {
+		return zero, e
+	}
+	if opts.afterStagePrepared != nil {
+		if hErr := opts.afterStagePrepared(stage, dbpath); hErr != nil {
+			if errors.Is(hErr, errSimulatedRestoreCrash) {
+				simulatedCrash = true
 			}
-			if err := os.RemoveAll(oldStage); err != nil {
-				return zero, err
-			}
+			return zero, hErr
 		}
-	}
-
-	stage, e := os.MkdirTemp(destination, ".restore-staging-*")
-	if e != nil {
-		return zero, e
-	}
-	defer os.RemoveAll(stage)
-
-	meta, dbpath, e := extractArchiveToStage(ctx, path, stage)
-	if e != nil {
-		return zero, e
-	}
-	if hasExistingJournal && existingJournal.Archive != meta {
-		return zero, errors.New("恢复中的备份身份不匹配")
 	}
 
 	stageIns, iErr := InspectStoreCopy(ctx, stage, meta.ID)
@@ -364,12 +637,8 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		if e = rejectSymlinkTree(filepath.Join(destination, "stores", meta.ID)); e != nil {
 			return zero, e
 		}
-	} else {
-		if e = writeDurableJSON(journalPath, restoreJournal{Archive: meta}); e != nil {
-			return zero, e
-		}
 	}
-	committedJournal = true
+	durableInstallStarted = true
 
 	if e = writeDurableJSON(filepath.Join(destination, "assets", "manifest.json"), storagePointer{ActiveMarkerFormat, meta.ID}); e != nil {
 		return zero, e
@@ -386,6 +655,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	if e = os.Remove(journalPath); e != nil {
 		return zero, e
 	}
+	completed = true
 	return zero, nil
 }
 

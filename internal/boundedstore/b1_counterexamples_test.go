@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -1297,15 +1298,25 @@ func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLease
 	}
 
 	destWithStage := t.TempDir()
-	earlyStage := filepath.Join(destWithStage, ".restore-staging-interrupted01")
-	if err := os.MkdirAll(earlyStage, 0o700); err != nil {
-		t.Fatal(err)
+	var interruptedStageDir string
+	_, crashErr := RestoreArchiveWithOptions(ctx, zipPath, destWithStage, RestoreOptions{
+		Options: Options{Budget: testCompatBudget(t)},
+		afterStagePrepared: func(stage, dbpath string) error {
+			interruptedStageDir = stage
+			if wErr := os.WriteFile(dbpath, []byte("partial"), 0o600); wErr != nil {
+				return wErr
+			}
+			return errSimulatedRestoreCrash
+		},
+	})
+	if !errors.Is(crashErr, errSimulatedRestoreCrash) || interruptedStageDir == "" {
+		t.Fatalf("expected simulated early stage crash, got stage=%q err=%v", interruptedStageDir, crashErr)
 	}
-	if err := os.WriteFile(filepath.Join(earlyStage, "ownward.sqlite"), []byte("partial"), 0o600); err != nil {
-		t.Fatal(err)
+	if _, statErr := os.Stat(filepath.Join(destWithStage, "restore.json")); statErr != nil {
+		t.Fatalf("expected restore.json committed before stage creation, got %v", statErr)
 	}
 	if _, err := RestoreArchive(ctx, zipPath, destWithStage, Options{Budget: testCompatBudget(t)}); err != nil {
-		t.Fatalf("RestoreArchive failed to recover from pre-journal .restore-staging-*: %v", err)
+		t.Fatalf("RestoreArchive failed to recover from journal-owned interrupted stage: %v", err)
 	}
 	if matches, _ := filepath.Glob(filepath.Join(destWithStage, ".restore-staging-*")); len(matches) != 0 {
 		t.Fatalf("leftover .restore-staging-* survived successful RestoreArchive: %v", matches)
@@ -1343,5 +1354,322 @@ func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLease
 	afterBytes, err := os.ReadFile(shapePath)
 	if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
 		t.Fatalf("rejected Open modified database bytes on disk (before=%d after=%d)", len(beforeBytes), len(afterBytes))
+	}
+}
+
+func TestB1R3BoundedStreamingSpanRedactOwnedRestoreAndPaginatedFinishPurge(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. R2-1: 32 x 256 KiB (8 MiB > 4 MiB request budget) rune-range span_redact + asset_originals
+	// runs strictly inside a 4 MiB budget with zero retained plaintext on byteSplice!
+	const spanCount = 32
+	const spanWidth = 256 * 1024
+	var bodyBuilder strings.Builder
+	bodyBuilder.Grow(spanCount*(spanWidth+16) + 32)
+	spans := make([]contract.PurgeSpan, spanCount)
+	curOffset := 0
+	for i := 0; i < spanCount; i++ {
+		anchor := "|anchor-" + strconv.Itoa(i+10) + "|"
+		bodyBuilder.WriteString(anchor)
+		curOffset += len(anchor)
+		start := curOffset
+		end := start + spanWidth
+		ch := byte('a' + (i % 26))
+		bodyBuilder.WriteString(strings.Repeat(string(ch), spanWidth))
+		curOffset = end
+		sCopy, eCopy := start, end
+		spans[i] = contract.PurgeSpan{StartRune: &sCopy, EndRune: &eCopy, Replacement: "[REDACTED]"}
+	}
+	bodyBuilder.WriteString("|tail-marker|")
+	largeBody := bodyBuilder.String()
+
+	reqBudget, err := resourcebudget.New(4*resourcebudget.MiB, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCtx := resourcebudget.WithContext(ctx, reqBudget)
+	resolved, err := resolveSpanRedactSplices(bCtx, StringSource(largeBody), spans)
+	if err != nil {
+		t.Fatalf("resolveSpanRedactSplices failed on 32x256KiB spans under 4MiB budget: %v", err)
+	}
+	if len(resolved) != spanCount {
+		t.Fatalf("expected %d splices, got %d", spanCount, len(resolved))
+	}
+	if used := reqBudget.Used(); used != 0 {
+		t.Fatalf("expected all working buffers released after resolveSpanRedactSplices, used=%d", used)
+	}
+
+	// Store-level Purge(span_redact) with retained asset_originals (> 8 MiB original & current + 1.1 MiB metadata) under 4 MiB request sub-budget!
+	s4 := retrievalStore(t)
+	stopMaintenance(s4)
+	auth4 := ctx
+	now4 := time.Now().UTC()
+	opCreate4 := operation("create-large-orig-1")
+	stagedCreate4, err := s4.StageForAsset(auth4, mustOpKeyB1(t, opCreate4), "large-orig-1", 0, StringSource(largeBody), StringSource(`{"source":{"actor":"tester"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s4.prepareLexical(auth4, stagedCreate4, "large-orig-1"); err != nil {
+		t.Fatal(err)
+	}
+	wCreate4 := AssetWrite{Meta: contract.AssetMeta{ID: "large-orig-1", Revision: 1, CreatedAt: now4, UpdatedAt: now4, Kind: domain.KindGeneral}, Payload: stagedCreate4}
+	if err := s4.Publish(auth4, receipt(opCreate4, wCreate4), []AssetWrite{wCreate4}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Publish rev 2 keeping original (with identical 8-rune anchors around all 32 x 256 KiB spans, plus updated tail).
+	updatedLargeBody := strings.TrimSuffix(largeBody, "|tail-marker|") + "|tail-marker-v2|"
+	opUpd := operation("upd-large-orig-1")
+	stagedUpd, err := s4.StageForAsset(auth4, mustOpKeyB1(t, opUpd), "large-orig-1", 0, StringSource(updatedLargeBody), StringSource(`{"contexts":[{"key":"topic","value":"`+strings.Repeat("m", 1100*1024)+`"}],"source":{"actor":"tester"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s4.prepareLexical(auth4, stagedUpd, "large-orig-1"); err != nil {
+		t.Fatal(err)
+	}
+	wUpd4 := AssetWrite{
+		Meta:             contract.AssetMeta{ID: "large-orig-1", Revision: 2, CreatedAt: now4, UpdatedAt: now4, Kind: domain.KindGeneral},
+		Payload:          stagedUpd,
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+	}
+	if err := s4.Publish(auth4, receipt(opUpd, wUpd4), []AssetWrite{wUpd4}); err != nil {
+		t.Fatal(err)
+	}
+
+	subBudget4, err := resourcebudget.New(4*resourcebudget.MiB, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	purgeCtx4 := resourcebudget.WithContext(auth4, subBudget4)
+	redactRec, err := s4.Purge(purgeCtx4, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{ID: "large-orig-1", ExpectedRevision: 2, Spans: spans}},
+	})
+	if err != nil {
+		t.Fatalf("Purge(span_redact) on 8MiB body + 8MiB original + 1.1MiB metadata under 4MiB request budget failed: %v", err)
+	}
+	if redactRec.State != "cleaning" {
+		t.Fatalf("expected cleaning state, got %+v", redactRec)
+	}
+	curRC, err := s4.OpenContentScope(ctx, "large-orig-1", 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curAfter, err := io.ReadAll(curRC)
+	_ = curRC.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(curAfter), "[REDACTED]") != spanCount || !strings.HasSuffix(string(curAfter), "|tail-marker-v2|") {
+		t.Fatalf("unexpected redacted current body len=%d count=%d", len(curAfter), strings.Count(string(curAfter), "[REDACTED]"))
+	}
+	_, origRC, err := s4.OpenOriginalScope(ctx, "large-orig-1", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origAfter, err := io.ReadAll(origRC)
+	_ = origRC.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(origAfter), "[REDACTED]") != spanCount || !strings.HasSuffix(string(origAfter), "|tail-marker|") {
+		t.Fatalf("unexpected redacted original body len=%d count=%d", len(origAfter), strings.Count(string(origAfter), "[REDACTED]"))
+	}
+	if used := subBudget4.Used(); used != 0 {
+		t.Fatalf("expected 0 bytes retained in 4MiB request budget after Purge(span_redact), got %d", used)
+	}
+
+	// 2. R2-2: RestoreArchive ownership verification — never deletes unowned .restore-staging-* or unknown files!
+	srcOpts := deploymentOptions()
+	srcOpts.Initialize = func(ctx context.Context, ds *Store, _ string) error {
+		_, iErr := ds.OpenControlAuthority(ctx, testControlInitial("comp-r3", "kern-r3"))
+		return iErr
+	}
+	srcA, err := OpenDeployment(ctx, t.TempDir(), srcOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcA.Close()
+	putRetrievalAsset(t, srcA, domain.Information{ID: "archive-a", Revision: 1, Content: "archive alpha"})
+	zipA := filepath.Join(t.TempDir(), "backup-a.zip")
+	if err := srcA.ExportArchive(ctx, zipA); err != nil {
+		t.Fatal(err)
+	}
+
+	srcB, err := OpenDeployment(ctx, t.TempDir(), srcOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcB.Close()
+	putRetrievalAsset(t, srcB, domain.Information{ID: "archive-b", Revision: 1, Content: "archive beta"})
+	zipB := filepath.Join(t.TempDir(), "backup-b.zip")
+	if err := srcB.ExportArchive(ctx, zipB); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fileName := range []string{"notes.txt", "ownward.sqlite"} {
+		destUnowned := t.TempDir()
+		unownedDir := filepath.Join(destUnowned, ".restore-staging-not-owned")
+		if err := os.Mkdir(unownedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		filePath := filepath.Join(unownedDir, fileName)
+		if err := os.WriteFile(filePath, []byte("keep user content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, rErr := RestoreArchive(ctx, zipA, destUnowned, Options{Budget: testCompatBudget(t)}); rErr == nil {
+			t.Fatalf("expected RestoreArchive to reject unowned .restore-staging-not-owned/%s without restore.json", fileName)
+		}
+		gotBytes, rErr := os.ReadFile(filePath)
+		if rErr != nil || string(gotBytes) != "keep user content" {
+			t.Fatalf("unowned file %s was damaged or removed: err=%v content=%q", fileName, rErr, string(gotBytes))
+		}
+	}
+
+	// Genuine crashed restore leaves restore.json + owned stage; wrong archive & injected unknown file are both rejected without deleting unknown file!
+	destCrash := t.TempDir()
+	var ownedStage string
+	_, simErr := RestoreArchiveWithOptions(ctx, zipA, destCrash, RestoreOptions{
+		Options: Options{Budget: testCompatBudget(t)},
+		afterStagePrepared: func(stage, dbpath string) error {
+			ownedStage = stage
+			_ = os.WriteFile(dbpath, []byte("interrupted sqlite bytes"), 0o600)
+			return errSimulatedRestoreCrash
+		},
+	})
+	if !errors.Is(simErr, errSimulatedRestoreCrash) {
+		t.Fatalf("expected simulated crash, got %v", simErr)
+	}
+	if _, mismatchErr := RestoreArchive(ctx, zipB, destCrash, Options{Budget: testCompatBudget(t)}); mismatchErr == nil {
+		t.Fatal("expected RestoreArchive with mismatched archive zipB to fail")
+	}
+	injectedNote := filepath.Join(ownedStage, "notes.txt")
+	if err := os.WriteFile(injectedNote, []byte("unexpected note inside stage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unknownErr := RestoreArchive(ctx, zipA, destCrash, Options{Budget: testCompatBudget(t)}); unknownErr == nil {
+		t.Fatal("expected RestoreArchive to refuse cleaning owned stage containing unknown file notes.txt")
+	}
+	if gotBytes, rErr := os.ReadFile(injectedNote); rErr != nil || string(gotBytes) != "unexpected note inside stage" {
+		t.Fatalf("unknown file inside stage was removed: err=%v got=%q", rErr, string(gotBytes))
+	}
+	if err := os.Remove(injectedNote); err != nil {
+		t.Fatal(err)
+	}
+	if _, resumeErr := RestoreArchive(ctx, zipA, destCrash, Options{Budget: testCompatBudget(t)}); resumeErr != nil {
+		t.Fatalf("expected clean same-archive resume after removing unknown file, got %v", resumeErr)
+	}
+
+	// 3. R2-4 + paginated receipts: 40 lease-blocked cleaning operations + 50 ready cleaning operations (> 2 x 32 pages)
+	// plus 200 operation_receipts (> 3 x 64 pages)!
+	sPage := retrievalStore(t)
+	stopMaintenance(sPage)
+	authPage := ctx
+	putRetrievalAsset(t, sPage, domain.Information{ID: "item-blocked", Revision: 1, Content: "blocked body"})
+	putRetrievalAsset(t, sPage, domain.Information{ID: "item-ready", Revision: 1, Content: "ready body"})
+
+	// Seed 200 operation_receipts across >3 keyset pages of 64.
+	if err := sPage.write(authPage, func(tx *sql.Tx) error {
+		for i := 0; i < 200; i++ {
+			targetID := "item-other"
+			errText := "keep unrelated error"
+			if i == 150 {
+				targetID = "item-ready"
+				errText = "redact target error text"
+			}
+			enc, mErr := json.Marshal([]contract.MutationOutcome{{Asset: contract.AssetVersion{ID: targetID, Revision: 0}, Error: errText}})
+			if mErr != nil {
+				return mErr
+			}
+			opID := "rcpt-" + strconv.Itoa(1000+i)
+			if _, e := tx.ExecContext(ctx, "INSERT INTO operation_receipts VALUES('local',?,?,1,'create',?,?)", contract.LocalPrincipal, opID, strings.Repeat("d", 64), enc); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	leaseBlocked, err := sPage.HandleDeliveryLease(authPage, contract.DeliveryLeaseRequest{
+		Action:         contract.DeliveryLeaseAcquire,
+		TargetAssetIDs: []string{"item-blocked"},
+	}, func(string) (DeliveryBasis, error) {
+		return DeliveryBasis{Epochs: map[string]uint64{"item-blocked": 0}}, nil
+	})
+	if err != nil || !leaseBlocked.OK {
+		t.Fatalf("acquire delivery lease on item-blocked: %+v %v", leaseBlocked, err)
+	}
+
+	blockedIDs := make([]string, 40)
+	for i := 0; i < 40; i++ {
+		rec, pErr := sPage.Purge(authPage, contract.PurgeRequest{
+			Action:  contract.PurgeActionExecute,
+			Scope:   contract.PurgeScopeHistory,
+			Targets: []contract.PurgeTarget{{ID: "item-blocked", ExpectedRevision: 1}},
+		})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		blockedIDs[i] = rec.OperationID
+	}
+	readyIDs := make([]string, 50)
+	for i := 0; i < 50; i++ {
+		rec, pErr := sPage.Purge(authPage, contract.PurgeRequest{
+			Action:  contract.PurgeActionExecute,
+			Scope:   contract.PurgeScopeHistory,
+			Targets: []contract.PurgeTarget{{ID: "item-ready", ExpectedRevision: 1}},
+		})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		readyIDs[i] = rec.OperationID
+	}
+
+	if err := sPage.DrainMaintenance(ctx); err != nil {
+		t.Fatalf("DrainMaintenance failed across 90 paginated cleaning operations: %v", err)
+	}
+
+	var completedReady, stillCleaningBlocked int
+	var targetRcptRaw, otherRcptRaw []byte
+	if err := sPage.view(ctx, func(q queryer) error {
+		if e := q.QueryRowContext(ctx, "SELECT count(*) FROM purge_operations o JOIN purge_targets t ON t.operation=o.id WHERE t.asset='item-ready' AND o.state='completed'").Scan(&completedReady); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT count(*) FROM purge_operations o JOIN purge_targets t ON t.operation=o.id WHERE t.asset='item-blocked' AND o.state='cleaning'").Scan(&stillCleaningBlocked); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT results FROM operation_receipts WHERE id='rcpt-1150'").Scan(&targetRcptRaw); e != nil {
+			return e
+		}
+		return q.QueryRowContext(ctx, "SELECT results FROM operation_receipts WHERE id='rcpt-1199'").Scan(&otherRcptRaw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if completedReady != 50 || stillCleaningBlocked != 40 {
+		t.Fatalf("expected 50 ready completed and 40 blocked still cleaning across keyset pages, got ready=%d blocked=%d", completedReady, stillCleaningBlocked)
+	}
+	if strings.Contains(string(targetRcptRaw), "redact target error text") || !strings.Contains(string(otherRcptRaw), "keep unrelated error") {
+		t.Fatalf("paginated receipt tombstone mismatch: target=%s other=%s", string(targetRcptRaw), string(otherRcptRaw))
+	}
+
+	// Release lease and verify remaining 40 blocked operations complete cleanly across keyset batches!
+	_, _ = sPage.HandleDeliveryLease(authPage, contract.DeliveryLeaseRequest{
+		Action:  contract.DeliveryLeaseRelease,
+		LeaseID: leaseBlocked.LeaseID,
+	}, nil)
+	if err := sPage.DrainMaintenance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var remainingCleaning int
+	if err := sPage.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM purge_operations WHERE state='cleaning'").Scan(&remainingCleaning)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if remainingCleaning != 0 {
+		t.Fatalf("expected 0 cleaning operations after lease release, got %d", remainingCleaning)
 	}
 }

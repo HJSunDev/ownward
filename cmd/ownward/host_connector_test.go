@@ -763,6 +763,15 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 		t.Fatalf("acquire delivery lease: %+v %v", lease, err)
 	}
 
+	var holdPurge contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: sid, ExpectedRevision: 1}},
+	}, true), &holdPurge); err != nil {
+		t.Fatal(err)
+	}
+
 	daemonCtx, stopDaemon := context.WithCancel(ctx)
 	defer stopDaemon()
 	secured := &controlHTTPServer{
@@ -789,15 +798,6 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 		Endpoint string `json:"endpoint"`
 	}
 	if err := json.NewDecoder(reader).Decode(&ep); err != nil {
-		t.Fatal(err)
-	}
-
-	var holdPurge contract.PurgeReceipt
-	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
-		Action:  contract.PurgeActionExecute,
-		Scope:   contract.PurgeScopeAsset,
-		Targets: []contract.PurgeTarget{{ID: sid, ExpectedRevision: 1}},
-	}, true), &holdPurge); err != nil {
 		t.Fatal(err)
 	}
 
@@ -862,5 +862,77 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	}
 	if _, pErr := f.product.Create(context.Background(), contract.CreateInput{Content: "after stop"}); pErr == nil {
 		t.Fatal("expected Control/Store to reject new mutations after TryBeginShutdown")
+	}
+}
+
+func TestHostB1R3LargeAcceptedMetadataAndMultiSpanStreamingRedact(t *testing.T) {
+	f := newHostFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Build a >5 MiB body (20 x 256 KiB spans) plus a trailing qualified note segment,
+	// paired with an accepted >1 MiB (1.2 MiB) context value and a $self explicit_relation selector.
+	const count = 20
+	const width = 256 * 1024
+	var sb strings.Builder
+	sb.Grow(count*(width+8) + 64)
+	spans := make([]contract.PurgeSpan, count)
+	pos := 0
+	for i := 0; i < count; i++ {
+		sep := fmt.Sprintf("<s%02d>", i)
+		sb.WriteString(sep)
+		pos += len(sep)
+		start, end := pos, pos+width
+		sb.WriteString(strings.Repeat("x", width))
+		pos = end
+		sCopy, eCopy := start, end
+		spans[i] = contract.PurgeSpan{StartRune: &sCopy, EndRune: &eCopy, Replacement: "[MASK]"}
+	}
+	sb.WriteString(" concluding-anchor-phrase")
+	largeContextVal := strings.Repeat("c", 1200*1024)
+
+	created, err := f.product.Create(ctx, contract.CreateInput{
+		Content:  sb.String(),
+		Contexts: []domain.Context{{Key: "project", Value: largeContextVal}},
+		Relations: []domain.ExplicitRelation{{
+			Type:     "qualifies",
+			TargetID: "$self",
+			Selector: &domain.TextSelector{Exact: "concluding-anchor-phrase"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Create with 1.2MiB context and 5MiB body failed: %v", err)
+	}
+
+	session, _ := f.connect(t, "b1-r3-mcp-host")
+
+	var purgeRec contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               created.Information.ID,
+			ExpectedRevision: 1,
+			Spans:            spans,
+		}},
+	}, true), &purgeRec); err != nil {
+		t.Fatalf("standard MCP Purge(span_redact) on 1.2MiB metadata + 5MiB body failed: %v", err)
+	}
+	if purgeRec.OperationID == "" || len(purgeRec.Targets) != 1 || purgeRec.Targets[0].Revision != 2 {
+		t.Fatalf("unexpected Purge receipt on large-metadata multi-span record: %+v", purgeRec)
+	}
+
+	readInfo, err := f.product.Read(ctx, created.Information.ID)
+	if err != nil {
+		t.Fatalf("Read after span_redact failed: %v", err)
+	}
+	if len(readInfo.Contexts) != 1 || readInfo.Contexts[0].Value != largeContextVal {
+		t.Fatalf("1.2MiB context value was not preserved intact (count=%d len=%d)", len(readInfo.Contexts), len(readInfo.Contexts[0].Value))
+	}
+	if len(readInfo.Relations) != 1 || readInfo.Relations[0].Selector == nil || readInfo.Relations[0].Selector.Exact != "concluding-anchor-phrase" {
+		t.Fatalf("expected surviving $self relation selector shifted & re-extracted cleanly, got %+v", readInfo.Relations)
+	}
+	if strings.Count(readInfo.Content, "[MASK]") != count || strings.Contains(readInfo.Content, "xxxx") {
+		t.Fatalf("unexpected redacted content len=%d masks=%d", len(readInfo.Content), strings.Count(readInfo.Content, "[MASK]"))
 	}
 }

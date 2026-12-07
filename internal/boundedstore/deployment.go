@@ -56,10 +56,6 @@ func isKnownRuntimeStartupEntry(entry os.DirEntry) bool {
 }
 
 func isBlankDeploymentRoot(root string) (bool, error) {
-	return isBlankDeploymentRootWithOptions(root, false)
-}
-
-func isBlankDeploymentRootWithOptions(root string, allowInterruptedRestoreStage bool) (bool, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
@@ -69,12 +65,6 @@ func isBlankDeploymentRootWithOptions(root string, allowInterruptedRestoreStage 
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if allowInterruptedRestoreStage && strings.HasPrefix(name, ".restore-staging-") && len(name) > len(".restore-staging-") {
-			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-				return false, nil
-			}
-			continue
-		}
 		if name != "assets" && name != "runtime" && name != "scratch" {
 			return false, nil
 		}

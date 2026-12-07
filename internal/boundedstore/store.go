@@ -67,6 +67,11 @@ type Store struct {
 	draining                bool
 	walRetryPending         bool
 	purgeRetryPending       bool
+	purgeCursor             purgeScanKey
+	purgeSweepOrigin        purgeScanKey
+	purgeSweepWrapped       bool
+	purgeSweepSawBlocked    bool
+	purgeSweepActive        bool
 	walNeedsPassive         bool
 	walRetryWake            chan struct{}
 	vecDepleteSeq           atomic.Uint64
