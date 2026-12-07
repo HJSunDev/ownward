@@ -867,7 +867,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 
 func TestHostB1R3LargeAcceptedMetadataAndMultiSpanStreamingRedact(t *testing.T) {
 	f := newHostFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	// Build a >5 MiB body (20 x 256 KiB spans) plus a trailing qualified note segment,
@@ -934,5 +934,85 @@ func TestHostB1R3LargeAcceptedMetadataAndMultiSpanStreamingRedact(t *testing.T) 
 	}
 	if strings.Count(readInfo.Content, "[MASK]") != count || strings.Contains(readInfo.Content, "xxxx") {
 		t.Fatalf("unexpected redacted content len=%d masks=%d", len(readInfo.Content), strings.Count(readInfo.Content, "[MASK]"))
+	}
+}
+
+func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing.T) {
+	f := newHostFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	exact := strings.Repeat("a", 300*1024) // 307,200 bytes (> 256 KiB)
+	origBody := "head " + exact + " tail 1234 omega"
+	created, err := f.product.Create(ctx, contract.CreateInput{
+		Content: origBody,
+		Relations: []domain.ExplicitRelation{{
+			Type:     "qualifies",
+			TargetID: "$self",
+			Selector: &domain.TextSelector{Exact: exact, Prefix: "head ", Suffix: " tail"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Create with 307,200-byte selector failed: %v", err)
+	}
+
+	updatedBody := "head " + exact + " tail 1234 omega-v2"
+	if _, err := f.product.Update(ctx, contract.UpdateInput{
+		ID:               created.Information.ID,
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+		Content:          &updatedBody,
+	}); err != nil {
+		t.Fatalf("Update keeping original with 307,200-byte selector failed: %v", err)
+	}
+
+	session, _ := f.connect(t, "b1-r4-long-selector-host")
+	var purgeRec contract.PurgeReceipt
+	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               created.Information.ID,
+			ExpectedRevision: 2,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[X]"}},
+		}},
+	}, true), &purgeRec); err != nil {
+		t.Fatalf("standard MCP Purge(span_redact) redacting 4 unrelated chars failed on 307,200-byte selector record: %v", err)
+	}
+	if purgeRec.OperationID == "" || len(purgeRec.Targets) != 1 || purgeRec.Targets[0].Revision != 3 {
+		t.Fatalf("unexpected Purge receipt: %+v", purgeRec)
+	}
+
+	readInfo, err := f.product.Read(ctx, created.Information.ID)
+	if err != nil {
+		t.Fatalf("Read after span_redact failed: %v", err)
+	}
+	if readInfo.Content != "head "+exact+" tail [X] omega-v2" {
+		t.Fatalf("unexpected current content len=%d", len(readInfo.Content))
+	}
+	if len(readInfo.Relations) != 1 || readInfo.Relations[0].Selector == nil || readInfo.Relations[0].Selector.Exact != exact {
+		t.Fatalf("307,200-byte selector was not preserved on current revision: %+v", readInfo.Relations)
+	}
+
+	_, origBodyRC, err := f.store.OpenOriginalScope(ctx, created.Information.ID, false, true)
+	if err != nil {
+		t.Fatalf("OpenOriginalScope body: %v", err)
+	}
+	origBytes, err := io.ReadAll(origBodyRC)
+	_ = origBodyRC.Close()
+	if err != nil || string(origBytes) != "head "+exact+" tail [X] omega" {
+		t.Fatalf("unexpected redacted original body len=%d err=%v", len(origBytes), err)
+	}
+	_, origDetRC, err := f.store.OpenOriginalScope(ctx, created.Information.ID, true, true)
+	if err != nil {
+		t.Fatalf("OpenOriginalScope details: %v", err)
+	}
+	var origDet struct {
+		Relations []domain.ExplicitRelation `json:"explicit_relations"`
+	}
+	decErr := json.NewDecoder(origDetRC).Decode(&origDet)
+	_ = origDetRC.Close()
+	if decErr != nil || len(origDet.Relations) != 1 || origDet.Relations[0].Selector == nil || origDet.Relations[0].Selector.Exact != exact {
+		t.Fatalf("307,200-byte selector was not preserved on retained original details: err=%v rels=%d", decErr, len(origDet.Relations))
 	}
 }

@@ -1,13 +1,18 @@
 package boundedstore
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
 type ExplicitLink struct {
@@ -18,9 +23,9 @@ type ExplicitLink struct {
 	StartRune, EndRune int64
 }
 
-func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
+func normalizeExplicitLink(link ExplicitLink) (ExplicitLink, error) {
 	if link.Ordinal < 0 || link.Target == "" || link.StartRune < 0 || link.EndRune < link.StartRune {
-		return errors.New("明确关系定位无效")
+		return ExplicitLink{}, errors.New("明确关系定位无效")
 	}
 	relType := strings.TrimSpace(link.Type)
 	if relType == "" {
@@ -29,6 +34,189 @@ func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink
 		} else {
 			relType = "related_to"
 		}
+	}
+	link.Type = relType
+	return link, nil
+}
+
+const (
+	explicitLinkStreamBufBytes = 8192
+	explicitLinkMaxTargetBytes = 4096
+	explicitLinkMaxTypeBytes   = 1024
+	explicitLinkStageBatchSize = 64
+)
+
+// ExplicitLinkStream stores an arbitrary number of ExplicitLink records in an
+// 8 KiB budget-admitted buffer that spills seamlessly to an ephemeral disk file,
+// keeping in-memory footprint O(1) regardless of relation count.
+type ExplicitLinkStream struct {
+	file    *resourcebudget.File
+	bw      *bufio.Writer
+	br      *bufio.Reader
+	bufRel  func()
+	count   int64
+	readPos int64
+	closed  bool
+}
+
+func NewExplicitLinkStream(ctx context.Context, scratchDir string, budget *resourcebudget.Budget) (*ExplicitLinkStream, error) {
+	if scratchDir == "" {
+		scratchDir = os.TempDir()
+	}
+	var bufRel func()
+	if budget != nil {
+		var err error
+		bufRel, err = budget.Acquire(ctx, explicitLinkStreamBufBytes, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	f, err := resourcebudget.BufferedTempFileSized(ctx, scratchDir, "selector-", explicitLinkStreamBufBytes, 256*resourcebudget.MiB, budget)
+	if err != nil {
+		if bufRel != nil {
+			bufRel()
+		}
+		return nil, err
+	}
+	return &ExplicitLinkStream{
+		file:   f,
+		bw:     bufio.NewWriterSize(f, explicitLinkStreamBufBytes),
+		bufRel: bufRel,
+	}, nil
+}
+
+func (s *ExplicitLinkStream) Append(ctx context.Context, link ExplicitLink) error {
+	if s == nil || s.closed {
+		return os.ErrClosed
+	}
+	if s.bw == nil {
+		return errors.New("显式关系流已封口只读")
+	}
+	if s.count%256 == 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	var err error
+	link, err = normalizeExplicitLink(link)
+	if err != nil {
+		return err
+	}
+	if len(link.Target) > explicitLinkMaxTargetBytes || len(link.Type) > explicitLinkMaxTypeBytes {
+		return errors.New("明确关系字段超出长度上限")
+	}
+	var hdr [33]byte
+	binary.LittleEndian.PutUint64(hdr[0:8], uint64(link.Ordinal))
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(link.StartRune))
+	binary.LittleEndian.PutUint64(hdr[16:24], uint64(link.EndRune))
+	if link.Qualifies {
+		hdr[24] = 1
+	}
+	binary.LittleEndian.PutUint32(hdr[25:29], uint32(len(link.Target)))
+	binary.LittleEndian.PutUint32(hdr[29:33], uint32(len(link.Type)))
+	if _, err := s.bw.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(s.bw, link.Target); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(s.bw, link.Type); err != nil {
+		return err
+	}
+	s.count++
+	return nil
+}
+
+func (s *ExplicitLinkStream) Reset() error {
+	if s == nil || s.closed {
+		return os.ErrClosed
+	}
+	if s.bw != nil {
+		if err := s.bw.Flush(); err != nil {
+			return err
+		}
+		s.bw = nil
+	}
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if s.br == nil {
+		s.br = bufio.NewReaderSize(s.file, explicitLinkStreamBufBytes)
+	} else {
+		s.br.Reset(s.file)
+	}
+	s.readPos = 0
+	return nil
+}
+
+func (s *ExplicitLinkStream) Next(ctx context.Context) (ExplicitLink, bool, error) {
+	if s == nil || s.closed {
+		return ExplicitLink{}, false, os.ErrClosed
+	}
+	if s.bw != nil || s.br == nil {
+		if err := s.Reset(); err != nil {
+			return ExplicitLink{}, false, err
+		}
+	}
+	if s.readPos >= s.count {
+		return ExplicitLink{}, false, nil
+	}
+	if s.readPos%256 == 0 {
+		if err := ctx.Err(); err != nil {
+			return ExplicitLink{}, false, err
+		}
+	}
+	var hdr [33]byte
+	if _, err := io.ReadFull(s.br, hdr[:]); err != nil {
+		return ExplicitLink{}, false, err
+	}
+	targetLen := binary.LittleEndian.Uint32(hdr[25:29])
+	typeLen := binary.LittleEndian.Uint32(hdr[29:33])
+	if targetLen > explicitLinkMaxTargetBytes || typeLen > explicitLinkMaxTypeBytes {
+		return ExplicitLink{}, false, errors.New("显式关系流记录损坏")
+	}
+	strBuf := make([]byte, int(targetLen+typeLen))
+	if _, err := io.ReadFull(s.br, strBuf); err != nil {
+		return ExplicitLink{}, false, err
+	}
+	s.readPos++
+	return ExplicitLink{
+		Ordinal:   int64(binary.LittleEndian.Uint64(hdr[0:8])),
+		StartRune: int64(binary.LittleEndian.Uint64(hdr[8:16])),
+		EndRune:   int64(binary.LittleEndian.Uint64(hdr[16:24])),
+		Qualifies: hdr[24] != 0,
+		Target:    string(strBuf[:targetLen]),
+		Type:      string(strBuf[targetLen:]),
+	}, true, nil
+}
+
+func (s *ExplicitLinkStream) Count() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.count
+}
+
+func (s *ExplicitLinkStream) Close() error {
+	if s == nil || s.closed {
+		return nil
+	}
+	s.closed = true
+	s.bw = nil
+	s.br = nil
+	err := s.file.Close()
+	if s.bufRel != nil {
+		s.bufRel()
+		s.bufRel = nil
+	}
+	return err
+}
+
+func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
+	var err error
+	link, err = normalizeExplicitLink(link)
+	if err != nil {
+		return err
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
 		var state, owner string
@@ -39,9 +227,63 @@ func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink
 			return errors.New("关系暂存已经失效")
 		}
 		_, err := tx.ExecContext(ctx, "INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)",
-			payload.ID, link.Ordinal, link.Target, relType, link.Qualifies, link.StartRune, link.EndRune)
+			payload.ID, link.Ordinal, link.Target, link.Type, link.Qualifies, link.StartRune, link.EndRune)
 		return err
 	})
+}
+
+func (s *Store) StageLinksStream(ctx context.Context, payload Staged, stream *ExplicitLinkStream) error {
+	if stream == nil || stream.Count() == 0 {
+		return nil
+	}
+	if err := stream.Reset(); err != nil {
+		return err
+	}
+	batch := make([]ExplicitLink, 0, explicitLinkStageBatchSize)
+	flushBatch := func(items []ExplicitLink) error {
+		return s.write(ctx, func(tx *sql.Tx) error {
+			var state, owner string
+			if err := tx.QueryRowContext(ctx, "SELECT state,operation FROM payloads WHERE id=?", payload.ID).Scan(&state, &owner); err != nil {
+				return err
+			}
+			if state != "ready" || owner != payload.Operation {
+				return errors.New("关系暂存已经失效")
+			}
+			stmt, err := tx.PrepareContext(ctx, "INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)")
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, link := range items {
+				if _, err := stmt.ExecContext(ctx, payload.ID, link.Ordinal, link.Target, link.Type, link.Qualifies, link.StartRune, link.EndRune); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	for {
+		link, ok, err := stream.Next(ctx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			link, err = normalizeExplicitLink(link)
+			if err != nil {
+				return err
+			}
+			batch = append(batch, link)
+		}
+		if len(batch) >= explicitLinkStageBatchSize || (!ok && len(batch) > 0) {
+			if err := flushBatch(batch); err != nil {
+				return err
+			}
+			batch = batch[:0]
+		}
+		if !ok {
+			return nil
+		}
+	}
 }
 
 type Qualifier struct {

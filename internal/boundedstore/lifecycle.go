@@ -219,11 +219,19 @@ func streamMatchPattern(ctx context.Context, src contract.ContentSource, prefix,
 	if exact == "" {
 		return res, errors.New("定位原文不能为空")
 	}
+	if int64(len(prefix))+int64(len(exact))+int64(len(suffix)) > int64(ChunkBytes) {
+		return streamMatchSources(
+			ctx,
+			"",
+			resourcebudget.FromContext(ctx, nil),
+			src,
+			StringSource(prefix),
+			StringSource(exact),
+			StringSource(suffix),
+		)
+	}
 	pat := prefix + exact + suffix
 	patBytes := []byte(pat)
-	if len(patBytes) > 256*1024 {
-		return res, errors.New("定位片段超出单窗上限")
-	}
 	prefLen := len(prefix)
 	exactLen := len(exact)
 	exactRunes := int64(utf8.RuneCountInString(exact))
@@ -318,16 +326,22 @@ func streamMatchPattern(ctx context.Context, src contract.ContentSource, prefix,
 	return res, nil
 }
 
-type resolvedRuneSpan struct {
-	startByte int64
-	endByte   int64
-	exact     string
-	prefix    string
-	suffix    string
+var selectorContextSteps = [6]int64{0, 4, 12, 32, 64, 256}
+
+const maxSelectorContextRunes = 256
+
+type selectorCandidateBounds struct {
+	exactStartByte int64
+	exactEndByte   int64
+	prefStartByte  [len(selectorContextSteps)]int64
+	suffEndByte    [len(selectorContextSteps)]int64
 }
 
-func streamResolveRuneSpan(ctx context.Context, src contract.ContentSource, startRune, endRune int64, contextRunes int) (resolvedRuneSpan, error) {
-	var out resolvedRuneSpan
+// locateSelectorCandidateBounds locates byte bounds for [startRune, endRune) and all
+// candidate prefix/suffix context widths in {0, 4, 12, 32, 64, 256} runes in one 64 KiB
+// streaming pass without retaining any target exact text in memory or imposing a 256 KiB cap.
+func locateSelectorCandidateBounds(ctx context.Context, bodyFile *resourcebudget.File, bodyLen, startRune, endRune int64) (selectorCandidateBounds, error) {
+	var out selectorCandidateBounds
 	if startRune < 0 || endRune <= startRune {
 		return out, errors.New("字符区间无效")
 	}
@@ -336,22 +350,15 @@ func streamResolveRuneSpan(ctx context.Context, src contract.ContentSource, star
 		return out, err
 	}
 	defer bufRel()
-	r, err := src.Open(ctx)
-	if err != nil {
-		return out, err
-	}
-	defer r.Close()
 
+	r := io.NewSectionReader(bodyFile, 0, bodyLen)
+	var recentByte [maxSelectorContextRunes]int64
+	var suffFound [len(selectorContextSteps)]bool
 	var carry []byte
 	var curByte int64
 	var curRune int64
 	foundStart := false
 	foundEnd := false
-
-	ringCap := max(contextRunes, 1)
-	prefRing := make([]rune, 0, ringCap)
-	var exactBuf strings.Builder
-	var suffRunes []rune
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -365,41 +372,41 @@ func streamResolveRuneSpan(ctx context.Context, src contract.ContentSource, star
 				if !utf8.FullRune(carry[pos:]) && rErr == nil {
 					break
 				}
-				rn, sz := utf8.DecodeRune(carry[pos:])
-				if curRune == startRune {
-					out.startByte = curByte
-					foundStart = true
-				}
-				if curRune < startRune {
-					if contextRunes > 0 {
-						if len(prefRing) == contextRunes {
-							copy(prefRing, prefRing[1:])
-							prefRing[contextRunes-1] = rn
+				_, sz := utf8.DecodeRune(carry[pos:])
+				if !foundStart && curRune == startRune {
+					out.exactStartByte = curByte
+					out.prefStartByte[0] = curByte
+					for idx := 1; idx < len(selectorContextSteps); idx++ {
+						k := selectorContextSteps[idx]
+						if curRune >= k {
+							out.prefStartByte[idx] = recentByte[(curRune-k)%maxSelectorContextRunes]
 						} else {
-							prefRing = append(prefRing, rn)
+							out.prefStartByte[idx] = 0
 						}
 					}
-				} else if curRune < endRune {
-					if exactBuf.Len()+sz > 256*1024 {
-						return out, errors.New("单段局部脱敏区间超出 256 KiB 上限，请改用整项擦除")
-					}
-					exactBuf.WriteRune(rn)
-				} else if len(suffRunes) < contextRunes {
-					suffRunes = append(suffRunes, rn)
+					foundStart = true
 				}
+				recentByte[curRune%maxSelectorContextRunes] = curByte
 				curByte += int64(sz)
 				curRune++
-				if curRune == endRune {
-					out.endByte = curByte
+				if foundStart && !foundEnd && curRune == endRune {
+					out.exactEndByte = curByte
+					out.suffEndByte[0] = curByte
+					suffFound[0] = true
 					foundEnd = true
 				}
-				pos += sz
-				if foundEnd && len(suffRunes) >= contextRunes {
-					out.exact = exactBuf.String()
-					out.prefix = string(prefRing)
-					out.suffix = string(suffRunes)
-					return out, nil
+				if foundEnd {
+					for idx := 1; idx < len(selectorContextSteps); idx++ {
+						if !suffFound[idx] && curRune == endRune+selectorContextSteps[idx] {
+							out.suffEndByte[idx] = curByte
+							suffFound[idx] = true
+						}
+					}
+					if suffFound[len(selectorContextSteps)-1] {
+						return out, nil
+					}
 				}
+				pos += sz
 			}
 			carry = append(carry[:0], carry[pos:]...)
 		}
@@ -413,57 +420,137 @@ func streamResolveRuneSpan(ctx context.Context, src contract.ContentSource, star
 	if !foundStart || !foundEnd {
 		return out, errors.New("字符区间越界")
 	}
-	out.exact = exactBuf.String()
-	out.prefix = string(prefRing)
-	out.suffix = string(suffRunes)
+	for idx := range selectorContextSteps {
+		if !suffFound[idx] {
+			out.suffEndByte[idx] = curByte
+			suffFound[idx] = true
+		}
+	}
 	return out, nil
 }
 
-// ExtractMinimalSelector extracts a minimal unambiguous {exact, prefix, suffix}
-// selector for [startRune, endRune) from src using bounded streaming passes.
-func ExtractMinimalSelector(ctx context.Context, src contract.ContentSource, startRune, endRune int64) (domain.TextSelector, error) {
-	resolved, err := streamResolveRuneSpan(ctx, src, startRune, endRune, 64)
-	if err != nil {
-		return domain.TextSelector{}, err
+func selectMinimalCandidateIdx(ctx context.Context, bodyFile *resourcebudget.File, bodyLen int64, b selectorCandidateBounds) (int, error) {
+	eStart := b.exactStartByte
+	eLen := b.exactEndByte - b.exactStartByte
+	if eLen <= 0 {
+		return -1, errors.New("定位原文不能为空")
 	}
-	prefRunes := []rune(resolved.prefix)
-	suffRunes := []rune(resolved.suffix)
-	for _, k := range []int{0, 4, 12, 32, 64} {
-		var p, s string
-		if k > 0 && len(prefRunes) > 0 {
-			p = string(prefRunes[max(0, len(prefRunes)-k):])
+	for idx := range selectorContextSteps {
+		if idx > 0 && b.prefStartByte[idx] == b.prefStartByte[idx-1] && b.suffEndByte[idx] == b.suffEndByte[idx-1] {
+			continue
 		}
-		if k > 0 && len(suffRunes) > 0 {
-			s = string(suffRunes[:min(len(suffRunes), k)])
-		}
-		m, err := streamMatchPattern(ctx, src, p, resolved.exact, s)
+		pStart := b.prefStartByte[idx]
+		pLen := eStart - pStart
+		sStart := b.exactEndByte
+		sLen := b.suffEndByte[idx] - b.exactEndByte
+		m, err := matchBufferedFilePatternOpts(
+			ctx,
+			bodyFile,
+			bodyLen,
+			func() io.Reader { return io.NewSectionReader(bodyFile, pStart, pLen) },
+			pLen,
+			func() io.Reader { return io.NewSectionReader(bodyFile, eStart, eLen) },
+			eLen,
+			func() io.Reader { return io.NewSectionReader(bodyFile, sStart, sLen) },
+			sLen,
+			false,
+		)
 		if err != nil {
-			return domain.TextSelector{}, err
+			return -1, err
 		}
-		if m.count == 1 && m.startRune == startRune && m.endRune == endRune {
-			return domain.TextSelector{
-				Exact:  resolved.exact,
-				Prefix: p,
-				Suffix: s,
-			}, nil
+		if m.count == 1 && m.startByte == eStart && m.endByte == b.exactEndByte {
+			return idx, nil
 		}
 	}
-	resolvedWide, err := streamResolveRuneSpan(ctx, src, startRune, endRune, 256)
+	return -1, errors.New("重提说明定位仍存在重复段落歧义")
+}
+
+func writeMinimalSelectorStreamJSON(ctx context.Context, w io.Writer, bodyFile *resourcebudget.File, bodyLen, startRune, endRune int64) error {
+	bounds, err := locateSelectorCandidateBounds(ctx, bodyFile, bodyLen, startRune, endRune)
+	if err != nil {
+		return err
+	}
+	idx, err := selectMinimalCandidateIdx(ctx, bodyFile, bodyLen, bounds)
+	if err != nil {
+		return err
+	}
+	eStart := bounds.exactStartByte
+	eLen := bounds.exactEndByte - bounds.exactStartByte
+	pStart := bounds.prefStartByte[idx]
+	pLen := eStart - pStart
+	sStart := bounds.exactEndByte
+	sLen := bounds.suffEndByte[idx] - bounds.exactEndByte
+
+	if _, err := io.WriteString(w, `{"exact":`); err != nil {
+		return err
+	}
+	if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, eStart, eLen)); err != nil {
+		return err
+	}
+	if pLen > 0 {
+		if _, err := io.WriteString(w, `,"prefix":`); err != nil {
+			return err
+		}
+		if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, pStart, pLen)); err != nil {
+			return err
+		}
+	}
+	if sLen > 0 {
+		if _, err := io.WriteString(w, `,"suffix":`); err != nil {
+			return err
+		}
+		if err := streamjson.WriteString(ctx, w, io.NewSectionReader(bodyFile, sStart, sLen)); err != nil {
+			return err
+		}
+	}
+	_, err = io.WriteString(w, "}")
+	return err
+}
+
+// ExtractMinimalSelector extracts a minimal unambiguous {exact, prefix, suffix}
+// selector for [startRune, endRune) from src using bounded buffered files without
+// imposing a 256 KiB exact-length cap.
+func ExtractMinimalSelector(ctx context.Context, src contract.ContentSource, startRune, endRune int64) (domain.TextSelector, error) {
+	bodyFile, bodyLen, err := copySourceToBufferedFile(ctx, "", resourcebudget.FromContext(ctx, nil), src, ChunkBytes)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
-	m, err := streamMatchPattern(ctx, src, resolvedWide.prefix, resolvedWide.exact, resolvedWide.suffix)
+	defer bodyFile.Close()
+	bounds, err := locateSelectorCandidateBounds(ctx, bodyFile, bodyLen, startRune, endRune)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
-	if m.count == 1 && m.startRune == startRune && m.endRune == endRune {
-		return domain.TextSelector{
-			Exact:  resolvedWide.exact,
-			Prefix: resolvedWide.prefix,
-			Suffix: resolvedWide.suffix,
-		}, nil
+	idx, err := selectMinimalCandidateIdx(ctx, bodyFile, bodyLen, bounds)
+	if err != nil {
+		return domain.TextSelector{}, err
 	}
-	return domain.TextSelector{}, errors.New("重提说明定位仍存在重复段落歧义")
+	readSlice := func(off, n int64) (string, error) {
+		if n <= 0 {
+			return "", nil
+		}
+		raw, rErr := io.ReadAll(io.NewSectionReader(bodyFile, off, n))
+		if rErr != nil {
+			return "", rErr
+		}
+		return string(raw), nil
+	}
+	exactStr, err := readSlice(bounds.exactStartByte, bounds.exactEndByte-bounds.exactStartByte)
+	if err != nil {
+		return domain.TextSelector{}, err
+	}
+	prefStr, err := readSlice(bounds.prefStartByte[idx], bounds.exactStartByte-bounds.prefStartByte[idx])
+	if err != nil {
+		return domain.TextSelector{}, err
+	}
+	suffStr, err := readSlice(bounds.exactEndByte, bounds.suffEndByte[idx]-bounds.exactEndByte)
+	if err != nil {
+		return domain.TextSelector{}, err
+	}
+	return domain.TextSelector{
+		Exact:  exactStr,
+		Prefix: prefStr,
+		Suffix: suffStr,
+	}, nil
 }
 
 type runeSpanLocator struct {
@@ -629,6 +716,21 @@ func matchBufferedFilePattern(
 	openSuff func() io.Reader,
 	suffLen int64,
 ) (patternMatch, error) {
+	return matchBufferedFilePatternOpts(ctx, haystack, haystackSize, openPref, prefLen, openExact, exactLen, openSuff, suffLen, true)
+}
+
+func matchBufferedFilePatternOpts(
+	ctx context.Context,
+	haystack *resourcebudget.File,
+	haystackSize int64,
+	openPref func() io.Reader,
+	prefLen int64,
+	openExact func() io.Reader,
+	exactLen int64,
+	openSuff func() io.Reader,
+	suffLen int64,
+	needRunes bool,
+) (patternMatch, error) {
 	var res patternMatch
 	if exactLen <= 0 {
 		return res, errors.New("定位原文不能为空")
@@ -661,8 +763,10 @@ func matchBufferedFilePattern(
 				exactOff := pos + int(prefLen)
 				res.startByte = int64(exactOff)
 				res.endByte = res.startByte + exactLen
-				res.startRune = int64(utf8.RuneCount(bodyMem[:exactOff]))
-				res.endRune = res.startRune + int64(utf8.RuneCount(patBuf[int(prefLen):int(prefLen+exactLen)]))
+				if needRunes {
+					res.startRune = int64(utf8.RuneCount(bodyMem[:exactOff]))
+					res.endRune = res.startRune + int64(utf8.RuneCount(patBuf[int(prefLen):int(prefLen+exactLen)]))
+				}
 			}
 			if res.count >= 2 {
 				return res, nil
@@ -756,32 +860,30 @@ func matchBufferedFilePattern(
 	if res.count == 1 {
 		res.startByte = firstExactOff
 		res.endByte = firstExactOff + exactLen
-		startR, cErr := countRunesReader(ctx, io.NewSectionReader(haystack, 0, firstExactOff))
-		if cErr != nil {
-			return res, cErr
+		if needRunes {
+			startR, cErr := countRunesReader(ctx, io.NewSectionReader(haystack, 0, firstExactOff))
+			if cErr != nil {
+				return res, cErr
+			}
+			exactR, eErr := countRunesReader(ctx, openExact())
+			if eErr != nil {
+				return res, eErr
+			}
+			res.startRune = startR
+			res.endRune = startR + exactR
 		}
-		exactR, eErr := countRunesReader(ctx, openExact())
-		if eErr != nil {
-			return res, eErr
-		}
-		res.startRune = startR
-		res.endRune = startR + exactR
 	}
 	return res, nil
 }
 
-func streamMatchSources(
+func matchSourcesOnBufferedBody(
 	ctx context.Context,
 	scratchDir string,
 	budget *resourcebudget.Budget,
-	haystackSrc contract.ContentSource,
+	bodyFile *resourcebudget.File,
+	bodyLen int64,
 	prefSrc, exactSrc, suffSrc contract.ContentSource,
 ) (patternMatch, error) {
-	bodyFile, bodyLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, haystackSrc, ChunkBytes)
-	if err != nil {
-		return patternMatch{}, err
-	}
-	defer bodyFile.Close()
 	prefFile, prefLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, prefSrc, 8192)
 	if err != nil {
 		return patternMatch{}, err
@@ -810,6 +912,21 @@ func streamMatchSources(
 	)
 }
 
+func streamMatchSources(
+	ctx context.Context,
+	scratchDir string,
+	budget *resourcebudget.Budget,
+	haystackSrc contract.ContentSource,
+	prefSrc, exactSrc, suffSrc contract.ContentSource,
+) (patternMatch, error) {
+	bodyFile, bodyLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, haystackSrc, ChunkBytes)
+	if err != nil {
+		return patternMatch{}, err
+	}
+	defer bodyFile.Close()
+	return matchSourcesOnBufferedBody(ctx, scratchDir, budget, bodyFile, bodyLen, prefSrc, exactSrc, suffSrc)
+}
+
 func writeSmallJSONValue(w io.Writer, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -836,13 +953,14 @@ func stringNodeHasBytes(ctx context.Context, n streamjson.Node) (bool, error) {
 	return readN > 0, nil
 }
 
-// RewriteDetailsStreamForSplices streams part=1 details JSON through bounded streamjson
-// scratch documents without imposing any in-memory metadata size cap:
+// RewriteDetailsStreamForSplices streams part=1 details JSON and surviving ExplicitLink
+// index records through bounded scratch files without imposing any metadata size cap or
+// retaining []ExplicitLink / selector exact text in memory:
 //   - contexts and source are copied verbatim in 64 KiB chunks;
 //   - dropOnOverlap=true (span_redact): relations whose selector overlaps any edit are dropped;
 //   - dropOnOverlap=false (update.patches): overlapping selector returns an explicit error;
-//   - surviving relations with selectors shift by cumulative deltaRune and re-extract a
-//     minimal unambiguous {exact, prefix, suffix} from newContent.
+//   - surviving relations with selectors shift by cumulative deltaRune and stream-write a
+//     minimal unambiguous {exact, prefix, suffix} from newContent without a 256 KiB cap.
 func RewriteDetailsStreamForSplices(
 	ctx context.Context,
 	scratchDir string,
@@ -853,7 +971,7 @@ func RewriteDetailsStreamForSplices(
 	oldDetails io.Reader,
 	splices []byteSplice,
 	dropOnOverlap bool,
-) (*streamjson.Document, []ExplicitLink, error) {
+) (*streamjson.Document, *ExplicitLinkStream, error) {
 	if scratchDir == "" {
 		scratchDir = os.TempDir()
 	}
@@ -888,7 +1006,37 @@ func RewriteDetailsStreamForSplices(
 		}
 	}
 
-	var links []ExplicitLink
+	linkStream, err := NewExplicitLinkStream(ctx, scratchDir, budget)
+	if err != nil {
+		return nil, nil, err
+	}
+	var oldBodyFile, newBodyFile *resourcebudget.File
+	var oldBodyLen, newBodyLen int64
+	defer func() {
+		if oldBodyFile != nil {
+			_ = oldBodyFile.Close()
+		}
+		if newBodyFile != nil {
+			_ = newBodyFile.Close()
+		}
+	}()
+	ensureOldBody := func() error {
+		if oldBodyFile != nil {
+			return nil
+		}
+		var bErr error
+		oldBodyFile, oldBodyLen, bErr = copySourceToBufferedFile(ctx, scratchDir, budget, oldContent, ChunkBytes)
+		return bErr
+	}
+	ensureNewBody := func() error {
+		if newBodyFile != nil {
+			return nil
+		}
+		var bErr error
+		newBodyFile, newBodyLen, bErr = copySourceToBufferedFile(ctx, scratchDir, budget, newContent, ChunkBytes)
+		return bErr
+	}
+
 	newDoc, err := streamjson.Build(ctx, scratchDir, budget, 256*resourcebudget.MiB, func(w io.Writer) error {
 		if _, err := io.WriteString(w, "{"); err != nil {
 			return err
@@ -994,12 +1142,14 @@ func RewriteDetailsStreamForSplices(
 					if _, e := io.WriteString(w, "}"); e != nil {
 						return e
 					}
-					links = append(links, ExplicitLink{
+					if e := linkStream.Append(ctx, ExplicitLink{
 						Ordinal:   ord,
 						Target:    target,
 						Type:      relType,
 						Qualifies: qualifies,
-					})
+					}); e != nil {
+						return e
+					}
 					ord++
 					continue
 				}
@@ -1016,7 +1166,10 @@ func RewriteDetailsStreamForSplices(
 					suffSrc = sNode
 				}
 
-				m, mErr := streamMatchSources(ctx, scratchDir, budget, oldContent, prefSrc, exactNode, suffSrc)
+				if e := ensureOldBody(); e != nil {
+					return e
+				}
+				m, mErr := matchSourcesOnBufferedBody(ctx, scratchDir, budget, oldBodyFile, oldBodyLen, prefSrc, exactNode, suffSrc)
 				if mErr != nil {
 					return mErr
 				}
@@ -1045,9 +1198,8 @@ func RewriteDetailsStreamForSplices(
 				}
 				newStart := m.startRune + deltaRune
 				newEnd := m.endRune + deltaRune
-				newSel, eErr := ExtractMinimalSelector(ctx, newContent, newStart, newEnd)
-				if eErr != nil {
-					return eErr
+				if e := ensureNewBody(); e != nil {
+					return e
 				}
 				if e := writeRelPrefix(); e != nil {
 					return e
@@ -1067,20 +1219,22 @@ func RewriteDetailsStreamForSplices(
 				if _, e := io.WriteString(w, `,"selector":`); e != nil {
 					return e
 				}
-				if e := writeSmallJSONValue(w, newSel); e != nil {
+				if e := writeMinimalSelectorStreamJSON(ctx, w, newBodyFile, newBodyLen, newStart, newEnd); e != nil {
 					return e
 				}
 				if _, e := io.WriteString(w, "}"); e != nil {
 					return e
 				}
-				links = append(links, ExplicitLink{
+				if e := linkStream.Append(ctx, ExplicitLink{
 					Ordinal:   ord,
 					Target:    target,
 					Type:      relType,
 					Qualifies: qualifies,
 					StartRune: newStart,
 					EndRune:   newEnd,
-				})
+				}); e != nil {
+					return e
+				}
 				ord++
 			}
 			if wroteHeader {
@@ -1110,9 +1264,15 @@ func RewriteDetailsStreamForSplices(
 		return err
 	})
 	if err != nil {
+		_ = linkStream.Close()
 		return nil, nil, err
 	}
-	return newDoc, links, nil
+	if err := linkStream.Reset(); err != nil {
+		_ = newDoc.Close()
+		_ = linkStream.Close()
+		return nil, nil, err
+	}
+	return newDoc, linkStream, nil
 }
 
 func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, spans []contract.PurgeSpan) ([]byteSplice, error) {
@@ -1507,47 +1667,59 @@ func cascadeOutgoingQualifiersTx(ctx context.Context, tx *sql.Tx, sourceID strin
 	if len(cleanPayloads) == 0 {
 		return nil
 	}
-	args := append(cleanPayloads, sourceID)
-	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT target FROM explicit_links WHERE payload IN ("+ph.String()+") AND qualifies=1 AND target<>?", args...)
-	if err != nil {
-		return err
-	}
-	var targets []string
-	for rows.Next() {
-		var tgt string
-		if sErr := rows.Scan(&tgt); sErr != nil {
-			rows.Close()
-			return sErr
-		}
-		targets = append(targets, tgt)
-	}
-	if rErr := rows.Err(); rErr != nil {
-		rows.Close()
-		return rErr
-	}
-	rows.Close()
-
 	forgetInt := 0
 	if isPurge {
 		forgetInt = 1
 	}
-	for _, tgt := range targets {
-		if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", tgt); e != nil {
-			return e
+	const pageSize = 64
+	lastTarget := ""
+	targets := make([]string, 0, pageSize)
+	querySQL := "SELECT DISTINCT target FROM explicit_links WHERE payload IN (" + ph.String() + ") AND qualifies=1 AND target<>? AND target>? ORDER BY target LIMIT 64"
+	for {
+		targets = targets[:0]
+		pageArgs := append(append([]any(nil), cleanPayloads...), sourceID, lastTarget)
+		rows, err := tx.QueryContext(ctx, querySQL, pageArgs...)
+		if err != nil {
+			return err
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',?,0)", tgt, forgetInt); e != nil {
-			return e
+		for rows.Next() {
+			var tgt string
+			if sErr := rows.Scan(&tgt); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			targets = append(targets, tgt)
 		}
-		if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return rErr
+		}
+		rows.Close()
+		if len(targets) == 0 {
+			break
+		}
+		for _, tgt := range targets {
+			if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", tgt); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',?,0)", tgt, forgetInt); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
  SELECT id,revision,'qualifier_changed' FROM live_assets WHERE id=?
  ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, tgt); e != nil {
-			return e
-		}
-		if _, e := tx.ExecContext(ctx, `UPDATE organization_execution
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, `UPDATE organization_execution
  SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0
  WHERE asset=?`, tgt); e != nil {
-			return e
+				return e
+			}
 		}
+		if len(targets) < pageSize {
+			break
+		}
+		lastTarget = targets[len(targets)-1]
 	}
 	return nil
 }
@@ -1957,6 +2129,16 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 			if err != nil {
 				return contract.PurgeReceipt{}, err
 			}
+			closeCurWork := func() {
+				if newDetailsDoc != nil {
+					_ = newDetailsDoc.Close()
+					newDetailsDoc = nil
+				}
+				if newLinks != nil {
+					_ = newLinks.Close()
+					newLinks = nil
+				}
+			}
 
 			ps := &preStagedRedact{
 				id:              t.ID,
@@ -1976,7 +2158,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 				origContentSrc := storePartSource{store: s, id: t.ID, includeArchived: true, original: true}
 				origFile, origSize, oFileErr := copySourceToBufferedFile(ctx, s.directory, activeBudget, origContentSrc, ChunkBytes)
 				if oFileErr != nil {
-					_ = newDetailsDoc.Close()
+					closeCurWork()
 					return contract.PurgeReceipt{}, oFileErr
 				}
 				var curFile *resourcebudget.File
@@ -1986,7 +2168,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 						curFile, _, cFileErr = copySourceToBufferedFile(ctx, s.directory, activeBudget, curContentSrc, ChunkBytes)
 						if cFileErr != nil {
 							_ = origFile.Close()
-							_ = newDetailsDoc.Close()
+							closeCurWork()
 							return contract.PurgeReceipt{}, cFileErr
 						}
 						break
@@ -2027,7 +2209,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					mAnchor, mErr := matchBufferedFilePattern(ctx, origFile, origSize, openPref, prefLen, openExact, exactLen, openSuff, suffLen)
 					if mErr != nil {
 						closeOrigWork()
-						_ = newDetailsDoc.Close()
+						closeCurWork()
 						return contract.PurgeReceipt{}, mErr
 					}
 					if mAnchor.count == 1 {
@@ -2044,12 +2226,12 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					mBare, bErr := matchBufferedFilePattern(ctx, origFile, origSize, emptyReader, 0, openExact, exactLen, emptyReader, 0)
 					if bErr != nil {
 						closeOrigWork()
-						_ = newDetailsDoc.Close()
+						closeCurWork()
 						return contract.PurgeReceipt{}, bErr
 					}
 					if mBare.count > 0 {
 						closeOrigWork()
-						_ = newDetailsDoc.Close()
+						closeCurWork()
 						return contract.PurgeReceipt{}, errors.New("历史留存原件仍含待抹除敏感串但邻文已变化或存在多处同串歧义，请先执行 scope=\"history\" 清零历史原件（或改用 scope=\"asset\"）后再局部脱敏")
 					}
 				}
@@ -2059,49 +2241,52 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					sort.Slice(origSplices, func(i, j int) bool { return origSplices[i].startRune < origSplices[j].startRune })
 					for i := 1; i < len(origSplices); i++ {
 						if origSplices[i].startRune < origSplices[i-1].endRune {
-							_ = newDetailsDoc.Close()
+							closeCurWork()
 							return contract.PurgeReceipt{}, errors.New("历史原件中待脱敏定位重叠，请先执行 scope=\"history\" 清零历史原件")
 						}
 					}
 					redactedOrigContent := splicedContentSource{base: origContentSrc, splices: origSplices}
 					_, origDetRC, oErr := s.OpenOriginalScope(ctx, t.ID, true, true)
 					if oErr != nil {
-						_ = newDetailsDoc.Close()
+						closeCurWork()
 						return contract.PurgeReceipt{}, oErr
 					}
 					newOrigDetailsDoc, newOrigLinks, wErr := RewriteDetailsStreamForSplices(ctx, s.directory, activeBudget, t.ID, origContentSrc, redactedOrigContent, origDetRC, origSplices, true)
 					_ = origDetRC.Close()
 					if wErr != nil {
-						_ = newDetailsDoc.Close()
+						closeCurWork()
 						return contract.PurgeReceipt{}, wErr
 					}
 					stagedOrig, sErr := s.StageForAsset(ctx, stageKey, t.ID, srcEpoch, redactedOrigContent, streamjson.RawSource{Node: newOrigDetailsDoc.Root()})
 					_ = newOrigDetailsDoc.Close()
 					if sErr != nil {
-						_ = newDetailsDoc.Close()
+						_ = newOrigLinks.Close()
+						closeCurWork()
 						return contract.PurgeReceipt{}, sErr
 					}
 					ps.replaceOriginal = true
 					ps.stagedOriginal = stagedOrig
-					for _, lnk := range newOrigLinks {
-						if lErr := s.StageLink(ctx, stagedOrig, lnk); lErr != nil {
-							_ = newDetailsDoc.Close()
-							return contract.PurgeReceipt{}, lErr
-						}
+					lErr := s.StageLinksStream(ctx, stagedOrig, newOrigLinks)
+					_ = newOrigLinks.Close()
+					if lErr != nil {
+						closeCurWork()
+						return contract.PurgeReceipt{}, lErr
 					}
 				}
 			}
 
 			stagedCur, err := s.StageForAsset(ctx, stageKey, t.ID, srcEpoch, redactedCurContent, streamjson.RawSource{Node: newDetailsDoc.Root()})
 			_ = newDetailsDoc.Close()
+			newDetailsDoc = nil
 			if err != nil {
+				closeCurWork()
 				return contract.PurgeReceipt{}, err
 			}
 			ps.stagedCurrent = stagedCur
-			for _, lnk := range newLinks {
-				if err := s.StageLink(ctx, stagedCur, lnk); err != nil {
-					return contract.PurgeReceipt{}, err
-				}
+			lErr := s.StageLinksStream(ctx, stagedCur, newLinks)
+			closeCurWork()
+			if lErr != nil {
+				return contract.PurgeReceipt{}, lErr
 			}
 			if err := s.prepareLexical(ctx, stagedCur, t.ID); err != nil {
 				return contract.PurgeReceipt{}, err
@@ -2474,49 +2659,64 @@ func cascadeHistoricalOnlyQualifiersTx(ctx context.Context, tx *sql.Tx, sourceID
 	if len(histPayloads) == 0 {
 		return nil
 	}
-	args := make([]any, 0, len(histPayloads)+2)
+	baseArgs := make([]any, 0, len(histPayloads)+3)
 	var ph strings.Builder
 	for i, p := range histPayloads {
 		if i > 0 {
 			ph.WriteByte(',')
 		}
 		ph.WriteByte('?')
-		args = append(args, p)
+		baseArgs = append(baseArgs, p)
 	}
-	args = append(args, sourceID, curPayload)
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT l.target FROM explicit_links l
- WHERE l.payload IN (`+ph.String()+`) AND l.qualifies=1 AND l.target<>?
-   AND NOT EXISTS(SELECT 1 FROM explicit_links cur WHERE cur.payload=? AND cur.qualifies=1 AND cur.target=l.target)`, args...)
-	if err != nil {
-		return err
-	}
-	var oldTargets []string
-	for rows.Next() {
-		var tgt string
-		if sErr := rows.Scan(&tgt); sErr != nil {
+	baseArgs = append(baseArgs, sourceID, curPayload)
+	const pageSize = 64
+	lastTarget := ""
+	oldTargets := make([]string, 0, pageSize)
+	querySQL := `SELECT DISTINCT l.target FROM explicit_links l
+ WHERE l.payload IN (` + ph.String() + `) AND l.qualifies=1 AND l.target<>?
+   AND NOT EXISTS(SELECT 1 FROM explicit_links cur WHERE cur.payload=? AND cur.qualifies=1 AND cur.target=l.target)
+   AND l.target>?
+ ORDER BY l.target LIMIT 64`
+	for {
+		oldTargets = oldTargets[:0]
+		pageArgs := append(append([]any(nil), baseArgs...), lastTarget)
+		rows, err := tx.QueryContext(ctx, querySQL, pageArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var tgt string
+			if sErr := rows.Scan(&tgt); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			oldTargets = append(oldTargets, tgt)
+		}
+		if rErr := rows.Err(); rErr != nil {
 			rows.Close()
-			return sErr
+			return rErr
 		}
-		oldTargets = append(oldTargets, tgt)
-	}
-	if rErr := rows.Err(); rErr != nil {
 		rows.Close()
-		return rErr
-	}
-	rows.Close()
-
-	for _, tgt := range oldTargets {
-		if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", tgt); e != nil {
-			return e
+		if len(oldTargets) == 0 {
+			break
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',1,0)", tgt); e != nil {
-			return e
-		}
-		if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
+		for _, tgt := range oldTargets {
+			if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1", tgt); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',1,0)", tgt); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
  SELECT id,revision,'qualifier_changed' FROM live_assets WHERE id=?
  ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, tgt); e != nil {
-			return e
+				return e
+			}
 		}
+		if len(oldTargets) < pageSize {
+			break
+		}
+		lastTarget = oldTargets[len(oldTargets)-1]
 	}
 	return nil
 }

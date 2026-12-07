@@ -183,7 +183,7 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 以下主流程单与统一代码批次模板遵循[流程执行单](../../.agents/skills/workflow-sheet/SKILL.md)、[§3.1 审查标准](#31-审查标准)与[§3.2 角色分工与推进规则](#32-角色分工与推进规则)，推进与回退均在此单原位落盘状态及依据，严禁跳步、合并勾选或无审查签收放行。
 
 ```text
-当前所在：第 14 步 · B1.3（第 3 轮 · B1.2 R3 已按第 8 步升轨根因解法完成纯流式脱敏/归属前置恢复/键集游标清理、反例实测与组合密封，移交协作搭档第 3 轮独立复核）
+当前所在：第 14 步 · B1.3（第 4 轮 · B1.2 R4 已成批完成显式关系有界流/批事务入库、无 256 KiB 上限 selector 流式重提与恢复三出口归属保留、反例实测与组合密封，移交协作搭档第 4 轮独立复核）
 
 ┌────────► [x] 1. 纳管全量起点资产并划定核心系统四切面全貌审视边界
 │           │     冻结挂起 information-deletion-optimization.md、历史重整单 core-memory-foundation-convergence.md 与仓外
@@ -292,14 +292,14 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 │ │         │     依据：已按第 11 步过审子图原位展开 B1..B4（待 B4.5 完成后回勾本顶层 14.）
 │ │         ▼
 │ │   ┌──► [x] B1.1 摸清批 1 受影响全链路、跨代迁移/死服务前置清退与 worktree 黑白名单边界（禁改坏正常链路）
-│ │   │     │     核清删 migrate.go/forget.go/LegacyDigests/非流式 Server/hostmaterials（拆留 TestHostCheckBatchWaitingCost 并刷新全仓 LocalPrincipalV2）与拆留 D1/D2/D3 单测、contract 存储/控制/维护切片定型、首发 sqlite_format=1 全表与 boundedstore 全包存活 .go/*_test.go searchable_assets 可见性、update 结转关系豁免、o.state<>'retired' AND ==old_source_epoch 纪元结转、原件唯一锚点+裸串零残留门禁、两层剥离保墓碑 backup、无条件 15s 观测窗交付租约〔兼容空 action〕、离线跨派生 backup 与从零 rebuild、8 命令 CLI 及全包 Forget 单测同步清单；依据：R3 在保留 R1/R2 有效清单基础上，按第 8 步升轨结论补齐 R2-1..R2-4 及同类无界查询（tombstoneOperationReceiptsTx/cleanLexicalWorkspaces）全量 8 文件有界化与恢复归属清单（见 collab/threads/20261207-core-alignment-b1-v2/07-owner-sheet-r3.md 第 3 步）
+│ │   │     │     核清删 migrate.go/forget.go/LegacyDigests/非流式 Server/hostmaterials（拆留 TestHostCheckBatchWaitingCost 并刷新全仓 LocalPrincipalV2）与拆留 D1/D2/D3 单测、contract 存储/控制/维护切片定型、首发 sqlite_format=1 全表与 boundedstore 全包存活 .go/*_test.go searchable_assets 可见性、update 结转关系豁免、o.state<>'retired' AND ==old_source_epoch 纪元结转、原件唯一锚点+裸串零残留门禁、两层剥离保墓碑 backup、无条件 15s 观测窗交付租约〔兼容空 action〕、离线跨派生 backup 与从零 rebuild、8 命令 CLI 及全包 Forget 单测同步清单；依据：R4 在保留 R1–R3 有效清单基础上，补齐 R3-1..R3-3 及同类 qualifies 级联分页全量 6 文件清单（links.go 有界 ExplicitLinkStream+StageLinksStream、lifecycle.go 无 256 KiB 上限 selector 流式重提与 qualifies 级联 LIMIT 64 分页、deployment_archive.go 恢复三出口暂存未排空保留 {Archive,Stage} 归属，详见 collab/threads/20261207-core-alignment-b1-v2/10-owner-sheet-r4.md 第 3 步）
 │ │   │     ▼
 │ │   │ ┌► [x] B1.2 严格按清单成批完成批 1 改码、做透反例自纠与最小定向快测
-│ │   │ │   │     一次性删净跨代迁移/非流式死服务并落地首发 sqlite_format=1 全包可见性与控制面；以无控制密钥首连验真、同批 A/B 重放防复活、远端已归档/已擦除下 update 结转关系零阻断、归档资产经 maintain/rebuild 保词法与向量且过交付门禁、先加外部更正暂停退役再 purge(history) 不复活已失效旧组织且不刷改已退役 o.state='retired' 行而正常有效 C/D 即刻过交付核验、邻文漂移下原件仍含裸串 S 拒止防漏清、Go 存储单测断言备份两层剥离无孤儿词法/关系、跨派生离线 backup 反例自纠至零缺口，跑通全仓 go build/test ./... 与 ownward-composition seal/verify；依据：R3 已成批落地零驻留文本 byteSplice+单遍区间定位+原件滚动哈希流式比对、streamjson 任意大小 part=1 详情流式重写、restore.json 前置绑定暂存归属与白名单清理、finishPurge/回执/词法工作区键集分页，跑通受影响整包单测与反例集，ownward-composition verify（e087769a24cc78a665b2e81e10fea7d0d594b068cd656152cdf82863ff9349e1）通过
+│ │   │ │   │     一次性删净跨代迁移/非流式死服务并落地首发 sqlite_format=1 全包可见性与控制面；以无控制密钥首连验真、同批 A/B 重放防复活、远端已归档/已擦除下 update 结转关系零阻断、归档资产经 maintain/rebuild 保词法与向量且过交付门禁、先加外部更正暂停退役再 purge(history) 不复活已失效旧组织且不刷改已退役 o.state='retired' 行而正常有效 C/D 即刻过交付核验、邻文漂移下原件仍含裸串 S 拒止防漏清、Go 存储单测断言备份两层剥离无孤儿词法/关系、跨派生离线 backup 反例自纠至零缺口，跑通全仓 go build/test ./... 与 ownward-composition seal/verify；依据：R4 在保留 R1–R3 有效成果基础上，成批落地 8 KiB 有界落盘 ExplicitLinkStream+64 行批事务 StageLinksStream、无 256 KiB 上限 256 槽环单遍定位与 streamjson.WriteString 流式 selector 重提、qualifies 级联 LIMIT 64 键集分页及恢复三出口暂存未排空保留 {Archive,Stage} 归属，跑通整包单测与 R3/R4 反例集，ownward-composition verify（4e30d04b351d1808c21624fd0a53316c7e7f0c9b536271408a641d13f160d864）通过
 │ │   │ │   ▼
 │ │   │ │  [ ] B1.3 独立复核批 1 源码、契约与反例快测  （协作搭档 · 按审查方交接单 · 打回待重做）  ← 正在做
 │ │   │ │   │     判据：对照第四节总方案与 §1.2/1.3，首发 sqlite_format=1 表列全有消费者无死列、跨代迁移与旧审批遗产 100% 清零、单批编译及备份恢复/从零重建/擦除屏障严密无回归；唯搭档针对同一冻结 SHA-256 显式签通过方可放行（禁同义挑刺与主责方自放行）
-│ │   │ │   │     依据：R1（03-from-codex-b1-r1.md）针对 307882613c... 交回 F1-F7；R2（06-from-codex-b1-r2.md）确认 F1-F7 已闭合并针对 72242cd8fc...（c54b2a89...）交回 R2-1..R2-4 共 4 项有界流式/恢复归属/游标清理问题，连续第 2 次未过，已按左外轨升回第 8 步更换解法
+│ │   │ │   │     依据：R3（09-from-codex-b1-r3.md）针对 1f35c64bed...（45cdecef43...，316 文件 0 差异）确认 R2-1..R2-4 闭合并交回 R3-1（显式关系流有界化）、R3-2（>256 KiB 已接受 selector 流式重提）、R3-3（恢复清理失败保留 {archive,stage} 归属）共 3 项，沿中轨回 B1.1 补齐关联清单
 │ │   │ └───┤  未过（局部代码/快测瑕疵或纯反驳仍须复核；修后重测或附事实交搭档复审至显式通过）
 │ │   ├─────┤  未过（漏查影响面或须改清单外位置；回 B1.1 补清单再重走）
 ├───────────┤  未过（B1.3 同轨连退 2 次未收敛，沿主单第 0 列外轨升第 8 步更换解法，禁降标）

@@ -1665,11 +1665,336 @@ func TestB1R3BoundedStreamingSpanRedactOwnedRestoreAndPaginatedFinishPurge(t *te
 	}
 	var remainingCleaning int
 	if err := sPage.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM purge_operations WHERE state='completed'").Scan(&completedReady)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sPage.view(ctx, func(q queryer) error {
 		return q.QueryRowContext(ctx, "SELECT count(*) FROM purge_operations WHERE state='cleaning'").Scan(&remainingCleaning)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if remainingCleaning != 0 {
 		t.Fatalf("expected 0 cleaning operations after lease release, got %d", remainingCleaning)
+	}
+}
+
+func TestB1R4BoundedExplicitLinkStreamLongSelectorAndPaginatedQualifierCascade(t *testing.T) {
+	// 1. R3-1: 70,000 explicit_relations rewritten and batch-staged into SQLite strictly under a 4 MiB request budget
+	// with zero in-memory []ExplicitLink slice retention and budget.Used() == 0 on close.
+	const linkCount = 70000
+	const relJSON = `{"type":"related_to","target_id":"01a24ef5-c2be-7057-8622-ce7ef6392a7f"}`
+	largeRelDetails := `{"explicit_relations":[` + strings.Repeat(relJSON+",", linkCount-1) + relJSON + `],"source":{"actor":"tester"}}`
+
+	linkBudget, err := resourcebudget.New(4*resourcebudget.MiB, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkCtx, linkCancel := context.WithTimeout(resourcebudget.WithContext(context.Background(), linkBudget), 120*time.Second)
+	defer linkCancel()
+
+	sLinks := retrievalStore(t)
+	stopMaintenance(sLinks)
+	doc, linkStream, err := RewriteDetailsStreamForSplices(
+		linkCtx,
+		sLinks.directory,
+		linkBudget,
+		"item-70k",
+		StringSource("alpha omega"),
+		StringSource("alpha omega"),
+		strings.NewReader(largeRelDetails),
+		nil,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("RewriteDetailsStreamForSplices on 70,000 relations under 4 MiB budget failed: %v", err)
+	}
+	if linkStream.Count() != linkCount {
+		_ = doc.Close()
+		_ = linkStream.Close()
+		t.Fatalf("expected %d streamed links, got %d", linkCount, linkStream.Count())
+	}
+	if linkBudget.Used() > 4*resourcebudget.MiB {
+		_ = doc.Close()
+		_ = linkStream.Close()
+		t.Fatalf("admitted budget exceeded 4 MiB: %d", linkBudget.Used())
+	}
+
+	opStage := operation("stage-70k")
+	staged70k, err := sLinks.StageForAsset(linkCtx, mustOpKeyB1(t, opStage), "item-70k", 0, StringSource("alpha omega"), StringSource(`{"source":{}}`))
+	if err != nil {
+		_ = doc.Close()
+		_ = linkStream.Close()
+		t.Fatal(err)
+	}
+	if err := sLinks.StageLinksStream(linkCtx, staged70k, linkStream); err != nil {
+		_ = doc.Close()
+		_ = linkStream.Close()
+		t.Fatalf("StageLinksStream on 70,000 links failed: %v", err)
+	}
+	if err := doc.Close(); err != nil {
+		_ = linkStream.Close()
+		t.Fatal(err)
+	}
+	if err := linkStream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if used := linkBudget.Used(); used != 0 {
+		t.Fatalf("expected 0 bytes retained in 4 MiB budget after closing doc and linkStream, got %d", used)
+	}
+	var stagedCount int
+	var minOrd, maxOrd int64
+	if err := sLinks.view(context.Background(), func(q queryer) error {
+		return q.QueryRowContext(context.Background(), "SELECT count(*), min(ordinal), max(ordinal) FROM explicit_links WHERE payload=?", staged70k.ID).Scan(&stagedCount, &minOrd, &maxOrd)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stagedCount != linkCount || minOrd != 0 || maxOrd != linkCount-1 {
+		t.Fatalf("unexpected staged explicit_links rows: count=%d min=%d max=%d", stagedCount, minOrd, maxOrd)
+	}
+	_ = sLinks.Abandon(context.Background(), staged70k)
+
+	// 2. R3-1 + R3-2 combined: Store.Purge(span_redact) under 4 MiB request budget on an asset with:
+	//    - retained asset_originals,
+	//    - 2,500 spilled explicit_relations (> 8 KiB buffer -> disk spill on BOTH current and original), AND
+	//    - a >256 KiB (307,200-byte UTF-8) $self qualifies selector appearing TWICE in the body so minimal
+	//      prefix/suffix disambiguation (k > 0) AND rune-offset shift both run without any 256 KiB cap!
+	ctx := context.Background()
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	putRetrievalAsset(t, s, domain.Information{ID: "peer-target", Revision: 1, Content: "peer target body"})
+
+	longExact := strings.Repeat("说a", 102400) // 409,600 bytes (> 256 KiB), 204,800 runes!
+	origBody := "前导 1234 标记 <first>" + longExact + "</first> 分隔 <second>" + longExact + "</second> 尾v1"
+	curBody := "前导 1234 标记 <first>" + longExact + "</first> 分隔 <second>" + longExact + "</second> 尾v2"
+	secondMarker := "<second>"
+	secByteIdx := strings.Index(origBody, secondMarker) + len(secondMarker)
+	secStartRune := int64(utf8.RuneCountInString(origBody[:secByteIdx]))
+	secEndRune := secStartRune + int64(utf8.RuneCountInString(longExact))
+
+	// Direct check: ExtractMinimalSelector and streamMatchPattern handle >256 KiB exact cleanly.
+	checkBudget, err := resourcebudget.New(4*resourcebudget.MiB, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCtx := resourcebudget.WithContext(ctx, checkBudget)
+	extractedSel, err := ExtractMinimalSelector(checkCtx, StringSource(curBody), secStartRune, secEndRune)
+	if err != nil {
+		t.Fatalf("ExtractMinimalSelector failed on >256 KiB selector: %v", err)
+	}
+	if extractedSel.Exact != longExact || extractedSel.Prefix == "" {
+		t.Fatalf("expected disambiguated >256 KiB selector, got exactLen=%d prefix=%q suffix=%q", len(extractedSel.Exact), extractedSel.Prefix, extractedSel.Suffix)
+	}
+	matchedLong, err := streamMatchPattern(checkCtx, StringSource(curBody), extractedSel.Prefix, extractedSel.Exact, extractedSel.Suffix)
+	if err != nil || matchedLong.count != 1 || matchedLong.startRune != secStartRune || matchedLong.endRune != secEndRune {
+		t.Fatalf("streamMatchPattern failed on >256 KiB pattern: got=%+v err=%v", matchedLong, err)
+	}
+	if used := checkBudget.Used(); used != 0 {
+		t.Fatalf("budget leaked after ExtractMinimalSelector/streamMatchPattern: %d", used)
+	}
+
+	const spilledLinks = 2500
+	var detBuilder strings.Builder
+	detBuilder.WriteString(`{"explicit_relations":[`)
+	for i := 0; i < spilledLinks; i++ {
+		if i > 0 {
+			detBuilder.WriteByte(',')
+		}
+		detBuilder.WriteString(`{"type":"related_to","target_id":"peer-target"}`)
+	}
+	detBuilder.WriteString(`,{"type":"qualifies","target_id":"$self","selector":{"exact":`)
+	encExact, _ := json.Marshal(longExact)
+	detBuilder.Write(encExact)
+	detBuilder.WriteString(`,"prefix":"<second>","suffix":"</second>"}}],"source":{"actor":"tester"}}`)
+	fullDetails := detBuilder.String()
+
+	createdAtLong := time.Now().UTC()
+	stageAndPublishWithSpilledLinks := func(opName string, rev, expectedRev uint64, keepOrig bool, bodyText string) {
+		op := operation(opName)
+		st, sErr := s.StageForAsset(ctx, mustOpKeyB1(t, op), "long-sel-doc", 0, StringSource(bodyText), StringSource(fullDetails))
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		ls, sErr := NewExplicitLinkStream(ctx, s.directory, nil)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		for i := int64(0); i < spilledLinks; i++ {
+			if sErr := ls.Append(ctx, ExplicitLink{Ordinal: i, Target: "peer-target", Type: "related_to"}); sErr != nil {
+				_ = ls.Close()
+				t.Fatal(sErr)
+			}
+		}
+		if sErr := ls.Append(ctx, ExplicitLink{
+			Ordinal:   spilledLinks,
+			Target:    "long-sel-doc",
+			Type:      "qualifies",
+			Qualifies: true,
+			StartRune: secStartRune,
+			EndRune:   secEndRune,
+		}); sErr != nil {
+			_ = ls.Close()
+			t.Fatal(sErr)
+		}
+		if sErr := s.StageLinksStream(ctx, st, ls); sErr != nil {
+			_ = ls.Close()
+			t.Fatal(sErr)
+		}
+		_ = ls.Close()
+		if sErr := s.prepareLexical(ctx, st, "long-sel-doc"); sErr != nil {
+			t.Fatal(sErr)
+		}
+		now := time.Now().UTC()
+		if sErr := s.Publish(ctx, receipt(op, AssetWrite{Meta: contract.AssetMeta{ID: "long-sel-doc", Revision: rev}}), []AssetWrite{{
+			Meta:             contract.AssetMeta{ID: "long-sel-doc", Revision: rev, CreatedAt: createdAtLong, UpdatedAt: now, Kind: domain.KindGeneral},
+			Payload:          st,
+			ExpectedRevision: expectedRev,
+			KeepOriginal:     keepOrig,
+		}}); sErr != nil {
+			t.Fatal(sErr)
+		}
+	}
+	stageAndPublishWithSpilledLinks("create-long-sel", 1, 0, false, origBody)
+	stageAndPublishWithSpilledLinks("update-long-sel", 2, 1, true, curBody)
+
+	purgeBudget, err := resourcebudget.New(4*resourcebudget.MiB, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	purgeCtx := resourcebudget.WithContext(ctx, purgeBudget)
+	if _, err := s.Purge(purgeCtx, contract.PurgeRequest{
+		Action: contract.PurgeActionExecute,
+		Scope:  contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "long-sel-doc",
+			ExpectedRevision: 2,
+			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[X]"}},
+		}},
+	}); err != nil {
+		t.Fatalf("Purge(span_redact) failed when surviving relation had 409,600-byte selector + 2,500 spilled links: %v", err)
+	}
+	if used := purgeBudget.Used(); used != 0 {
+		t.Fatalf("expected 0 bytes retained in 4 MiB request budget after Purge, got %d", used)
+	}
+
+	// Verify shifted rune span (-1 rune from "1234" -> "[X]") and preserved 409,600-byte selector on BOTH current and original!
+	wantStartRune := secStartRune - 1
+	wantEndRune := secEndRune - 1
+	var curLinkCount, origLinkCount int
+	var gotStartRune, gotEndRune int64
+	if err := s.view(ctx, func(q queryer) error {
+		var curPay, origPay string
+		if e := q.QueryRowContext(ctx, "SELECT payload FROM assets WHERE id='long-sel-doc'").Scan(&curPay); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT payload FROM asset_originals WHERE asset='long-sel-doc'").Scan(&origPay); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT count(*) FROM explicit_links WHERE payload=?", curPay).Scan(&curLinkCount); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT count(*) FROM explicit_links WHERE payload=?", origPay).Scan(&origLinkCount); e != nil {
+			return e
+		}
+		return q.QueryRowContext(ctx, "SELECT start_rune,end_rune FROM explicit_links WHERE payload=? AND ordinal=?", curPay, spilledLinks).Scan(&gotStartRune, &gotEndRune)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if curLinkCount != spilledLinks+1 || origLinkCount != spilledLinks+1 || gotStartRune != wantStartRune || gotEndRune != wantEndRune {
+		t.Fatalf("unexpected link counts/shifted runes: cur=%d orig=%d start=%d/%d end=%d/%d", curLinkCount, origLinkCount, gotStartRune, wantStartRune, gotEndRune, wantEndRune)
+	}
+	for _, checkOrig := range []bool{false, true} {
+		var detRC io.ReadCloser
+		if checkOrig {
+			_, detRC, err = s.OpenOriginalScope(ctx, "long-sel-doc", true, true)
+		} else {
+			detRC, err = s.OpenDetailsScope(ctx, "long-sel-doc", 3, true)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			Relations []domain.ExplicitRelation `json:"explicit_relations"`
+		}
+		decErr := json.NewDecoder(detRC).Decode(&parsed)
+		_ = detRC.Close()
+		if decErr != nil {
+			t.Fatalf("orig=%v decode rewritten details: %v", checkOrig, decErr)
+		}
+		if len(parsed.Relations) != spilledLinks+1 || parsed.Relations[spilledLinks].Selector == nil || parsed.Relations[spilledLinks].Selector.Exact != longExact {
+			t.Fatalf("orig=%v surviving 409,600-byte selector corrupted: count=%d", checkOrig, len(parsed.Relations))
+		}
+	}
+
+	// 3. Keyset pagination (> 3 x 64 pages = 200 targets) for cascadeOutgoingQualifiersTx and cascadeHistoricalOnlyQualifiersTx!
+	const qualTargets = 200
+	for i := 0; i < qualTargets; i++ {
+		putRetrievalAsset(t, s, domain.Information{ID: "qtgt-" + strconv.Itoa(1000+i), Revision: 1, Content: "qualified target"})
+	}
+	opQ1 := operation("qual-holder-1")
+	stQ1, err := s.StageForAsset(ctx, mustOpKeyB1(t, opQ1), "qual-holder", 0, StringSource("holder v1"), StringSource(`{"source":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qls1, err := NewExplicitLinkStream(ctx, s.directory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < qualTargets; i++ {
+		if err := qls1.Append(ctx, ExplicitLink{Ordinal: int64(i), Target: "qtgt-" + strconv.Itoa(1000+i), Type: "qualifies", Qualifies: true}); err != nil {
+			_ = qls1.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := s.StageLinksStream(ctx, stQ1, qls1); err != nil {
+		_ = qls1.Close()
+		t.Fatal(err)
+	}
+	_ = qls1.Close()
+	if err := s.prepareLexical(ctx, stQ1, "qual-holder"); err != nil {
+		t.Fatal(err)
+	}
+	nowQ := time.Now().UTC()
+	if err := s.Publish(ctx, receipt(opQ1, AssetWrite{Meta: contract.AssetMeta{ID: "qual-holder", Revision: 1}}), []AssetWrite{{
+		Meta:    contract.AssetMeta{ID: "qual-holder", Revision: 1, CreatedAt: nowQ, UpdatedAt: nowQ, Kind: domain.KindGeneral},
+		Payload: stQ1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Curate(remove) exercises cascadeOutgoingQualifiersTx across all 200 targets (> 3 x 64 pages), then restore + update(keep_original=true) + Purge(history) exercises cascadeHistoricalOnlyQualifiersTx!
+	remRes, err := s.Curate(ctx, contract.CurateRequest{Action: contract.CurateActionRemove, Targets: []contract.CurateTarget{{ID: "qual-holder", ExpectedRevision: 1}}})
+	if err != nil || len(remRes.Results) != 1 || remRes.Results[0].ArchiveOp == "" {
+		t.Fatalf("Curate(remove) across 200 paginated qualifies targets failed: res=%+v err=%v", remRes, err)
+	}
+	if _, err := s.Curate(ctx, contract.CurateRequest{Action: contract.CurateActionRestore, Targets: []contract.CurateTarget{{ID: "qual-holder", ExpectedRevision: 1, ExpectedArchiveOp: remRes.Results[0].ArchiveOp}}}); err != nil {
+		t.Fatal(err)
+	}
+	opQ2 := operation("qual-holder-2")
+	stQ2, err := s.StageForAsset(ctx, mustOpKeyB1(t, opQ2), "qual-holder", 0, StringSource("holder v2 no qualifiers"), StringSource(`{"source":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stQ2, "qual-holder"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Publish(ctx, receipt(opQ2, AssetWrite{Meta: contract.AssetMeta{ID: "qual-holder", Revision: 2}}), []AssetWrite{{
+		Meta:             contract.AssetMeta{ID: "qual-holder", Revision: 2, CreatedAt: nowQ, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		Payload:          stQ2,
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionExecute, Scope: contract.PurgeScopeHistory, Targets: []contract.PurgeTarget{{ID: "qual-holder", ExpectedRevision: 2}}}); err != nil {
+		t.Fatalf("Purge(history) across 200 paginated historical-only qualifies targets failed: %v", err)
+	}
+	var bumpedTargets int
+	if err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM source_epochs WHERE id LIKE 'qtgt-%' AND revision = 6").Scan(&bumpedTargets)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if bumpedTargets != qualTargets {
+		t.Fatalf("expected all %d paginated qualifies targets to advance source_epochs == 6, got %d", qualTargets, bumpedTargets)
 	}
 }

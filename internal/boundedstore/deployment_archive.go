@@ -129,6 +129,11 @@ func removeOwnedStage(stageDir, storeID string) error {
 	if err := os.Remove(stageDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if _, err := os.Lstat(stageDir); err == nil {
+		return errors.New("恢复暂存目录仍未排空")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
@@ -413,7 +418,7 @@ func RestoreArchive(ctx context.Context, path, destination string, options Optio
 // RestoreArchiveWithOptions installs a verified sqlite_format=1 backup into a locked
 // empty deployment directory (or resumes an interrupted restore of the same archive),
 // staging strictly inside <data-dir>/.restore-staging-* and returning immediately.
-func RestoreArchiveWithOptions(ctx context.Context, path, destination string, opts RestoreOptions) (contract.ControlState, error) {
+func RestoreArchiveWithOptions(ctx context.Context, path, destination string, opts RestoreOptions) (outState contract.ControlState, retErr error) {
 	var zero contract.ControlState
 	if !filepath.IsAbs(destination) || !filepath.IsAbs(path) {
 		return zero, errors.New("恢复路径必须为绝对路径")
@@ -472,6 +477,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	}
 	var stage string
 	stageCreated := false
+	stageCleanAttempted := false
 	wroteNewStageJournal := false
 	hasExistingJournal := false
 	durableInstallStarted := false
@@ -482,32 +488,51 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 			lock.Close()
 			return
 		}
-		if stageCreated {
-			_ = removeOwnedStage(stage, meta.ID)
+		stageCleaned := !stageCreated
+		var stageCleanErr error
+		if stageCreated && !stageCleanAttempted {
+			stageCleanErr = removeOwnedStage(stage, meta.ID)
+			stageCleaned = stageCleanErr == nil
 		}
-		removeCreatedShell := false
-		if !completed && wroteNewStageJournal {
-			if !durableInstallStarted && !hasExistingJournal {
-				_ = os.Remove(journalPath)
-				removeCreatedShell = true
-			} else {
-				_ = writeDurableJSON(journalPath, restoreJournal{Archive: meta})
+		if !completed {
+			if !stageCleaned {
+				if stageCleanErr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("清理恢复暂存目录未完成，已保留恢复归属记录: %w", stageCleanErr))
+				}
+				lock.Close()
+				return
 			}
-		} else if !completed && !hasExistingJournal {
-			removeCreatedShell = true
+			removeCreatedShell := false
+			if wroteNewStageJournal {
+				if !durableInstallStarted && !hasExistingJournal {
+					if rmErr := os.Remove(journalPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						retErr = errors.Join(retErr, rmErr)
+					} else {
+						removeCreatedShell = true
+					}
+				} else {
+					if jErr := writeDurableJSON(journalPath, restoreJournal{Archive: meta}); jErr != nil {
+						retErr = errors.Join(retErr, jErr)
+					}
+				}
+			} else if !hasExistingJournal {
+				removeCreatedShell = true
+			}
+			lock.Close()
+			if removeCreatedShell {
+				if !hadLock {
+					_ = os.Remove(lockPath)
+				}
+				if !hadAssets {
+					_ = os.Remove(assetsDir)
+				}
+				if !hadDest {
+					_ = os.Remove(destination)
+				}
+			}
+			return
 		}
 		lock.Close()
-		if removeCreatedShell {
-			if !hadLock {
-				_ = os.Remove(lockPath)
-			}
-			if !hadAssets {
-				_ = os.Remove(assetsDir)
-			}
-			if !hadDest {
-				_ = os.Remove(destination)
-			}
-		}
 	}()
 
 	// Re-verify blankness / owned journal under the exclusive directory lock BEFORE creating staging.
@@ -652,7 +677,12 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	if e = writeDurableJSON(filepath.Join(destination, "storage.json"), storagePointer{storageFormat, meta.ID}); e != nil {
 		return zero, e
 	}
-	if e = os.Remove(journalPath); e != nil {
+	if e = removeOwnedStage(stage, meta.ID); e != nil {
+		stageCleanAttempted = true
+		return zero, fmt.Errorf("清理恢复暂存目录未完成，已保留恢复归属记录: %w", e)
+	}
+	stageCreated = false
+	if e = os.Remove(journalPath); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return zero, e
 	}
 	completed = true
