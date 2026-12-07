@@ -1,6 +1,8 @@
 # 回归核心长期记忆底座：产品收敛与架构重整
 
-> 类型：产品定位回归与核心架构重整
+> 类型：产品定位回归与核心架构重整（已完成历史阶段档案 · 现行统一归口见 [core-product-and-architecture-alignment.md](core-product-and-architecture-alignment.md)）
+>
+> **归档与归口声明：** 本文为早期 `develop@e8b5af3 → dd1f0c8` 清退第 3/4 层外围重实现时的阶段性重整记录，已关闭归档，仅供历史溯源审计，**不再承载任何现行产品、存储或运维契约**。文中当时遗留或阶段性引入的旧机制——包括未发布阶段 `v1 → v2` 七切点 `ownward migrate` 状态机、`owner_drafts / ownward export-drafts` 草稿导出守卫、`frozen / retired` 历史归档 `--new-system-id` 分叉、`desktop.json` 与平文件 `control.json` 旧目录寻址、两阶段交互式终端 `ownward forget --approve` 核验码审批、`<= 320` 字节短文本本地向量上限、搜索默认尾随 `pending_organization`、以及 Windows Codex 私有插件/执行器与外围 Python 信息使用编排——均已由 [核心产品与架构全局校准](core-product-and-architecture-alignment.md) 统筹纠偏并清退替代（定型表结构直接作为首发 `sqlite_format = 1`），严禁后续设计、编码或审查将本文旧条款当作有效约束。
 
 ## 一、定位回归、现状症结与重整方向
 
