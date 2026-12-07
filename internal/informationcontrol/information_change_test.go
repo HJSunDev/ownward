@@ -7,7 +7,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 )
 
-func TestInformationBasisReflectsForgetBarrier(t *testing.T) {
+func TestInformationBasisReflectsCurateAndPurgeBarriers(t *testing.T) {
 	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
 	defer p.Close()
@@ -23,19 +23,40 @@ func TestInformationBasisReflectsForgetBarrier(t *testing.T) {
 	if err != nil || checks[0].Status != "unchanged" {
 		t.Fatal(checks, err)
 	}
-	// Pure proposal does NOT invalidate basis yet.
-	if _, err := p.ProposeForget(ctx, contract.ForgetRequest{
-		ID:      "forget-source",
-		Targets: []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}},
+
+	// Curate(quiet) only changes retrieval tier; authoritative basis remains unchanged!
+	if _, err := p.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionQuiet,
+		Targets: []contract.CurateTarget{{ID: created.Information.ID, ExpectedRevision: 1}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	checks, err = p.CheckInformation(ctx, []string{r.Basis})
 	if err != nil || checks[0].Status != "unchanged" {
-		t.Fatalf("pure proposal invalidated basis prematurely: %+v %v", checks, err)
+		t.Fatalf("Curate(quiet) invalidated basis unexpectedly: %+v %v", checks, err)
 	}
-	// Approved forget immediately turns basis status to unavailable with empty SourceID!
-	_ = approveForgetForTest(t, env, p, ctx, "forget-source", []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}})
+
+	// Curate(remove) archives the asset -> active basis is no longer usable as unchanged!
+	remRes, err := p.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: created.Information.ID, ExpectedRevision: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks, err = p.CheckInformation(ctx, []string{r.Basis})
+	if err != nil || checks[0].Status == "unchanged" {
+		t.Fatalf("archived asset basis still reported unchanged: %+v %v", checks, err)
+	}
+
+	// Restore and then Purge(asset) -> basis immediately turns unavailable with empty SourceID!
+	if _, err := p.Curate(ctx, contract.CurateRequest{
+		Action:    contract.CurateActionRestore,
+		ArchiveOp: remRes.ArchiveOp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = executePurgeAssetForTest(t, p, ctx, "purge-source", []contract.PurgeTarget{{ID: created.Information.ID, ExpectedRevision: 1}})
 	checks, err = p.CheckInformation(ctx, []string{r.Basis})
 	if err != nil || checks[0].Status != "unavailable" || checks[0].SourceID != "" {
 		t.Fatal(checks, err)

@@ -43,9 +43,9 @@ func NewStreamingStorage(service contract.StreamingProduct, version, dir string,
 	registerStream[SemanticWorkInput, SemanticWorkOutput](server, service, "ownward_semantic_work", DescSemanticWork, false, false, true)
 	registerStream[SemanticSubmitInput, SemanticSubmitOutput](server, service, "ownward_semantic_submit", DescSemanticSubmit, false, false, true)
 	registerStream[SemanticSubmitBatchInput, SemanticSubmitBatchOutput](server, service, "ownward_semantic_submit_batch", DescSemanticSubmitBatch, false, false, true)
-	registerStream[UpdateInput, UpdateOutput](server, service, "ownward_update", DescUpdate, false, true, false)
-	registerStream[ForgetRequestInput, ForgetReceiptOutput](server, service, "ownward_forget_request", DescForgetRequest, false, false, true)
-	registerStream[ForgetStatusInput, ForgetReceiptOutput](server, service, "ownward_forget_status", DescForgetStatus, true, false, true)
+	registerStream[UpdateInput, UpdateOutput](server, service, "ownward_update", DescUpdate, false, false, false)
+	registerStream[CurateInput, CurateOutput](server, service, "ownward_curate", DescCurate, false, false, false)
+	registerStream[PurgeInput, PurgeOutput](server, service, "ownward_purge", DescPurge, false, true, true)
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
 	s.bridge = rpcstream.HTTP(h, dir, budget, diskBytes)
 	server.AddReceivingMiddleware(s.bridge.Middleware)
@@ -76,7 +76,15 @@ func registerStream[T, O any](server *mcp.Server, service contract.StreamingProd
 		if err = call.Arguments.Validate(ctx, schema); err != nil {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
 		}
-		if !read {
+		isMutating := !read
+		if name == "ownward_purge" {
+			if actNode, hasAct, aErr := call.Arguments.Field("action"); aErr == nil && hasAct && actNode.Kind == '"' {
+				if actStr, sErr := actNode.String(64); sErr == nil && strings.TrimSpace(actStr) == contract.PurgeActionStatus {
+					isMutating = false
+				}
+			}
+		}
+		if isMutating {
 			op, _ := contract.Operation(ctx)
 			metaOp := ""
 			var metaGen uint64

@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
-	"github.com/HJSunDev/ownward/internal/codexplugin"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -174,42 +173,12 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	})
 	defer stopOrganization()
 	proxy := newConnectorServer(binaryVersion, initialize, host.organizationExecutor)
-	host.addMaterialTool(proxy, func(ctx context.Context, refs []string) ([]contract.InformationCheck, error) {
-		active := host.currentSession(session)
-		result, err := active.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_check", Arguments: map[string]any{"bases": refs}})
-		if err != nil && ctx.Err() == nil {
-			if next, rErr := host.reconnectSession(ctx, active); rErr == nil {
-				result, err = next.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_check", Arguments: map[string]any{"bases": refs}})
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-		if result.IsError {
-			return nil, errors.New("来源核对未完成")
-		}
-		var out struct {
-			Results []contract.InformationCheck `json:"results"`
-		}
-		err = decodeTool(result, &out)
-		return out.Results, err
-	})
 	for _, tool := range organizationTools {
 		copyOfTool := *tool
 		proxy.AddTool(&copyOfTool, func(callContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return host.call(callContext, request, host.currentSession(session))
 		})
 	}
-	host.addOrganizationDemand(proxy, func(ctx context.Context, request *mcp.CallToolRequest, name string, args any) (*mcp.CallToolResult, error) {
-		active := host.currentSession(session)
-		res, err := organizationToolCall(ctx, streamScope, active, name, args)
-		if err != nil && ctx.Err() == nil {
-			if next, rErr := host.reconnectSession(ctx, active); rErr == nil {
-				res, err = organizationToolCall(ctx, streamScope, next, name, args)
-			}
-		}
-		return res, err
-	})
 	if err := runConnectorIO(ctx, proxy, streamScope, os.Stdin, os.Stdout, stopOrganization); err != nil {
 		return fmt.Errorf("共享 Ownward stdio 连接器结束: %w", err)
 	}
@@ -220,9 +189,6 @@ func newConnectorServer(version string, result *mcp.InitializeResult, executors 
 	instructions := ""
 	if result != nil {
 		instructions = result.Instructions
-	}
-	if os.Getenv("OWNWARD_INFORMATION_USE_PATHS") == "v1" {
-		instructions += "\n\n" + codexplugin.InformationUseInstructions
 	}
 	return mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 64, Instructions: instructions, Capabilities: organizationProxyCapabilities(result, executors...)})
 }
@@ -663,21 +629,39 @@ func probeSharedMCP(parent context.Context, descriptor *sharedMCPDescriptor) (st
 	return status.ServiceIdentity, nil
 }
 
-func shutdownSharedMCP(parent context.Context, descriptor *sharedMCPDescriptor) error {
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+type shutdownConflictError struct {
+	Message string
+}
+
+func (e *shutdownConflictError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return "物理擦除清理仍在进行中，请等待清理完成后再停止服务"
+}
+
+func shutdownSharedMCPWithControl(parent context.Context, endpoint, controlToken string) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, descriptor.Endpoint+sharedMCPShutdownPath, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+sharedMCPShutdownPath, nil)
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+descriptor.BearerToken)
-	request.Header.Set("X-Ownward-Explicit-Stop", "1")
+	request.Header.Set(controlTokenHeader, controlToken)
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusAccepted {
+	raw, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	msg := strings.TrimSpace(string(raw))
+	if response.StatusCode == http.StatusConflict {
+		return &shutdownConflictError{Message: msg}
+	}
+	if response.StatusCode != http.StatusAccepted && response.StatusCode != http.StatusOK {
+		if msg != "" {
+			return fmt.Errorf("共享 Ownward 安全关闭被拒绝（%s）: %s", response.Status, msg)
+		}
 		return fmt.Errorf("共享 Ownward 安全关闭返回 %s", response.Status)
 	}
 	return nil
@@ -692,78 +676,6 @@ func sharedComposition(parent context.Context, d *sharedMCPDescriptor) (string, 
 		return "", errors.New("服务身份已变化")
 	}
 	return st.CompositionIdentity, nil
-}
-
-func publishSharedMCPDescriptorsFromEnvironment(endpoint, resolvedBearerToken, resolvedControlToken string) (cleanup func(), err error) {
-	servicePath := strings.TrimSpace(os.Getenv(sharedMCPDescriptorEnvironment))
-	controlPath := strings.TrimSpace(os.Getenv(sharedMCPControlDescriptorEnvironment))
-	if servicePath == "" && controlPath == "" {
-		return func() {}, nil
-	}
-	identity := strings.TrimSpace(os.Getenv(sharedMCPIdentityEnvironment))
-	if identity == "" {
-		identity = "sha256:" + strings.Repeat("0", 64)
-	}
-	basePath := servicePath
-	if basePath == "" {
-		basePath = controlPath
-	}
-	dataDir, err := normalizeDataDirectory(filepath.Dir(filepath.Dir(basePath)))
-	if err != nil {
-		return nil, err
-	}
-	dataHash := sha256.Sum256([]byte(dataDir))
-	dataIdentity := "sha256:" + hex.EncodeToString(dataHash[:])
-	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	pid := os.Getpid()
-
-	if servicePath != "" && resolvedBearerToken == "" {
-		return nil, errors.New("共享 Ownward 服务缺少启动令牌")
-	}
-	if controlPath != "" && resolvedControlToken != "" {
-		ctrlDesc := &sharedMCPControlDescriptor{
-			Schema:          "ownward.mcp-control/v1",
-			PID:             pid,
-			Endpoint:        endpoint,
-			ControlToken:    resolvedControlToken,
-			ServiceIdentity: identity,
-			DataIdentity:    dataIdentity,
-			StartedAt:       startedAt,
-		}
-		if err := atomicWriteSharedControlDescriptor(controlPath, ctrlDesc); err != nil {
-			return nil, err
-		}
-	}
-	if servicePath != "" {
-		desc := &sharedMCPDescriptor{
-			Schema:          "ownward.shared-mcp/v1",
-			PID:             pid,
-			Endpoint:        endpoint,
-			BearerToken:     resolvedBearerToken,
-			ServiceIdentity: identity,
-			DataIdentity:    dataIdentity,
-			StartedAt:       startedAt,
-		}
-		if err := atomicWriteSharedMCPDescriptor(servicePath, desc); err != nil {
-			if controlPath != "" && resolvedControlToken != "" {
-				_ = os.Remove(controlPath)
-			}
-			return nil, err
-		}
-	}
-	cleanup = func() {
-		if servicePath != "" {
-			if cur, rErr := readSharedMCPDescriptor(servicePath); rErr == nil && cur.PID == pid && cur.ServiceIdentity == identity {
-				_ = os.Remove(servicePath)
-			}
-		}
-		if controlPath != "" {
-			if cur, rErr := readSharedMCPControlDescriptor(controlPath); rErr == nil && cur.PID == pid && cur.ServiceIdentity == identity {
-				_ = os.Remove(controlPath)
-			}
-		}
-	}
-	return cleanup, nil
 }
 
 func atomicWriteProtectedJSON(path string, prefix string, payload any) error {

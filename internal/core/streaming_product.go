@@ -32,7 +32,15 @@ func streamValue[T any](ctx context.Context, s *StreamingAssets, operation strin
 		return out, e
 	}
 	defer doc.Close()
-	if operation == "ownward_create" || operation == "ownward_create_batch" || operation == "ownward_update" {
+	isWriteOp := operation == "ownward_create" || operation == "ownward_create_batch" || operation == "ownward_update" || operation == "ownward_curate"
+	if operation == "ownward_purge" {
+		if actNode, hasAct, aErr := doc.Root().Field("action"); aErr == nil && hasAct && actNode.Kind == '"' {
+			if actStr, sErr := actNode.String(64); sErr == nil && strings.TrimSpace(actStr) != contract.PurgeActionStatus {
+				isWriteOp = true
+			}
+		}
+	}
+	if isWriteOp {
 		op, ok := contract.Operation(ctx)
 		if !ok {
 			if fieldID, hasID, fErr := extractClientOperationID(doc.Root()); fErr != nil {
@@ -300,6 +308,11 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 	if rebuild {
 		if e := s.rebuildStreaming(ctx); e != nil {
 			return nil, e
+		}
+		if s.Embedder != nil {
+			if e := s.Store.PackAllVectors(ctx); e != nil {
+				return nil, e
+			}
 		}
 	} else {
 		if e := s.DrainShortVectors(ctx); e != nil {

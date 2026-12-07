@@ -18,7 +18,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/adapter/mcpserver"
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/codexplugin"
-	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -153,7 +152,6 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 	defer scope.Close()
 	host := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: api.URL}, system: "fixture"}
 	proxy := newConnectorServer("unit2", upstream.InitializeResult())
-	host.addMaterialTool(proxy, func(context.Context, []string) ([]contract.InformationCheck, error) { return nil, nil })
 	var tools []*mcp.Tool
 	for tool, e := range upstream.Tools(ctx, nil) {
 		check(e)
@@ -180,9 +178,6 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 		})
 	}
 	stop := attach()
-	host.addOrganizationDemand(proxy, func(c context.Context, request *mcp.CallToolRequest, name string, args any) (*mcp.CallToolResult, error) {
-		return organizationToolCall(c, scope, upstream, name, args)
-	})
 	defer func() { stop() }()
 	sr, cw := io.Pipe()
 	cr, sw := io.Pipe()
@@ -214,10 +209,8 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 		}
 	}
 	event := func(kind string) {
-		var out map[string]any
-		call("ownward_host_event", map[string]any{"event": kind, "session_id": "session"}, &out)
-		if (kind == "Stop" || kind == "Interrupt" || kind == "SessionEnd") && len(out) != 0 {
-			t.Fatalf("terminal hook must return the native empty response, got %v", out)
+		if host.organization != nil {
+			host.organization.event("session", kind)
 		}
 	}
 	create := func(content string) string {

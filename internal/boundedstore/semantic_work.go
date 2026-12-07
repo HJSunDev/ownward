@@ -37,7 +37,7 @@ func (s *Store) InitializeGeneration(ctx context.Context, space string) (string,
 			return e
 		}
 		var count int
-		if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM live_assets WHERE deleted=0").Scan(&count); e != nil {
+		if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM searchable_assets").Scan(&count); e != nil {
 			return e
 		}
 		if count != 0 {
@@ -121,7 +121,7 @@ func (s *Store) ReferencesCurrent(ctx context.Context, generation string, refs [
 		}
 		for _, ref := range refs {
 			var revision, curEpoch uint64
-			if e := q.QueryRowContext(ctx, "SELECT a.revision, coalesce((SELECT revision FROM source_epochs WHERE id=a.id), 0) FROM live_assets a WHERE a.id=? AND a.deleted=0", ref.ID).Scan(&revision, &curEpoch); e != nil {
+			if e := q.QueryRowContext(ctx, "SELECT a.revision, coalesce((SELECT revision FROM source_epochs WHERE id=a.id), 0) FROM live_assets a WHERE a.id=?", ref.ID).Scan(&revision, &curEpoch); e != nil {
 				return e
 			}
 			if ref.Revision == 0 || revision != ref.Revision {

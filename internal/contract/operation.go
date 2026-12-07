@@ -9,18 +9,18 @@ import (
 
 // OperationIdentity belongs to the connection, never to information content.
 type OperationIdentity struct {
-	ID            string   `json:"id"`
-	System        string   `json:"system"`
-	Principal     string   `json:"principal"`
-	Generation    uint64   `json:"generation"`
-	Kind          string   `json:"kind"`
-	Digest        string   `json:"digest"`
-	LegacyDigests []string `json:"-"`
+	ID         string `json:"id"`
+	System     string `json:"system"`
+	Principal  string `json:"principal"`
+	Generation uint64 `json:"generation"`
+	Kind       string `json:"kind"`
+	Digest     string `json:"digest"`
 }
 
 type MutationOutcome struct {
-	Asset AssetVersion `json:"asset,omitempty"`
-	Error string       `json:"error,omitempty"`
+	Asset  AssetVersion `json:"asset,omitempty"`
+	Purged bool         `json:"purged,omitempty"`
+	Error  string       `json:"error,omitempty"`
 }
 
 type MutationReceipt struct {

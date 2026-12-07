@@ -204,14 +204,7 @@ func (s *Store) EnsureAssetLexical(ctx context.Context, assetID string, revision
 	}
 	var payloadID string
 	if err := s.view(ctx, func(q queryer) error {
-		var forgotten bool
-		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", assetID).Scan(&forgotten); e != nil {
-			return e
-		}
-		if forgotten {
-			return ErrNotFound
-		}
-		e := q.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND revision=? AND deleted=0", assetID, revision).Scan(&payloadID)
+		e := q.QueryRowContext(ctx, "SELECT payload FROM searchable_assets WHERE id=? AND revision=?", assetID, revision).Scan(&payloadID)
 		if errors.Is(e, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -222,7 +215,7 @@ func (s *Store) EnsureAssetLexical(ctx context.Context, assetID string, revision
 	return s.ensureAssetLexicalExact(ctx, nil, assetID, revision, payloadID)
 }
 
-func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, checkForgetAndAccess bool) error {
+func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, checkPurgeAndAccess bool) error {
 	release, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 512*1024, false)
 	if err != nil {
 		return err
@@ -231,15 +224,15 @@ func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, 
 	var payloadID int64
 	var newlyInsertedPayload bool
 	if err = s.write(ctx, func(tx *sql.Tx) error {
-		if checkForgetAndAccess {
+		if checkPurgeAndAccess {
 			if e := checkAccess(ctx, tx); e != nil {
 				return e
 			}
-			var forgotten bool
-			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", id).Scan(&forgotten); e != nil {
+			var purged bool
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_targets t JOIN purge_operations o ON o.id=t.operation WHERE t.asset=? AND o.scope='asset' AND o.state IN ('cleaning','completed'))", id).Scan(&purged); e != nil {
 				return e
 			}
-			if forgotten {
+			if purged {
 				return ErrNotFound
 			}
 		}
@@ -298,7 +291,7 @@ func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, 
 			return bytes.Compare(a.term[:], b.term[:])
 		})
 		err := s.write(ctx, func(tx *sql.Tx) error {
-			if checkForgetAndAccess {
+			if checkPurgeAndAccess {
 				if e := checkAccess(ctx, tx); e != nil {
 					return e
 				}
@@ -441,15 +434,15 @@ func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, 
 		return err
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
-		if checkForgetAndAccess {
+		if checkPurgeAndAccess {
 			if e := checkAccess(ctx, tx); e != nil {
 				return e
 			}
-			var forgotten bool
-			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", id).Scan(&forgotten); e != nil {
+			var purged bool
+			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_targets t JOIN purge_operations o ON o.id=t.operation WHERE t.asset=? AND o.scope='asset' AND o.state IN ('cleaning','completed'))", id).Scan(&purged); e != nil {
 				return e
 			}
-			if forgotten {
+			if purged {
 				_, _ = tx.ExecContext(ctx, "DELETE FROM postings WHERE payload=?", payloadID)
 				_, _ = tx.ExecContext(ctx, "DELETE FROM lexical_contexts WHERE payload=?", payloadStr)
 				_, _ = tx.ExecContext(ctx, "DELETE FROM lexical_documents WHERE payload=?", payloadStr)
@@ -467,8 +460,9 @@ func (s *Store) pruneOrphanLexicalData(ctx context.Context) error {
 }
 
 func (s *Store) pruneOrphanLexicalDataMode(ctx context.Context, includeRawSkipScan bool) error {
-	const allowedPayloadsSQL = `SELECT payload FROM live_assets WHERE deleted=0
+	const allowedPayloadsSQL = `SELECT payload FROM searchable_assets
 		UNION SELECT payload FROM reclaim_jobs
+		UNION SELECT payload FROM scrub_payloads
 		UNION SELECT id FROM payloads WHERE state IN ('staging','ready')`
 
 	// Identify orphan payload IDs via lexical_payload_ids (+ optional O(#payloads)
@@ -648,17 +642,16 @@ func (s *Store) pruneOrphanLexicalDataMode(ctx context.Context, includeRawSkipSc
 
 func reconcileLexicalStatsTx(ctx context.Context, tx *sql.Tx) error {
 	var missing int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM live_assets a LEFT JOIN lexical_documents d ON d.payload=a.payload WHERE a.deleted=0 AND (d.payload IS NULL OR d.asset<>a.id OR d.length<0)`).Scan(&missing); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM searchable_assets a LEFT JOIN lexical_documents d ON d.payload=a.payload WHERE d.payload IS NULL OR d.asset<>a.id OR d.length<0`).Scan(&missing); err != nil {
 		return err
 	}
 	if missing > 0 {
-		return fmt.Errorf("%w: 仍有 %d 条活动资产词法文档尚未就绪", ErrRebuildBusyRetryable, missing)
+		return fmt.Errorf("%w: 仍有 %d 条可检索资产词法文档尚未就绪", ErrRebuildBusyRetryable, missing)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO lexical_stats(singleton, documents, terms)
 		SELECT 1, count(*), coalesce(sum(d.length), 0)
-		FROM live_assets a
+		FROM searchable_assets a
 		JOIN lexical_documents d ON d.payload = a.payload
-		WHERE a.deleted = 0
 		ON CONFLICT(singleton) DO UPDATE SET
 			documents = excluded.documents,
 			terms = excluded.terms`)
@@ -783,12 +776,40 @@ func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
 }
 
 func (s *Store) LexicalSearch(ctx context.Context, query string, contexts []domain.Context, limit int) ([]Ranked, error) {
-	return s.LexicalSource(ctx, StringSource(query), strings.TrimSpace(query), contexts, limit)
+	return s.LexicalSourceScope(ctx, StringSource(query), strings.TrimSpace(query), contexts, contract.LifecycleActive, limit)
+}
+
+func (s *Store) LexicalSearchScope(ctx context.Context, query string, contexts []domain.Context, scope string, limit int) ([]Ranked, error) {
+	return s.LexicalSourceScope(ctx, StringSource(query), strings.TrimSpace(query), contexts, scope, limit)
 }
 
 // LexicalSource is also used for source-sized semantic candidate queries.
 // Query terms, ordering and scores spill to connection-local SQLite tables.
 func (s *Store) LexicalSource(ctx context.Context, source contract.ContentSource, identity string, contexts []domain.Context, limit int) ([]Ranked, error) {
+	return s.LexicalSourceScope(ctx, source, identity, contexts, contract.LifecycleActive, limit)
+}
+
+func assetJoinFilterForScope(scope string, hasPurgeBarrier bool) (string, string) {
+	switch scope {
+	case contract.LifecycleArchived:
+		if hasPurgeBarrier {
+			return "searchable_assets", "a.lifecycle_state=1"
+		}
+		return "assets", "a.lifecycle_state=1"
+	case "all":
+		if hasPurgeBarrier {
+			return "searchable_assets", "a.lifecycle_state IN (0,1)"
+		}
+		return "assets", "a.lifecycle_state IN (0,1)"
+	default:
+		if hasPurgeBarrier {
+			return "live_assets", "1=1"
+		}
+		return "assets", "a.lifecycle_state=0"
+	}
+}
+
+func (s *Store) LexicalSourceScope(ctx context.Context, source contract.ContentSource, identity string, contexts []domain.Context, scope string, limit int) ([]Ranked, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -799,24 +820,31 @@ func (s *Store) LexicalSource(ctx context.Context, source contract.ContentSource
 		var out []Ranked
 		e := s.WithSnapshot(ctx, func(ctx context.Context) error {
 			var e error
-			out, e = s.LexicalSource(ctx, source, identity, contexts, limit)
+			out, e = s.LexicalSourceScope(ctx, source, identity, contexts, scope, limit)
 			return e
 		})
 		return out, e
 	}
+	if scope == contract.LifecycleArchived || scope == "all" {
+		recordDeliveryAllowArchived(ctx)
+	}
 	var result []Ranked
 	err := s.view(ctx, func(q queryer) error {
-		var hasForgetBarrier bool
-		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state IN ('cleaning','complete') LIMIT 1)").Scan(&hasForgetBarrier); err != nil {
+		var hasPurgeBarrier bool
+		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE scope='asset' AND state IN ('cleaning','completed') LIMIT 1)").Scan(&hasPurgeBarrier); err != nil {
 			return err
 		}
-		assetTable := "assets"
-		if hasForgetBarrier {
-			assetTable = "live_assets"
+		var hasArchived bool
+		if scope != "all" {
+			if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets WHERE lifecycle_state=1 LIMIT 1)").Scan(&hasArchived); err != nil {
+				return err
+			}
 		}
+		useFastRawFreq := !hasPurgeBarrier && (scope == "all" || (scope != contract.LifecycleArchived && !hasArchived))
+		assetTable, assetCond := assetJoinFilterForScope(scope, hasPurgeBarrier)
 		rawFreqQuery := "SELECT count(*) FROM (SELECT 1 FROM postings WHERE term=? LIMIT ?)"
-		freqQuery := "SELECT count(*) FROM (SELECT 1 FROM postings p CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND a.deleted=0 WHERE p.term=? LIMIT ?)"
-		scoreJoinQuery := "SELECT a.id,a.payload,d.length,p.frequency,t.weight FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND a.deleted=0 CROSS JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 ORDER BY a.id"
+		freqQuery := "SELECT count(*) FROM (SELECT 1 FROM postings p CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND " + assetCond + " WHERE p.term=? LIMIT ?)"
+		scoreJoinQuery := "SELECT a.id,a.payload,d.length,p.frequency,t.weight FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND " + assetCond + " CROSS JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 ORDER BY a.id"
 		var count, total int64
 		if err := q.QueryRowContext(ctx, "SELECT documents,terms FROM lexical_stats WHERE singleton=1").Scan(&count, &total); err != nil {
 			return err
@@ -905,9 +933,9 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 					var frequency int64
 					if rawFreq == 0 {
 						frequency = 0
-					} else if !hasForgetBarrier && orphanUpperBound == 0 {
+					} else if useFastRawFreq && orphanUpperBound == 0 {
 						frequency = min(rawFreq, limitFreq)
-					} else if !hasForgetBarrier && rawFreq-orphanUpperBound > maxTermFreq {
+					} else if useFastRawFreq && rawFreq-orphanUpperBound > maxTermFreq {
 						frequency = limitFreq
 					} else {
 						if err = q.QueryRowContext(ctx, freqQuery, td, limitFreq).Scan(&frequency); err != nil {
@@ -934,7 +962,7 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 		id := identity
 		hasIdentityMatch := false
 		if id != "" {
-			err = q.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND deleted=0", id).Scan(&payload)
+			err = q.QueryRowContext(ctx, "SELECT payload FROM "+assetTable+" a WHERE a.id=? AND "+assetCond, id).Scan(&payload)
 			if err == nil {
 				ok, e := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
 				if e != nil {
@@ -1029,7 +1057,7 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 							score     float64
 						}
 						candCap := max(limit*4, 512)
-						candQuery := "SELECT a.id, s.pid, s.dlen, s.score FROM (SELECT p.payload AS pid, i.payload AS ptext, d.length AS dlen, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) AS score FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN lexical_documents d ON d.payload=i.payload WHERE t.weight>=? GROUP BY p.payload) s CROSS JOIN " + assetTable + " a ON a.payload=s.ptext AND a.deleted=0 ORDER BY s.score DESC,a.id LIMIT ?"
+						candQuery := "SELECT a.id, s.pid, s.dlen, s.score FROM (SELECT p.payload AS pid, i.payload AS ptext, d.length AS dlen, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) AS score FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN lexical_documents d ON d.payload=i.payload WHERE t.weight>=? GROUP BY p.payload) s CROSS JOIN " + assetTable + " a ON a.payload=s.ptext AND " + assetCond + " ORDER BY s.score DESC,a.id LIMIT ?"
 						cRows, cErr := q.QueryContext(ctx, candQuery, lengthScale, minEssWeight, candCap+1)
 						if cErr != nil {
 							return cErr
@@ -1099,7 +1127,7 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 			if usedMaxScore {
 				return nil
 			}
-			directScoreQuery := "SELECT a.id, s.score FROM (SELECT p.payload AS pid, i.payload AS ptext, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) AS score FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN lexical_documents d ON d.payload=i.payload WHERE t.weight>0 GROUP BY p.payload HAVING score>0) s CROSS JOIN " + assetTable + " a ON a.payload=s.ptext AND a.deleted=0 ORDER BY s.score DESC,a.id LIMIT ?"
+			directScoreQuery := "SELECT a.id, s.score FROM (SELECT p.payload AS pid, i.payload AS ptext, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) AS score FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN lexical_documents d ON d.payload=i.payload WHERE t.weight>0 GROUP BY p.payload HAVING score>0) s CROSS JOIN " + assetTable + " a ON a.payload=s.ptext AND " + assetCond + " ORDER BY s.score DESC,a.id LIMIT ?"
 			rows, err := q.QueryContext(ctx, directScoreQuery, lengthScale, limit)
 			if err != nil {
 				return err
@@ -1117,7 +1145,7 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 		}
 
 		if activeTerms > 0 && !hasCtxFilter {
-			insertScoreQuery := "INSERT INTO query_scores(id,score) SELECT a.id, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND a.deleted=0 CROSS JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 GROUP BY a.id"
+			insertScoreQuery := "INSERT INTO query_scores(id,score) SELECT a.id, sum(t.weight * (p.frequency * 2.2) / (p.frequency + 0.3 + ? * d.length)) FROM query_terms t CROSS JOIN postings p ON p.term=t.term CROSS JOIN lexical_payload_ids i ON i.id=p.payload CROSS JOIN " + assetTable + " a ON a.payload=i.payload AND " + assetCond + " CROSS JOIN lexical_documents d ON d.payload=a.payload WHERE t.weight>0 GROUP BY a.id"
 			if _, err = q.ExecContext(ctx, insertScoreQuery, lengthScale); err != nil {
 				return err
 			}

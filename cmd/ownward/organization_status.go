@@ -38,7 +38,7 @@ func (o *organizationHost) statusRequest(ctx context.Context, request *mcp.CallT
 func (o *organizationHost) statusScope() string {
 	o.host.mu.Lock()
 	defer o.host.mu.Unlock()
-	return fmt.Sprintf("%s:%s:1", o.host.system, contract.LocalPrincipalV2)
+	return fmt.Sprintf("%s:%s:1", o.host.system, contract.LocalPrincipal)
 }
 
 func (o *organizationHost) executionIdentity(ctx context.Context, id string) (string, error) {

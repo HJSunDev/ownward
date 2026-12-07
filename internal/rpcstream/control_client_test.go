@@ -38,8 +38,8 @@ func TestConnectorControlCannotBypassReferenceOrEnvelopeLimits(t *testing.T) {
 		oversized bool
 	}{
 		{"ownward_create", map[string]any{"content": "source"}, false},
-		{"ownward_forget_request", map[string]any{"id": "op-1"}, false},
-		{"ownward_forget_status", map[string]any{"id": "op-1"}, false},
+		{"ownward_curate", map[string]any{"action": "quiet"}, false},
+		{"ownward_purge", map[string]any{"action": "status", "operation_id": "op-1"}, false},
 		{"ownward_check", map[string]any{inputField: "unknown"}, false},
 		{"ownward_check", map[string]any{"bases": []string{"ref"}}, true},
 	} {

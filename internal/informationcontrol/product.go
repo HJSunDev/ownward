@@ -3,15 +3,17 @@ package informationcontrol
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
-// Product is the shared single-system authorization and forget-cleanup boundary.
+// Product is the shared single-system authorization and purge-cleanup boundary.
 type Product struct {
 	kernel         contract.ProductCapability
 	control        *Control
@@ -27,7 +29,7 @@ type Product struct {
 
 var _ contract.ProductCapability = (*Product)(nil)
 var _ contract.SearchPageCapability = (*Product)(nil)
-var _ contract.ForgetControl = (*Product)(nil)
+var _ contract.LifecycleControl = (*Product)(nil)
 
 func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
 	p := &Product{kernel: kernel, control: control, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
@@ -210,3 +212,82 @@ func (p *Product) ManagementAuthorization(ctx context.Context) (func() error, er
 	_, finish, e := p.control.Begin(ctx, contract.ManagePermission)
 	return finish, e
 }
+
+type purgeCleanupBackend interface {
+	CleanPurge() error
+}
+
+func (p *Product) Curate(ctx context.Context, req contract.CurateRequest) (contract.CurateResult, error) {
+	res, err := authorized(ctx, p.control, contract.MaintainPermission, func(bound context.Context) (contract.CurateResult, error) {
+		return p.kernel.Curate(bound, req)
+	})
+	if err == nil {
+		act := strings.TrimSpace(req.Action)
+		if act == contract.CurateActionRemove || act == contract.CurateActionRestore {
+			p.signal()
+		}
+	}
+	return res, err
+}
+
+func (p *Product) Purge(ctx context.Context, req contract.PurgeRequest) (contract.PurgeReceipt, error) {
+	perm := contract.MaintainPermission
+	if strings.TrimSpace(req.Action) == contract.PurgeActionStatus {
+		perm = contract.ReadPermission
+	}
+	rec, err := authorized(ctx, p.control, perm, func(bound context.Context) (contract.PurgeReceipt, error) {
+		return p.kernel.Purge(bound, req)
+	})
+	if err == nil && perm == contract.MaintainPermission {
+		p.control.NotifyChanged()
+		p.signal()
+	}
+	return rec, err
+}
+
+func (p *Product) signal() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Product) cleanLoop() {
+	defer close(p.done)
+	delay := 250 * time.Millisecond
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-p.wake:
+		}
+		if p.cleanupPaused.Load() {
+			continue
+		}
+		p.workMu.Lock()
+		backend, ok := p.kernel.(purgeCleanupBackend)
+		var err error
+		if ok {
+			err = backend.CleanPurge()
+		}
+		if err == nil {
+			err = p.cleanRelated()
+		}
+		p.workMu.Unlock()
+		if err != nil {
+			timer := time.NewTimer(delay)
+			select {
+			case <-p.stop:
+				timer.Stop()
+				return
+			case <-timer.C:
+				p.signal()
+			}
+			delay = min(delay*2, 5*time.Second)
+		} else {
+			delay = 250 * time.Millisecond
+		}
+	}
+}
+
+func (p *Product) Close() { p.closeOnce.Do(func() { close(p.stop); <-p.done }) }

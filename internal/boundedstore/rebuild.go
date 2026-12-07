@@ -291,7 +291,7 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 		var valid bool
 		e := tx.QueryRowContext(ctx, `SELECT g.seq,g.space,EXISTS(
  SELECT 1 FROM organizations o
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE o.id=? AND o.gen_id=g.seq AND o.asset=? AND o.revision=? AND o.state='ready'
 ) FROM generations g WHERE g.id=? AND g.state='building'`, orgID, v.Asset, v.Revision, v.Generation).Scan(&genSeq, &genSpace, &valid)
 		if errors.Is(e, sql.ErrNoRows) || !valid {
@@ -346,7 +346,7 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 			}
 		}
 		if !header.HasSemanticResult() {
-			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO semantic_jobs VALUES(?,?,'rebuild')", v.Asset, v.Revision); e != nil {
+			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO semantic_jobs(asset,revision,reason) SELECT id,revision,'rebuild' FROM live_assets WHERE id=? AND revision=?", v.Asset, v.Revision); e != nil {
 				return e
 			}
 		}
@@ -401,13 +401,13 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 		return out, err
 	}
 
-	// 1) Single-pass ordered scan over live_assets (each live asset ID visited once).
+	// 1) Single-pass ordered scan over searchable_assets (active + archived).
 	cursor := ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		page, err := s.ScanAssets(ctx, cursor, 64*1024)
+		page, err := s.ScanSearchableAssets(ctx, cursor, 64*1024)
 		if err != nil {
 			return out, err
 		}
@@ -429,9 +429,6 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 				} else if candRev != m.Revision {
 					need = true
 				}
-				// Compare against oldGen's current valid organization to catch concurrent
-				// same-revision semantic publications without false-flagging embedding_space
-				// or per-generation expected-parent changes.
 				if !need && oldGenSeq > 0 {
 					var oldOrgID int64
 					var oldSnapshot, oldStatus, oldWorkID string
@@ -441,7 +438,7 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
  FROM organizations
  WHERE gen_id=? AND asset=? AND state='active'`, oldGenSeq, m.ID).Scan(&oldOrgID, &oldRev, &oldSnapshot, &oldStatus, &oldWorkID, &oldSeq)
 					if oErr == nil && oldRev == m.Revision {
-						oldValid, vErr := organizationInputsCurrent(ctx, q, oldOrgID)
+						oldValid, vErr := organizationInputsCurrentScope(ctx, q, oldOrgID, true)
 						if vErr == nil && oldValid && (oldSeq > candSeq || oldSnapshot != candSnapshot || oldStatus != candStatus || oldWorkID != candWorkID) {
 							need = true
 						}
@@ -449,9 +446,8 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 						return oErr
 					}
 				}
-				// Verify transitive dependency validity of candidate organization.
 				if !need {
-					candValid, vErr := organizationInputsCurrent(ctx, q, candOrgID)
+					candValid, vErr := organizationInputsCurrentScope(ctx, q, candOrgID, true)
 					if vErr != nil {
 						return vErr
 					}
@@ -492,7 +488,7 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 		}
 		var batch []string
 		err := s.view(ctx, func(q queryer) error {
-			rows, e := q.QueryContext(ctx, `SELECT o.asset FROM organizations o LEFT JOIN live_assets a ON a.id=o.asset AND a.deleted=0 WHERE o.gen_id=? AND o.state='active' AND a.id IS NULL AND o.asset>? ORDER BY o.asset LIMIT ?`, candGenSeq, candCursor, RebuildDeltaBatchRemovals)
+			rows, e := q.QueryContext(ctx, `SELECT o.asset FROM organizations o LEFT JOIN searchable_assets a ON a.id=o.asset WHERE o.gen_id=? AND o.state='active' AND a.id IS NULL AND o.asset>? ORDER BY o.asset LIMIT ?`, candGenSeq, candCursor, RebuildDeltaBatchRemovals)
 			if e != nil {
 				return e
 			}
@@ -530,12 +526,12 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 func (s *Store) FinishRebuild(ctx context.Context, id string, before RetrievalStamp) error {
 	cursor := ""
 	for {
-		page, e := s.ScanAssets(ctx, cursor, 4096)
+		page, e := s.ScanSearchableAssets(ctx, cursor, 4096)
 		if e != nil {
 			return e
 		}
 		for _, m := range page.Items {
-			if _, e = s.CurrentOrganization(ctx, id, m.ID); e != nil {
+			if _, e = s.CurrentOrganizationScope(ctx, id, m.ID, true); e != nil {
 				return e
 			}
 		}
@@ -595,12 +591,12 @@ func (s *Store) FinishRebuild(ctx context.Context, id string, before RetrievalSt
 func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before RetrievalStamp, beforeDeletion uint64) error {
 	cursor := ""
 	for {
-		page, e := s.ScanAssets(ctx, cursor, 64*1024)
+		page, e := s.ScanSearchableAssets(ctx, cursor, 64*1024)
 		if e != nil {
 			return e
 		}
 		for _, m := range page.Items {
-			if _, e = s.CurrentOrganization(ctx, candGen, m.ID); e != nil {
+			if _, e = s.CurrentOrganizationScope(ctx, candGen, m.ID, true); e != nil {
 				return fmt.Errorf("候选世代资产 %s 依赖校验未通过: %w", m.ID, e)
 			}
 		}
@@ -623,7 +619,7 @@ func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before
 				return dsErr
 			}
 			var nowDeletion uint64
-			if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT deletion_epoch FROM access_header WHERE singleton=1),0)").Scan(&nowDeletion); e != nil {
+			if e := tx.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&nowDeletion); e != nil {
 				return e
 			}
 			if now != before || nowDeletion != beforeDeletion {
@@ -638,18 +634,18 @@ func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before
 				return errors.New("候选世代不可发布")
 			}
 			var missingOrStale int
-			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM live_assets a LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active' WHERE a.deleted=0 AND (o.id IS NULL OR o.revision<>a.revision)`, candGenSeq).Scan(&missingOrStale); e != nil {
+			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM searchable_assets a LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active' WHERE o.id IS NULL OR o.revision<>a.revision`, candGenSeq).Scan(&missingOrStale); e != nil {
 				return e
 			}
 			if missingOrStale > 0 {
-				return fmt.Errorf("候选世代缺少或过期 %d 条活动资产", missingOrStale)
+				return fmt.Errorf("候选世代缺少或过期 %d 条可检索资产", missingOrStale)
 			}
 			var orphanCand int
-			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM organizations o LEFT JOIN live_assets a ON a.id=o.asset AND a.deleted=0 WHERE o.gen_id=? AND o.state='active' AND a.id IS NULL`, candGenSeq).Scan(&orphanCand); e != nil {
+			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM organizations o LEFT JOIN searchable_assets a ON a.id=o.asset WHERE o.gen_id=? AND o.state='active' AND a.id IS NULL`, candGenSeq).Scan(&orphanCand); e != nil {
 				return e
 			}
 			if orphanCand > 0 {
-				return fmt.Errorf("候选世代残留 %d 条非活动资产", orphanCand)
+				return fmt.Errorf("候选世代残留 %d 条已擦除资产", orphanCand)
 			}
 			if before.Generation != "" {
 				if _, e := tx.ExecContext(ctx, "UPDATE generations SET state='retired' WHERE id=?", before.Generation); e != nil {
@@ -662,7 +658,7 @@ func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before
 					return e
 				}
 			} else {
-				if _, e := tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1)", candGen); e != nil {
+				if _, e := tx.ExecContext(ctx, "INSERT INTO derived_state VALUES(1,?,1) ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation,epoch=epoch+1", candGen); e != nil {
 					return e
 				}
 			}
@@ -672,7 +668,16 @@ func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before
 			if e := reconcileLexicalStatsTx(ctx, tx); e != nil {
 				return e
 			}
-			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO semantic_jobs(asset,revision,reason) SELECT asset,revision,'restored' FROM organizations WHERE gen_id=? AND state='active' AND status='pending'", candGenSeq); e != nil {
+			// Strictly JOIN live_assets so archived assets are NEVER queued into semantic_jobs (§4.3.2 #2).
+			if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO semantic_jobs(asset,revision,reason)
+ SELECT o.asset,o.revision,'restored'
+ FROM organizations o
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
+ WHERE o.gen_id=? AND o.state='active' AND o.status='pending'`, candGenSeq); e != nil {
+				return e
+			}
+			// Reset budget counters on generation switch (§4.1.2 #1).
+			if _, e := tx.ExecContext(ctx, `UPDATE organization_execution SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0`); e != nil {
 				return e
 			}
 			if _, e := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES('derived_state_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", DerivedStatePopulated); e != nil {

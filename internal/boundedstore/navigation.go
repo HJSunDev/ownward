@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/derived"
 )
 
 const (
@@ -57,15 +57,18 @@ func unpackNav3Payload(buf []byte) (generation string, assetEpoch, derivedEpoch 
 
 type adjacencyPosition struct {
 	Direction int
+	Peer      string `json:"Peer,omitempty"`
 	Sequence  int64
 	Ordinal   int
 }
+
 type navigationPosition struct {
 	ID    string
 	Depth int
 	Via   string
 	After adjacencyPosition
 }
+
 type navigationState struct {
 	Queue []navigationPosition
 	Types []string
@@ -77,32 +80,124 @@ type navigationState struct {
 var ErrNavigationExpired = errors.New("导航接续已失效，请从原资产重新导航")
 
 type rawAdjacentRow struct {
-	owner    string
-	lSrc     string
-	lDst     string
-	lType    string
-	orgID    int64
-	grounded bool
-	data     []byte
-	next     adjacencyPosition
+	authoritative bool
+	owner         string
+	lSrc          string
+	lDst          string
+	lType         string
+	orgID         int64
+	grounded      bool
+	data          []byte
+	next          adjacencyPosition
 }
 
 func queryAdjacentBatch(ctx context.Context, q queryer, genSeq int64, id string, after adjacencyPosition, batchLimit int, dst []rawAdjacentRow) ([]rawAdjacentRow, error) {
 	dst = dst[:0]
+	// Direction 0: Authoritative outgoing explicit_links from id (both endpoints in live_assets).
+	if after.Direction <= 0 {
+		minOrd := -1
+		if after.Direction == 0 {
+			minOrd = after.Ordinal
+		}
+		rows, err := q.QueryContext(ctx, `SELECT el.target, el.rel_type, el.ordinal
+ FROM live_assets src
+ JOIN explicit_links el ON el.payload=src.payload
+ JOIN live_assets dst ON dst.id=el.target
+ WHERE src.id=? AND el.target<>? AND el.ordinal>?
+ ORDER BY el.ordinal LIMIT ?`, id, id, minOrd, batchLimit-len(dst))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r rawAdjacentRow
+			r.authoritative = true
+			r.owner = id
+			r.lSrc = id
+			if sErr := rows.Scan(&r.lDst, &r.lType, &r.next.Ordinal); sErr != nil {
+				rows.Close()
+				return nil, sErr
+			}
+			r.next.Direction = 0
+			dst = append(dst, r)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return nil, rErr
+		}
+		rows.Close()
+		if len(dst) >= batchLimit {
+			return dst, nil
+		}
+	}
+
+	// Direction 1: Authoritative incoming explicit_links to id (both endpoints in live_assets).
+	if after.Direction <= 1 {
+		minPeer := ""
+		minOrd := -1
+		if after.Direction == 1 {
+			minPeer = after.Peer
+			minOrd = after.Ordinal
+		}
+		rows, err := q.QueryContext(ctx, `SELECT src.id, el.rel_type, el.ordinal
+ FROM explicit_links el
+ JOIN live_assets src ON src.payload=el.payload
+ JOIN live_assets dst ON dst.id=el.target
+ WHERE el.target=? AND src.id<>? AND (src.id>? OR (src.id=? AND el.ordinal>?))
+ ORDER BY src.id, el.ordinal LIMIT ?`, id, id, minPeer, minPeer, minOrd, batchLimit-len(dst))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r rawAdjacentRow
+			r.authoritative = true
+			r.lDst = id
+			if sErr := rows.Scan(&r.lSrc, &r.lType, &r.next.Ordinal); sErr != nil {
+				rows.Close()
+				return nil, sErr
+			}
+			r.owner = r.lSrc
+			r.next.Direction = 1
+			r.next.Peer = r.lSrc
+			dst = append(dst, r)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return nil, rErr
+		}
+		rows.Close()
+		if len(dst) >= batchLimit {
+			return dst, nil
+		}
+	}
+
 	if genSeq <= 0 {
 		return dst, nil
 	}
+
+	// Directions 2, 3, 4: Derived semantic graph_links (excluding ungrounded duplicates of authoritative explicit_links).
+	afterDir := after.Direction
+	afterSeq := after.Sequence
+	afterOrd := after.Ordinal
+	if afterDir < 2 {
+		afterDir = 1
+		afterSeq = -1
+		afterOrd = -1
+	}
 	rows, err := q.QueryContext(ctx, `SELECT o.asset,o.id,l.source,l.target,l.type,l.grounded,l.data,l.direction,o.pub_seq,l.ordinal FROM (
- SELECT organization,ordinal,source,target,type,grounded,data,0 AS direction FROM graph_links WHERE source=? AND grounded=0
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,1 FROM graph_links WHERE target=? AND grounded=0
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE source=? AND grounded=1
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE target=? AND grounded=1 AND source<>?
+ SELECT organization,ordinal,source,target,type,grounded,data,2 AS direction FROM graph_links gl
+  WHERE source=? AND grounded=0
+    AND NOT EXISTS(SELECT 1 FROM live_assets sa JOIN explicit_links el ON el.payload=sa.payload WHERE sa.id=gl.source AND el.target=gl.target AND el.rel_type=gl.type)
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,3 FROM graph_links gl
+  WHERE target=? AND grounded=0
+    AND NOT EXISTS(SELECT 1 FROM live_assets sa JOIN explicit_links el ON el.payload=sa.payload WHERE sa.id=gl.source AND el.target=gl.target AND el.rel_type=gl.type)
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,4 FROM graph_links WHERE source=? AND grounded=1
+ UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,4 FROM graph_links WHERE target=? AND grounded=1 AND source<>?
  ) l
  CROSS JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
- CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE l.direction>? OR (l.direction=? AND (o.pub_seq>? OR (o.pub_seq=? AND l.ordinal>?)))
  ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT ?`,
-		id, id, id, id, id, genSeq, after.Direction, after.Direction, after.Sequence, after.Sequence, after.Ordinal, batchLimit)
+		id, id, id, id, id, genSeq, afterDir, afterDir, afterSeq, afterSeq, afterOrd, batchLimit-len(dst))
 	if err != nil {
 		return nil, err
 	}
@@ -122,8 +217,8 @@ func queryAdjacentBatch(ctx context.Context, q queryer, genSeq int64, id string,
 	return dst, nil
 }
 
-// NavigatePage uses the same bounded DFS and edge budget as the original
-// navigation. Continuations retain positions, not graph contents or open reads.
+// NavigatePage merges authoritative explicit_links on live_assets with active
+// derived graph_links, remaining operational even when derived_state is empty.
 func (s *Store) NavigatePage(ctx context.Context, generation string, start, types []string, depth, limit int) (NavigationPage, error) {
 	page := NavigationPage{}
 	if limit <= 0 {
@@ -145,8 +240,10 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 			return err
 		}
 		var genSeq int64 = -1
-		if err = q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+		if generation != "" {
+			if err = q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		}
 		if len(start) == 1 && strings.HasPrefix(start[0], "nav3:") {
 			rawToken := strings.TrimPrefix(start[0], "nav3:")
@@ -183,18 +280,6 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 				return errors.New("导航接续无效")
 			}
 			if json.Unmarshal(inflated, &state) != nil || state.Depth < 1 || state.Depth > 5 || len(state.Queue) > 105 {
-				return errors.New("导航接续无效")
-			}
-		} else if len(start) == 1 && strings.HasPrefix(start[0], "nav2:") {
-			var data []byte
-			err = q.QueryRowContext(ctx, "SELECT state FROM navigation_cursors WHERE id=? AND principal=? AND generation=? AND asset_epoch=? AND derived_epoch=? AND expires>?", strings.TrimPrefix(start[0], "nav2:"), contract.AuthenticationDigest(ctx), generation, assetEpoch, derivedEpoch, time.Now().Unix()).Scan(&data)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNavigationExpired
-			}
-			if err != nil {
-				return err
-			}
-			if json.Unmarshal(data, &state) != nil || state.Depth < 1 || state.Depth > 5 || len(state.Queue) > 105 {
 				return errors.New("导航接续无效")
 			}
 		} else {
@@ -241,9 +326,30 @@ func (s *Store) NavigatePage(ctx context.Context, generation string, start, type
 			}
 			rawRow := adjBatch[adjIdx]
 			adjIdx++
-			edge, valid, e := graphEdge(ctx, q, genSeq, rawRow.owner, rawRow.orgID, rawRow.lSrc, rawRow.lDst, rawRow.lType, rawRow.grounded, rawRow.data)
-			if e != nil {
-				return e
+			var edge Edge
+			var valid bool
+			if rawRow.authoritative {
+				if e := recordDeliveryAssetQueryer(ctx, q, rawRow.lSrc); e != nil {
+					return e
+				}
+				if e := recordDeliveryAssetQueryer(ctx, q, rawRow.lDst); e != nil {
+					return e
+				}
+				edge = Edge{
+					Edge: derived.Edge{
+						SourceID:   rawRow.lSrc,
+						TargetID:   rawRow.lDst,
+						Type:       rawRow.lType,
+						Confidence: 1,
+					},
+				}
+				valid = true
+			} else {
+				var e error
+				edge, valid, e = graphEdge(ctx, q, genSeq, rawRow.owner, rawRow.orgID, rawRow.lSrc, rawRow.lDst, rawRow.lType, rawRow.grounded, rawRow.data)
+				if e != nil {
+					return e
+				}
 			}
 			pos.After = rawRow.next
 			adjAfter = rawRow.next

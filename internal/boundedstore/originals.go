@@ -35,29 +35,49 @@ func ensureOutsideReadSnapshot(ctx context.Context) error {
 
 // OriginalRevision discovers retained source evidence without opening either payload.
 func (s *Store) OriginalRevision(ctx context.Context, id string) (uint64, error) {
+	return s.OriginalRevisionScope(ctx, id, false)
+}
+
+func (s *Store) OriginalRevisionScope(ctx context.Context, id string, includeArchived bool) (uint64, error) {
+	viewName := "live_assets"
+	if includeArchived {
+		viewName = "searchable_assets"
+	}
 	var revision uint64
 	err := s.view(ctx, func(q queryer) error {
 		if e := checkAccess(ctx, q); e != nil {
 			return e
 		}
-		e := q.QueryRowContext(ctx, `SELECT COALESCE(o.revision,0) FROM live_assets a
- LEFT JOIN asset_originals o ON o.asset=a.id WHERE a.id=?`, id).Scan(&revision)
+		var lifecycleInt int
+		e := q.QueryRowContext(ctx, `SELECT COALESCE(o.revision,0), a.lifecycle_state FROM `+viewName+` a
+ LEFT JOIN asset_originals o ON o.asset=a.id WHERE a.id=?`, id).Scan(&revision, &lifecycleInt)
 		if errors.Is(e, sql.ErrNoRows) {
 			return ErrNotFound
+		}
+		if e == nil && includeArchived && lifecycleInt == 1 {
+			recordDeliveryAllowArchived(ctx)
 		}
 		return e
 	})
 	return revision, err
 }
 
-// OpenOriginal streams separately retained source evidence under live-asset visibility and forget barriers.
+// OpenOriginal streams separately retained source evidence under live-asset visibility and purge barriers.
 func (s *Store) OpenOriginal(ctx context.Context, id string, details bool) (uint64, io.ReadCloser, error) {
+	return s.OpenOriginalScope(ctx, id, details, false)
+}
+
+func (s *Store) OpenOriginalScope(ctx context.Context, id string, details, includeArchived bool) (uint64, io.ReadCloser, error) {
 	if err := ensureOutsideReadSnapshot(ctx); err != nil {
 		return 0, nil, err
 	}
 	part := 0
 	if details {
 		part = 1
+	}
+	viewName := "live_assets"
+	if includeArchived {
+		viewName = "searchable_assets"
 	}
 	var revision uint64
 	var payload string
@@ -70,13 +90,14 @@ func (s *Store) OpenOriginal(ctx context.Context, id string, details bool) (uint
 		var rev uint64
 		var p, dig string
 		var expB int64
-		e := q.QueryRowContext(ctx, `SELECT o.revision, o.payload,
+		var lifecycleInt int
+		e := q.QueryRowContext(ctx, `SELECT o.revision, o.payload, a.lifecycle_state,
  CASE WHEN ?=0 THEN p.content_bytes ELSE p.details_bytes END,
  CASE WHEN ?=0 THEN p.digest ELSE '' END
  FROM asset_originals o
- JOIN live_assets a ON a.id=o.asset
+ JOIN `+viewName+` a ON a.id=o.asset
  JOIN payloads p ON p.id=o.payload
- WHERE o.asset=?`, part, part, id).Scan(&rev, &p, &expB, &dig)
+ WHERE o.asset=?`, part, part, id).Scan(&rev, &p, &lifecycleInt, &expB, &dig)
 		if errors.Is(e, sql.ErrNoRows) {
 			return "", ErrNotFound
 		}
@@ -85,6 +106,12 @@ func (s *Store) OpenOriginal(ctx context.Context, id string, details bool) (uint
 		}
 		if revision != 0 && (rev != revision || p != payload) {
 			return "", ErrOriginalChanged
+		}
+		if includeArchived && lifecycleInt == 1 {
+			recordDeliveryAllowArchived(ctx)
+		}
+		if e := recordDeliveryAssetQueryer(ctx, q, id); e != nil {
+			return "", e
 		}
 		revision, payload = rev, p
 		expectedBytes = expB
@@ -187,22 +214,4 @@ func (r *originalPartReader) Close() error {
 		r.release = nil
 	}
 	return nil
-}
-
-func (s *Store) forgetOriginals(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var id, payload string
-	err := tx.QueryRowContext(ctx, `SELECT o.asset,o.payload FROM forget_operations f
- JOIN forget_targets t ON t.operation=f.id JOIN asset_originals o ON o.asset=t.asset
- WHERE f.state='cleaning' LIMIT 1`).Scan(&id, &payload)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM asset_originals WHERE asset=?", id); err != nil {
-		return false, err
-	}
-	_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO reclaim_jobs VALUES(?,'forgotten_original')", payload)
-	return true, err
 }

@@ -44,9 +44,6 @@ const (
 type Request struct {
 	DataDir             string
 	RestoreBackup       string
-	RestoreNewSystemID  bool
-	RestoreDropDrafts   bool
-	RestoreDraftExport  string
 	AllowDerivedRebuild bool
 	ProductSemantics    ProductSemantics
 	OrganizedProvider   contract.SemanticCapability

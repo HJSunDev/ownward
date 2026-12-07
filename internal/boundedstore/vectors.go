@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/viterin/vek/vek32"
@@ -89,7 +90,7 @@ func (s *Store) boundDelta(ctx context.Context) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM vector_delta WHERE NOT EXISTS(
  SELECT 1 FROM organizations o
  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired'
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE o.id=vector_delta.organization AND o.state='active'
 )`)
 		return err
@@ -149,11 +150,15 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 	defer release()
 	var members []vectorMember
 	var runEpoch int64
+	var startDelEpoch uint64
 	var old int64
 	snapDeplete := s.vecDepleteSeq.Load()
 	depletionClean := s.isSpaceDepletionCleanAt(space, snapDeplete)
 	err = s.view(ctx, func(q queryer) error {
 		if e := q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&runEpoch); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&startDelEpoch); e != nil {
 			return e
 		}
 		var count int
@@ -180,7 +185,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
   SELECT count(*) FROM vector_members m
   JOIN organizations o ON o.id=m.organization AND o.state='active'
   JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
-  JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+  JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
   WHERE m.block=b.id
  ) AS live
  FROM vector_blocks b WHERE b.space=? AND b.state='active'
@@ -198,7 +203,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
   SELECT count(*) FROM vector_members m
   JOIN organizations o ON o.id=m.organization AND o.state='active'
   JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
-  JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+  JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
   WHERE m.block=b.id
  ) FROM vector_blocks b WHERE id=?`, space, old).Scan(&total, &live); err != nil {
 					return err
@@ -213,7 +218,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
  FROM vectors v
  JOIN organizations o ON o.id=v.organization AND o.state='active'
  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE v.organization IN (
   SELECT organization FROM vector_members WHERE block=?
   UNION SELECT organization FROM vector_delta WHERE space=?
@@ -248,7 +253,7 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 				if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_members m
  JOIN organizations o ON o.id=m.organization AND o.state='active'
  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE m.block=?`, space, old).Scan(&live); e != nil {
 					return e
 				}
@@ -349,21 +354,25 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		}
 	}
 	err = s.write(ctx, func(tx *sql.Tx) error {
-		// 构块期间的遗忘或成员替换不能被迟到的筛选页重新带回。
+		// 构块期间的擦除或成员替换不能被迟到的筛选页重新带回。
 		var currentEpoch int64
+		var currentDelEpoch uint64
 		var currentMembers int
 		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&currentEpoch); e != nil {
+			return e
+		}
+		if e := tx.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&currentDelEpoch); e != nil {
 			return e
 		}
 		if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vector_members m
  JOIN vectors v ON v.organization=m.organization
  JOIN organizations o ON o.id=m.organization AND o.state='active'
  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE m.block=?`, space, id).Scan(&currentMembers); e != nil {
 			return e
 		}
-		if currentEpoch != runEpoch || currentMembers != len(members) {
+		if currentEpoch != runEpoch || currentDelEpoch != startDelEpoch || currentMembers != len(members) {
 			return errors.New("构块期间资料已变化，未发布旧筛选数据")
 		}
 		if old != 0 {
@@ -397,6 +406,10 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 }
 
 func (s *Store) VectorSearch(ctx context.Context, generation, space string, query []float32, contexts []domain.Context, limit int) ([]Ranked, VectorStats, error) {
+	return s.VectorSearchScope(ctx, generation, space, query, contexts, contract.LifecycleActive, limit)
+}
+
+func (s *Store) VectorSearchScope(ctx context.Context, generation, space string, query []float32, contexts []domain.Context, scope string, limit int) ([]Ranked, VectorStats, error) {
 	stats := VectorStats{}
 	if limit <= 0 {
 		limit = 10
@@ -456,6 +469,16 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 	}); cErr != nil {
 		return nil, stats, cErr
 	}
+	allowArchived := scope == contract.LifecycleArchived || scope == "all"
+	if allowArchived {
+		recordDeliveryAllowArchived(ctx)
+	}
+	scopeCond := "a.lifecycle_state=0"
+	if scope == contract.LifecycleArchived {
+		scopeCond = "a.lifecycle_state=1"
+	} else if scope == "all" {
+		scopeCond = "a.lifecycle_state IN (0,1)"
+	}
 	err = s.view(ctx, func(q queryer) error {
 		var genSeq int64 = -1
 		var genSpace string
@@ -467,14 +490,14 @@ func (s *Store) VectorSearch(ctx context.Context, generation, space string, quer
 				return "", false, nil
 			}
 			var id string
-			e := q.QueryRowContext(ctx, `SELECT o.asset FROM organizations o CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE o.id=? AND o.gen_id=? AND o.state='active'`, org, genSeq).Scan(&id)
+			e := q.QueryRowContext(ctx, `SELECT o.asset FROM organizations o CROSS JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision AND `+scopeCond+` WHERE o.id=? AND o.gen_id=? AND o.state='active'`, org, genSeq).Scan(&id)
 			if errors.Is(e, sql.ErrNoRows) {
 				return "", false, nil
 			}
 			if e != nil {
 				return "", false, e
 			}
-			ok, e := organizationInputsCurrent(ctx, q, org)
+			ok, e := organizationInputsCurrentScope(ctx, q, org, allowArchived)
 			if e != nil || !ok {
 				return id, false, e
 			}

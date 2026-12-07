@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"modernc.org/sqlite"
 )
@@ -69,18 +70,18 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 			return e
 		}
 		var pending bool
-		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning')").Scan(&pending); e != nil {
+		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning')").Scan(&pending); e != nil {
 			return e
 		}
 		if pending {
-			return errors.New("遗忘清理尚未完成")
+			return errors.New("擦除清理尚未完成")
 		}
 		var sErr error
 		snapStamp, sErr = ReadStoreStamp(ctx, tx)
 		if sErr != nil {
 			return sErr
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT INTO controlled_copies VALUES(?,?,'building')", id, snapStamp.AssetEpoch); e != nil {
+		if _, e := tx.ExecContext(ctx, "INSERT INTO controlled_copies(id,epoch,state,temp_path,destination_path) VALUES(?,?,'building',NULL,NULL)", id, snapStamp.AssetEpoch); e != nil {
 			return e
 		}
 		s.freezeCopy(true)
@@ -143,7 +144,11 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 		if sErr != nil {
 			return sErr
 		}
-		if nowStamp != snapStamp {
+		if nowStamp.SystemID != snapStamp.SystemID ||
+			nowStamp.ControlRevision != snapStamp.ControlRevision ||
+			nowStamp.DeletionEpoch != snapStamp.DeletionEpoch ||
+			nowStamp.AssetEpoch != snapStamp.AssetEpoch ||
+			nowStamp.BusinessWriteSeq != snapStamp.BusinessWriteSeq {
 			return errors.New("备份期间控制状态变化，快照未发布")
 		}
 		_, e := tx.ExecContext(ctx, "UPDATE controlled_copies SET state='ready' WHERE id=?", id)
@@ -197,17 +202,17 @@ func (s *Store) releaseTemporaryCopy(ctx context.Context, copyID string, copyMuH
 	s.wakeMaintenance()
 }
 
+// cleanCopies cleans uncommitted or pre-barrier temporary copy files ONLY via
+// temp_path / internal snapshot path; it NEVER deletes destination_path.
 func (s *Store) cleanCopies(ctx context.Context, all bool) (bool, error) {
-	if !all && s.deferForget.Load() {
-		return false, nil
-	}
 	if !s.copyMu.TryLock() {
 		return false, nil
 	}
 	defer s.copyMu.Unlock()
 	var id string
+	var tempPath sql.NullString
 	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT id FROM controlled_copies WHERE ? OR state='building' ORDER BY id LIMIT 1", all).Scan(&id)
+		return q.QueryRowContext(ctx, "SELECT id, temp_path FROM controlled_copies WHERE ? OR state='building' ORDER BY id LIMIT 1", all).Scan(&id, &tempPath)
 	})
 	if errors.Is(e, sql.ErrNoRows) {
 		return false, nil
@@ -215,8 +220,15 @@ func (s *Store) cleanCopies(ctx context.Context, all bool) (bool, error) {
 	if e != nil {
 		return false, e
 	}
-	if e = s.removeCopyFiles(id); e != nil {
-		return false, e
+	if tempPath.Valid && strings.TrimSpace(tempPath.String) != "" {
+		if rmErr := os.Remove(tempPath.String); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return false, rmErr
+		}
+	}
+	if !strings.HasPrefix(id, "tmp_") {
+		if e = s.removeCopyFiles(id); e != nil {
+			return false, e
+		}
 	}
 	e = s.write(withBookkeepingSeq(workContext(ctx, controlWork)), func(tx *sql.Tx) error {
 		_, e := tx.ExecContext(ctx, "DELETE FROM controlled_copies WHERE id=?", id)

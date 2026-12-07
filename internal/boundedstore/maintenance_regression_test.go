@@ -50,10 +50,12 @@ func TestMaintenanceSharedVectorForgetAcrossRestart(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e = s.StageForget(ctx, "forget-shared", []ForgetTarget{{"a", 1}}); e != nil {
-				t.Fatal(e)
-			}
-			if e = s.CommitForget(ctx, "forget-shared"); e != nil {
+			if _, e = s.Purge(ctx, contract.PurgeRequest{
+				Action:      contract.PurgeActionExecute,
+				OperationID: "forget-shared",
+				Scope:       contract.PurgeScopeAsset,
+				Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+			}); e != nil {
 				t.Fatal(e)
 			}
 			if packed {
@@ -75,10 +77,11 @@ func TestMaintenanceSharedVectorForgetAcrossRestart(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer s.Close()
+			s.advanceClockForTest(16 * time.Second)
 			drainTest(t, s)
-			state, e := s.ForgetState(ctx, "forget-shared")
-			if e != nil || state != "complete" {
-				t.Fatal(state, e)
+			rec, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-shared"})
+			if e != nil || rec.State != "completed" {
+				t.Fatal(rec, e)
 			}
 			if countTest(t, s, "SELECT count(*) FROM vector_blocks") != 0 || countTest(t, s, "SELECT count(*) FROM vector_filter_pages") != 0 {
 				t.Fatal("old shared filter retained")
@@ -234,17 +237,20 @@ func TestMaintenanceForgetRemovesPackedVectorMaterial(t *testing.T) {
 	if n := countTest(t, s, "SELECT count(*) FROM derived_reclaim"); n != 0 {
 		t.Fatal("baseline queue not drained", n)
 	}
-	if e := s.StageForget(ctx, "forget-vector", []ForgetTarget{{"a", 1}}); e != nil {
-		t.Fatal(e)
-	}
-	if e := s.CommitForget(ctx, "forget-vector"); e != nil {
+	if _, e := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "forget-vector",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+	}); e != nil {
 		t.Fatal(e)
 	}
 	drainTest(t, s)
-	state, e := s.ForgetState(ctx, "forget-vector")
+	recVec, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-vector"})
 	if e != nil {
 		t.Fatal(e)
 	}
+	state := recVec.State
 	blocks := countTest(t, s, "SELECT count(*) FROM vector_blocks")
 	pages := countTest(t, s, "SELECT count(*) FROM vector_filter_pages")
 	vectors := countTest(t, s, "SELECT count(*) FROM vectors")
@@ -266,8 +272,8 @@ func TestMaintenanceForgetRemovesPackedVectorMaterial(t *testing.T) {
 		}
 	}
 	t.Logf("forget_state=%s raw_vectors=%d blocks=%d filter_pages=%d retained_header_exactly_reconstructs_vector=%v", state, vectors, blocks, pages, reconstructs)
-	if state == "complete" && (blocks != 0 || pages != 0) {
-		t.Errorf("forget reported complete with packed derived material still present")
+	if state != "completed" || blocks != 0 || pages != 0 {
+		t.Errorf("purge did not complete or left packed derived material: state=%s blocks=%d pages=%d", state, blocks, pages)
 	}
 }
 
@@ -376,7 +382,7 @@ func TestMaintenanceRejectedOrganizationGetsReclaimed(t *testing.T) {
 	}
 }
 
-func TestMaintenanceRestoreStagedForgetKeepsLexicalStatistics(t *testing.T) {
+func TestMaintenanceRestoreAfterCurateAndPurgeKeepsLexicalStatistics(t *testing.T) {
 	ctx := context.Background()
 	srcRoot := t.TempDir()
 	o := deploymentOptions()
@@ -394,20 +400,28 @@ func TestMaintenanceRestoreStagedForgetKeepsLexicalStatistics(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
-	for _, id := range []string{"a", "b"} {
+	for _, id := range []string{"a", "b", "c"} {
 		putRetrievalAsset(t, s, domain.Information{ID: id, Revision: 1, Content: "source " + id})
 	}
-	if e := s.StageForget(ctx, "staged-then-committed", []ForgetTarget{{"a", 1}}); e != nil {
+	if _, e := s.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: "a", ExpectedRevision: 1}},
+	}); e != nil {
 		t.Fatal(e)
 	}
-	archivePath := filepath.Join(t.TempDir(), "staged-forget.zip")
-	if e := s.ExportArchive(ctx, archivePath); e != nil {
-		t.Fatal(e)
-	}
-	if e = s.CommitForget(ctx, "staged-then-committed"); e != nil {
+	if _, e := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purged-before-backup",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "c", ExpectedRevision: 1}},
+	}); e != nil {
 		t.Fatal(e)
 	}
 	drainTest(t, s)
+	archivePath := filepath.Join(t.TempDir(), "curated-and-purged.zip")
+	if e := s.ExportArchive(ctx, archivePath); e != nil {
+		t.Fatal(e)
+	}
 	b, _ := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
 	dstRoot := filepath.Join(t.TempDir(), "restored-deploy")
 	if _, e := RestoreArchive(ctx, archivePath, dstRoot, Options{Budget: b}); e != nil {
@@ -419,11 +433,12 @@ func TestMaintenanceRestoreStagedForgetKeepsLexicalStatistics(t *testing.T) {
 	}
 	defer restored.Close()
 	live := countTest(t, restored, "SELECT count(*) FROM live_assets")
+	searchable := countTest(t, restored, "SELECT count(*) FROM searchable_assets")
 	stats := countTest(t, restored, "SELECT documents FROM lexical_stats")
 	terms := countTest(t, restored, "SELECT terms FROM lexical_stats")
-	actualTerms := countTest(t, restored, "SELECT coalesce(sum(d.length),0) FROM lexical_documents d JOIN live_assets a ON a.payload=d.payload")
-	t.Logf("restored_live_assets=%d lexical_documents_stat=%d actual_terms=%d terms_stat=%d", live, stats, actualTerms, terms)
-	if live != 2 || stats != live || terms != actualTerms {
-		t.Error("restoring an archive with uncommitted proposed forget targets corrupted retrieval corpus statistics")
+	actualTerms := countTest(t, restored, "SELECT coalesce(sum(d.length),0) FROM lexical_documents d JOIN searchable_assets a ON a.payload=d.payload")
+	t.Logf("restored_live_assets=%d searchable_assets=%d lexical_documents_stat=%d actual_terms=%d terms_stat=%d", live, searchable, stats, actualTerms, terms)
+	if live != 1 || searchable != 2 || stats != searchable || terms != actualTerms {
+		t.Errorf("restored archive corrupted retrieval corpus statistics: live=%d searchable=%d stats=%d terms=%d actualTerms=%d", live, searchable, stats, terms, actualTerms)
 	}
 }

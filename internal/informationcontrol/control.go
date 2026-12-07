@@ -77,8 +77,9 @@ func (c *Control) NotifyChanged() {
 	c.notifyChangedLocked()
 }
 
-// Begin binds local single-system state at request start and verifies deletion
-// epoch continuity through commit and delivery.
+// Begin binds local single-system state at request start and verifies control
+// revision continuity through commit and delivery (while per-asset concurrent
+// writes and purges isolate via source_epochs without blocking unrelated assets).
 func (c *Control) Begin(ctx context.Context, permission contract.Permission) (context.Context, func() error, error) {
 	if permission != contract.ReadPermission && permission != contract.MaintainPermission && permission != contract.ManagePermission {
 		return ctx, nil, ErrDenied
@@ -89,21 +90,18 @@ func (c *Control) Begin(ctx context.Context, permission contract.Permission) (co
 	if state.ReadError != nil {
 		return ctx, nil, state.ReadError
 	}
-	if state.Access != nil && state.Access.Handoff != nil && state.Access.Handoff.Phase == "retired" {
-		return ctx, nil, ErrInactive
-	}
 	if state.InformationControl == nil || state.InformationControl.SystemID == "" {
 		return ctx, nil, ErrDenied
 	}
 	if state.Stopping {
-		return ctx, nil, errors.New("遗忘屏障正在恢复，请稍后继续")
+		return ctx, nil, errors.New("服务正在停止或恢复屏障，请稍后继续")
 	}
 	if op, ok := contract.Operation(ctx); ok {
 		op.System = state.InformationControl.SystemID
-		op.Principal = contract.LocalPrincipalV2
+		op.Principal = contract.LocalPrincipal
 		ctx = contract.WithOperation(ctx, op)
 	}
-	epoch := state.InformationControl.DeletionRevision
+	rev := state.Revision
 	sysID := state.InformationControl.SystemID
 	ctx = contract.WithInformationSystem(ctx, sysID)
 	check := func() error {
@@ -114,8 +112,8 @@ func (c *Control) Begin(ctx context.Context, permission contract.Permission) (co
 		if current.Stopping || current.InformationControl == nil || current.InformationControl.SystemID != sysID {
 			return ErrDenied
 		}
-		if current.InformationControl.DeletionRevision != epoch {
-			return errors.New("资料已发生遗忘，请重新取得当前信息")
+		if current.Revision != rev {
+			return errors.New("权威控制状态已更新，请重新取得当前信息")
 		}
 		return ctx.Err()
 	}

@@ -183,7 +183,7 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 以下主流程单与统一代码批次模板遵循[流程执行单](../../.agents/skills/workflow-sheet/SKILL.md)、[§3.1 审查标准](#31-审查标准)与[§3.2 角色分工与推进规则](#32-角色分工与推进规则)，推进与回退均在此单原位落盘状态及依据，严禁跳步、合并勾选或无审查签收放行。
 
 ```text
-当前所在：第 14 步 · B1.2（B1.1 全链路影响面与黑白名单核查清单已固化落盘，正在成批落地批 1 代码实现与反例自纠）
+当前所在：第 14 步 · B1.3（B1.2 批 1 代码实现、反例自纠与全仓编译/单测/组合校验已收口冻结，正在由协作搭档独立复核批 1 源码、契约与反例快测）
 
 ┌────────► [x] 1. 纳管全量起点资产并划定核心系统四切面全貌审视边界
 │           │     冻结挂起 information-deletion-optimization.md、历史重整单 core-memory-foundation-convergence.md 与仓外
@@ -294,10 +294,10 @@ Ownward 是归属用户本人、与通用智能个体平级且不绑定任何单
 │ │   ┌──► [x] B1.1 摸清批 1 受影响全链路、跨代迁移/死服务前置清退与 worktree 黑白名单边界（禁改坏正常链路）
 │ │   │     │     核清删 migrate.go/forget.go/LegacyDigests/非流式 Server/hostmaterials（拆留 TestHostCheckBatchWaitingCost 并刷新全仓 LocalPrincipalV2）与拆留 D1/D2/D3 单测、contract 存储/控制/维护切片定型、首发 sqlite_format=1 全表与 boundedstore 全包存活 .go/*_test.go searchable_assets 可见性、update 结转关系豁免、o.state<>'retired' AND ==old_source_epoch 纪元结转、原件唯一锚点+裸串零残留门禁、两层剥离保墓碑 backup、无条件 15s 观测窗交付租约〔兼容空 action〕、离线跨派生 backup 与从零 rebuild、8 命令 CLI 及全包 Forget 单测同步清单；依据：已核实全仓 12 个受影响目录与 current-collaborative.json 文件级修改/清退/单测清单（见 collab/threads/20261207-core-alignment-b1/01-owner-sheet-r1.md 第 3 步）
 │ │   │     ▼
-│ │   │ ┌► [ ] B1.2 严格按清单成批完成批 1 改码、做透反例自纠与最小定向快测  ← 正在做
-│ │   │ │   │     一次性删净跨代迁移/非流式死服务并落地首发 sqlite_format=1 全包可见性与控制面；以无控制密钥首连验真、同批 A/B 重放防复活、远端已归档/已擦除下 update 结转关系零阻断、归档资产经 maintain/rebuild 保词法与向量且过交付门禁、先加外部更正暂停退役再 purge(history) 不复活已失效旧组织且不刷改已退役 o.state='retired' 行而正常有效 C/D 即刻过交付核验、邻文漂移下原件仍含裸串 S 拒止防漏清、Go 存储单测断言备份两层剥离无孤儿词法/关系、跨派生离线 backup 反例自纠至零缺口，跑通全仓 go build/test ./... 与 ownward-composition seal/verify；依据：待启动
+│ │   │ ┌► [x] B1.2 严格按清单成批完成批 1 改码、做透反例自纠与最小定向快测
+│ │   │ │   │     一次性删净跨代迁移/非流式死服务并落地首发 sqlite_format=1 全包可见性与控制面；以无控制密钥首连验真、同批 A/B 重放防复活、远端已归档/已擦除下 update 结转关系零阻断、归档资产经 maintain/rebuild 保词法与向量且过交付门禁、先加外部更正暂停退役再 purge(history) 不复活已失效旧组织且不刷改已退役 o.state='retired' 行而正常有效 C/D 即刻过交付核验、邻文漂移下原件仍含裸串 S 拒止防漏清、Go 存储单测断言备份两层剥离无孤儿词法/关系、跨派生离线 backup 反例自纠至零缺口，跑通全仓 go build/test ./... 与 ownward-composition seal/verify；依据：已按 B1.1 清单删净 migrate.go/forget.go/非流式 Server/hostmaterials 等跨代迁移与死代码并落地首发 sqlite_format=1 全包可见性、直通 curate/purge、两层剥离备份与从零 rebuild 及 8 命令 CLI，b1_counterexamples_test.go 等全部反例自纠与全仓 go vet/build/test ./... 及 ownward-composition seal/verify（412547ded300e5296081a1cfbcb7a78c89cc29ee9e7df25a94f7398702506174）全绿
 │ │   │ │   ▼
-│ │   │ │  [ ] B1.3 独立复核批 1 源码、契约与反例快测  （协作搭档 · 按审查方交接单）
+│ │   │ │  [ ] B1.3 独立复核批 1 源码、契约与反例快测  （协作搭档 · 按审查方交接单）  ← 正在做
 │ │   │ │   │     判据：对照第四节总方案与 §1.2/1.3，首发 sqlite_format=1 表列全有消费者无死列、跨代迁移与旧审批遗产 100% 清零、单批编译及备份恢复/从零重建/擦除屏障严密无回归；唯搭档针对同一冻结 SHA-256 显式签通过方可放行（禁同义挑刺与主责方自放行）
 │ │   │ │   │     依据：待启动
 │ │   │ └───┤  未过（局部代码/快测瑕疵或纯反驳仍须复核；修后重测或附事实交搭档复审至显式通过）

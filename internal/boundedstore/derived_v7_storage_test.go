@@ -386,10 +386,12 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.StageForget(manageCtx, "forget-secret-op", []ForgetTarget{{ID: "asset-secret", Revision: 1}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.CommitForget(manageCtx, "forget-secret-op"); err != nil {
+	if _, err := s.Purge(manageCtx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purge-secret-op",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "asset-secret", ExpectedRevision: 1}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	ctrl.NotifyChanged()
@@ -640,7 +642,7 @@ func TestV7PackAllVectorsNearlyFullBlockAndQueryPlans(t *testing.T) {
 		if _, e = tx.Exec("INSERT OR IGNORE INTO payloads(id,operation,state,digest,content_bytes,details_bytes) VALUES('p','op','published','d',1,2)"); e != nil {
 			t.Fatal(e)
 		}
-		if _, e = tx.Exec("WITH RECURSIVE nums(n) AS (SELECT ? UNION ALL SELECT n+1 FROM nums WHERE n<?) INSERT INTO assets(id,revision,created,updated,kind,payload,deleted) SELECT printf('a%04d',n),1,'2026','2026','knowledge','p',0 FROM nums", lo, hi); e != nil {
+		if _, e = tx.Exec("WITH RECURSIVE nums(n) AS (SELECT ? UNION ALL SELECT n+1 FROM nums WHERE n<?) INSERT INTO assets(id,revision,created,updated,kind,payload) SELECT printf('a%04d',n),1,'2026','2026','knowledge','p' FROM nums", lo, hi); e != nil {
 			t.Fatal(e)
 		}
 		if _, e = tx.Exec("INSERT INTO organizations(gen_id,asset,revision,snapshot,state,status,work_id) SELECT g.seq,a.id,1,'','active','ready','' FROM assets a,generations g WHERE g.id=? AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.asset=a.id)", gen); e != nil {

@@ -137,6 +137,14 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 	} else if e != nil {
 		return e
 	}
+	compatibleDerived, cErr := s.Store.IsCurrentDerivedContract(ctx)
+	if cErr != nil {
+		return cErr
+	}
+	reuseOldGen := oldGen
+	if !compatibleDerived {
+		reuseOldGen = ""
+	}
 
 	prov := boundedstore.RebuildProvenance{
 		SourceGeneration: oldGen,
@@ -164,7 +172,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 					return err
 				}
 			}
-			page, err := s.Store.ScanAssets(ctx, cursor, 64*1024)
+			page, err := s.Store.ScanSearchableAssets(ctx, cursor, 64*1024)
 			if err != nil {
 				return err
 			}
@@ -179,7 +187,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 					case <-time.After(15 * time.Millisecond):
 					}
 				}
-				if err := s.rebuildStreamingAsset(ctx, oldGen, candGen, m); err != nil {
+				if err := s.rebuildStreamingAsset(ctx, reuseOldGen, candGen, m); err != nil {
 					// If an asset disappeared concurrently during Phase 1, Phase 2 catch-up handles it.
 					if errors.Is(err, boundedstore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 						continue
@@ -227,7 +235,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			if err := s.Store.CheckRuntimeDiskFloor(); err != nil {
 				return err
 			}
-			delta, err := s.Store.ScanRebuildDelta(ctx, oldGen, candGen)
+			delta, err := s.Store.ScanRebuildDelta(ctx, reuseOldGen, candGen)
 			if err != nil {
 				return err
 			}
@@ -256,7 +264,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			_ = s.Store.UpdateRebuildCheckpoint(ctx, candGen, "catchup", "", round)
 			// Drain the round in strictly bounded O(1)-memory batches.
 			for {
-				if err := s.applyRebuildDelta(ctx, oldGen, candGen, delta); err != nil {
+				if err := s.applyRebuildDelta(ctx, reuseOldGen, candGen, delta); err != nil {
 					return err
 				}
 				if !delta.HasMore {
@@ -268,7 +276,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 				if err := s.Store.CheckRuntimeDiskFloor(); err != nil {
 					return err
 				}
-				delta, err = s.Store.ScanRebuildDelta(ctx, oldGen, candGen)
+				delta, err = s.Store.ScanRebuildDelta(ctx, reuseOldGen, candGen)
 				if err != nil {
 					return err
 				}
@@ -300,7 +308,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			return fmt.Errorf("%w: barrier acquire: %v", boundedstore.ErrRebuildBusyRetryable, err)
 		}
 
-		switchErr := s.executeRebuildBarrierSwitch(barrierCtx, lexSession, oldGen, candGen)
+		switchErr := s.executeRebuildBarrierSwitch(barrierCtx, lexSession, reuseOldGen, candGen)
 		releaseBarrier()
 		cancelTimeout()
 
@@ -404,7 +412,7 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 		}
 	}()
 	if old != "" {
-		v, e := s.Store.CurrentOrganization(ctx, old, m.ID)
+		v, e := s.Store.CurrentOrganizationScope(ctx, old, m.ID, true)
 		if e == nil {
 			r, e = s.Store.RecordHeader(ctx, v)
 			if e != nil {
@@ -438,7 +446,7 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 	if eligible && len(r.Embedding) == 0 {
 		rawShort := ""
 		if !r.HasSemanticResult() && m.ContentBytes <= MaxRawEmbeddingBytes {
-			reader, e := s.Store.OpenContent(ctx, m.ID, m.Revision)
+			reader, e := s.Store.OpenContentScope(ctx, m.ID, m.Revision, true)
 			if e != nil {
 				return e
 			}

@@ -58,13 +58,13 @@ func (s *Store) startMaintenance() {
 	done := make(chan struct{})
 	s.maintenanceDone = done
 	s.maintenanceLifecycleMu.Unlock()
-	var hasUrgentForget bool
+	var hasUrgentPurge bool
 	if s.writer != nil {
-		_ = s.writer.QueryRowContext(context.Background(), "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning' LIMIT 1)").Scan(&hasUrgentForget)
+		_ = s.writer.QueryRowContext(context.Background(), "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning' LIMIT 1)").Scan(&hasUrgentPurge)
 	}
 	go func() {
 		defer close(done)
-		if !hasUrgentForget {
+		if !hasUrgentPurge {
 			select {
 			case <-ctx.Done():
 				return
@@ -94,10 +94,10 @@ func (s *Store) startMaintenance() {
 				}
 			}
 			s.readerMu.Lock()
-			needForget := s.forgetTruncatePending
+			needPurge := s.purgeRetryPending
 			needWAL := s.walRetryPending
 			s.readerMu.Unlock()
-			if needForget || needWAL {
+			if needPurge || needWAL {
 				if retryDelay == 0 {
 					retryDelay = 80 * time.Millisecond
 				} else {
@@ -113,9 +113,9 @@ func (s *Store) startMaintenance() {
 					runFull = true
 				case <-s.walRetryWake:
 					timer.Stop()
-					runFull = needForget
+					runFull = needPurge
 				case <-timer.C:
-					runFull = needForget
+					runFull = needPurge
 				}
 				continue
 			}
@@ -130,7 +130,7 @@ func (s *Store) startMaintenance() {
 			}
 		}
 	}()
-	if hasUrgentForget {
+	if hasUrgentPurge {
 		s.wakeMaintenance()
 	}
 }
@@ -192,25 +192,10 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	if e != nil || more {
 		return more, e
 	}
-	if !s.deferProbing.Load() {
-		e = s.write(ctx, func(tx *sql.Tx) error {
-			var e error
-			for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.forgetOriginals, s.forgetBatch} {
-				more, e = step(ctx, tx)
-				if e != nil || more {
-					return e
-				}
-			}
-			return nil
-		})
-		if e != nil || more {
-			return more, e
-		}
-	}
 	// Pure physical cleanup steps do not mutate logical business state.
 	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 		var e error
-		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.recoverStage, s.reclaimPayload, s.reclaimDerived, s.expireCursors, s.expireProposedForgets} {
+		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.scrubPayloadBatch, s.recoverStage, s.reclaimPayload, s.reclaimDerived} {
 			more, e = step(ctx, tx)
 			if e != nil || more {
 				return e
@@ -235,7 +220,7 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	if more, e = s.cleanLexicalWorkspaces(ctx); e != nil || more {
 		return more, e
 	}
-	if more, e = s.finishForget(ctx); e != nil || more {
+	if more, e = s.finishPurge(ctx); e != nil || more {
 		return more, e
 	}
 	if more, e = s.cleanCopies(ctx, false); e != nil || more {
@@ -351,7 +336,8 @@ func (s *Store) recoverStage(ctx context.Context, tx *sql.Tx) (bool, error) {
 		return false, e
 	}
 	if kind == "payload" {
-		_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO reclaim_jobs VALUES(?,'interrupted_stage')", id)
+		_, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch)
+ VALUES(?,'interrupted_stage',coalesce((SELECT asset_id FROM payloads WHERE id=?),''),`+currentDeletionEpochSQL+`)`, id, id)
 	} else {
 		_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES(?,?,'interrupted_stage')", kind, id)
 	}
@@ -408,7 +394,7 @@ func (s *Store) reclaimPayload(ctx context.Context, tx *sql.Tx) (bool, error) {
 			return more, e
 		}
 	}
-	for _, q := range []string{"DELETE FROM reclaim_jobs WHERE payload=?", "DELETE FROM staging_owners WHERE kind='payload' AND id=?", "DELETE FROM payloads WHERE id=?"} {
+	for _, q := range []string{"DELETE FROM lexical_payload_ids WHERE payload=?", "DELETE FROM reclaim_jobs WHERE payload=?", "DELETE FROM staging_owners WHERE kind='payload' AND id=?", "DELETE FROM payloads WHERE id=?"} {
 		if _, e = tx.ExecContext(ctx, q, id); e != nil {
 			return false, e
 		}
@@ -573,15 +559,6 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 	}
 	_, e = tx.ExecContext(ctx, "DELETE FROM staging_owners WHERE kind=? AND id=?", kind, id)
 	return true, e
-}
-
-func (s *Store) expireCursors(ctx context.Context, tx *sql.Tx) (bool, error) {
-	r, e := tx.ExecContext(ctx, "DELETE FROM navigation_cursors WHERE id IN (SELECT id FROM navigation_cursors WHERE expires<? LIMIT 16)", time.Now().Unix())
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n > 0, e
 }
 
 func (s *Store) vacuumBatch(ctx context.Context) (bool, error) {

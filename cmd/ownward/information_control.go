@@ -15,7 +15,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
-	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -58,12 +57,12 @@ func (s controlHTTPServer) StoreID() string {
 	return ""
 }
 
-func (s controlHTTPServer) HasPendingForget(ctx context.Context) bool {
+func (s controlHTTPServer) HasPendingPurge(ctx context.Context) bool {
 	st := s.store()
 	if st == nil {
 		return false
 	}
-	pending, err := st.HasPendingForget(ctx)
+	pending, err := st.HasPendingPurge(ctx)
 	if err != nil {
 		return true
 	}
@@ -80,79 +79,11 @@ func (s controlHTTPServer) requireControlToken(w http.ResponseWriter, r *http.Re
 	return true
 }
 
-type cliCreateRequest struct {
-	Input       contract.CreateInput `json:"input"`
-	OperationID string               `json:"operation_id,omitempty"`
-	Generation  uint64               `json:"generation,omitempty"`
-}
-
-type cliUpdateRequest struct {
-	Input       contract.UpdateInput `json:"input"`
-	OperationID string               `json:"operation_id,omitempty"`
-	Generation  uint64               `json:"generation,omitempty"`
-}
-
-type cliReadRequest struct {
-	ID              string `json:"id"`
-	IncludeOriginal bool   `json:"include_original,omitempty"`
-}
-
-type cliReadResponse struct {
-	domain.Information
-	Basis          string                     `json:"basis"`
-	Clarifications []contract.Clarification   `json:"clarifications"`
-	Original       *contract.OriginalEvidence `json:"original,omitempty"`
-}
-
-type cliNavigateRequest struct {
-	IDs       []string `json:"ids"`
-	Relations []string `json:"relations,omitempty"`
-	Depth     int      `json:"depth"`
-	Limit     int      `json:"limit"`
-}
-
-type cliForgetInspectRequest struct {
-	ID      string                  `json:"id"`
-	Targets []contract.AssetVersion `json:"targets,omitempty"`
-}
-
-type cliForgetInspectResponse struct {
-	Receipt     contract.ForgetReceipt `json:"receipt"`
-	ConfirmCode string                 `json:"confirm_code,omitempty"`
-}
-
-type cliForgetDecideRequest struct {
-	ID          string                  `json:"id"`
-	Approve     bool                    `json:"approve"`
-	ConfirmCode string                  `json:"confirm_code,omitempty"`
-	Targets     []contract.AssetVersion `json:"targets,omitempty"`
-}
-
-func (s controlHTTPServer) attachOperation(ctx context.Context, kind, opID string, rawPayload any) context.Context {
-	opID = strings.TrimSpace(opID)
-	if opID == "" {
-		return ctx
-	}
-	var gen uint64
-	if s.generation != nil {
-		gen = s.generation()
-	} else if k, ok := s.kernel.(interface{ OperationGeneration() uint64 }); ok {
-		gen = k.OperationGeneration()
-	}
-	encoded, _ := json.Marshal(rawPayload)
-	return contract.WithOperation(ctx, contract.OperationIdentity{
-		ID:         opID,
-		Generation: gen,
-		Kind:       kind,
-		Digest:     mutationDigest(kind, encoded),
-	})
-}
-
 func (s controlHTTPServer) HTTPHandler() http.Handler {
 	if server, ok := s.server.(interface{ MCP() *mcp.Server }); ok {
 		server.MCP().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-				if call, ok := req.(*mcp.CallToolRequest); ok && isAssetMutation(call.Params.Name) {
+				if call, ok := req.(*mcp.CallToolRequest); ok && isMutatingToolCall(ctx, call) {
 					metaID, _ := call.Params.Meta["ownward/operation"].(string)
 					metaID = strings.TrimSpace(metaID)
 					var metaGen uint64
@@ -204,10 +135,6 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 		}
 		ctx := r.Context()
 		sub := strings.TrimPrefix(r.URL.Path, controlPrefix)
-		if strings.HasPrefix(sub, "product/") {
-			s.handleProductDelegation(w, r, ctx, strings.TrimPrefix(sub, "product/"))
-			return
-		}
 		switch sub {
 		case "identity":
 			if r.Method != http.MethodGet {
@@ -237,25 +164,6 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]uint64{"generation": gen})
 			return
 
-		case "inspect":
-			if r.Method != http.MethodGet {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			st := s.store()
-			if st == nil {
-				http.Error(w, "store unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			ins, err := st.InspectLiveStore(ctx, s.dataDir)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(ins)
-			return
-
 		case "verify-delivery":
 			if r.Method != http.MethodPost {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -266,13 +174,32 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 				http.Error(w, "streaming runtime unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			var in struct {
-				Token string `json:"token"`
-			}
+			var in contract.DeliveryLeaseRequest
 			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&in); err != nil || strings.TrimSpace(in.Token) == "" {
+			if err := dec.Decode(&in); err != nil {
 				http.Error(w, "invalid delivery verification request", http.StatusBadRequest)
+				return
+			}
+			act := strings.TrimSpace(in.Action)
+			switch act {
+			case "":
+				if strings.TrimSpace(in.Token) == "" {
+					http.Error(w, "invalid delivery verification request", http.StatusBadRequest)
+					return
+				}
+			case contract.DeliveryLeaseAcquire:
+				if strings.TrimSpace(in.Token) == "" && len(in.TargetAssetIDs) == 0 {
+					http.Error(w, "invalid delivery acquire request", http.StatusBadRequest)
+					return
+				}
+			case contract.DeliveryLeaseRenew, contract.DeliveryLeaseReverify, contract.DeliveryLeaseRelease:
+				if strings.TrimSpace(in.LeaseID) == "" {
+					http.Error(w, "invalid delivery lease request", http.StatusBadRequest)
+					return
+				}
+			default:
+				http.Error(w, "unknown delivery lease action", http.StatusBadRequest)
 				return
 			}
 			boundCtx, finish, bErr := s.control.Begin(ctx, contract.ReadPermission)
@@ -280,7 +207,7 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 				http.Error(w, bErr.Error(), http.StatusForbidden)
 				return
 			}
-			vErr := st.AuthorizeDeliveryToken(boundCtx, in.Token)
+			resp, vErr := st.VerifyDeliveryLease(boundCtx, in)
 			fErr := finish()
 			if vErr != nil || fErr != nil {
 				errMsg := ""
@@ -293,75 +220,7 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-			return
-
-		case "forget/inspect":
-			if r.Method != http.MethodPost {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			if !s.requireControlToken(w, r) {
-				return
-			}
-			st := s.streaming()
-			if st == nil {
-				http.Error(w, "streaming runtime unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			var in cliForgetInspectRequest
-			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&in); err != nil {
-				http.Error(w, "invalid request", http.StatusBadRequest)
-				return
-			}
-			detail, err := st.InspectForgetProposal(ctx, in.ID, in.Targets)
-			if err != nil {
-				code := http.StatusBadRequest
-				if errors.Is(err, contract.ErrForgetConflict) {
-					code = http.StatusConflict
-				}
-				http.Error(w, err.Error(), code)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(cliForgetInspectResponse{
-				Receipt:     detail.Receipt,
-				ConfirmCode: detail.ConfirmCode,
-			})
-			return
-
-		case "forget/decide":
-			if r.Method != http.MethodPost {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			if !s.requireControlToken(w, r) {
-				return
-			}
-			if s.product == nil {
-				http.Error(w, "product unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			var in cliForgetDecideRequest
-			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&in); err != nil {
-				http.Error(w, "invalid request", http.StatusBadRequest)
-				return
-			}
-			rec, err := s.product.DecideForgetTargets(ctx, in.ID, in.Approve, in.ConfirmCode, in.Targets)
-			if err != nil {
-				code := http.StatusBadRequest
-				if errors.Is(err, contract.ErrForgetConflict) {
-					code = http.StatusConflict
-				}
-				http.Error(w, err.Error(), code)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(rec)
+			_ = json.NewEncoder(w).Encode(resp)
 			return
 
 		case "backup":
@@ -386,7 +245,11 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 				return
 			}
 			if err := s.runtime.Backup(in.Output); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				code := http.StatusInternalServerError
+				if errors.Is(err, contract.ErrPurgeCleanupDeferred) {
+					code = http.StatusConflict
+				}
+				http.Error(w, err.Error(), code)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -474,213 +337,4 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 			return
 		}
 	})
-}
-
-func (s controlHTTPServer) handleProductDelegation(w http.ResponseWriter, r *http.Request, ctx context.Context, action string) {
-	if s.product == nil {
-		http.Error(w, "product unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if action == "rules" && (r.Method == http.MethodGet || r.Method == http.MethodPost) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"rules": s.product.Rules(ctx)})
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var value any
-	var err error
-	switch action {
-	case "create":
-		var in cliCreateRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid create request", http.StatusBadRequest)
-			return
-		}
-		if opID := strings.TrimSpace(in.OperationID); opID != "" {
-			if in.Generation == 0 {
-				http.Error(w, "缺少有效操作代次", http.StatusBadRequest)
-				return
-			}
-			if existing := strings.TrimSpace(in.Input.ClientOperationID); existing != "" && existing != opID {
-				http.Error(w, "client_operation_id 与 operation_id 不一致", http.StatusBadRequest)
-				return
-			}
-			in.Input.ClientOperationID = opID
-			ctx = contract.WithOperation(ctx, contract.OperationIdentity{ID: opID, Generation: in.Generation})
-		}
-		value, err = s.product.Create(ctx, in.Input)
-
-	case "update":
-		var in cliUpdateRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid update request", http.StatusBadRequest)
-			return
-		}
-		if opID := strings.TrimSpace(in.OperationID); opID != "" {
-			if in.Generation == 0 {
-				http.Error(w, "缺少有效操作代次", http.StatusBadRequest)
-				return
-			}
-			if existing := strings.TrimSpace(in.Input.ClientOperationID); existing != "" && existing != opID {
-				http.Error(w, "client_operation_id 与 operation_id 不一致", http.StatusBadRequest)
-				return
-			}
-			in.Input.ClientOperationID = opID
-			ctx = contract.WithOperation(ctx, contract.OperationIdentity{ID: opID, Generation: in.Generation})
-		}
-		value, err = s.product.Update(ctx, in.Input)
-
-	case "read":
-		var in cliReadRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid read request", http.StatusBadRequest)
-			return
-		}
-		var out contract.InformationRead
-		out, err = s.product.ReadInformation(ctx, in.ID, contract.ReadOptions{IncludeOriginal: in.IncludeOriginal})
-		if err == nil {
-			value = cliReadResponse{
-				Information:    out.Information,
-				Basis:          out.Basis,
-				Clarifications: out.Clarifications,
-				Original:       out.Original,
-			}
-		}
-
-	case "evidence-read":
-		var in struct {
-			ID string `json:"id"`
-		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid evidence-read request", http.StatusBadRequest)
-			return
-		}
-		value, err = s.product.ReadEvidenceWithBasis(ctx, in.ID)
-
-	case "check":
-		var in struct {
-			Bases []string `json:"bases"`
-		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid check request", http.StatusBadRequest)
-			return
-		}
-		var results []contract.InformationCheck
-		results, err = s.product.CheckInformation(ctx, in.Bases)
-		if err == nil {
-			value = map[string]any{"results": results}
-		}
-
-	case "search":
-		var in contract.SearchInput
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid search request", http.StatusBadRequest)
-			return
-		}
-		value, err = s.product.Search(ctx, in)
-
-	case "search-page":
-		var in contract.SearchInput
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid search-page request", http.StatusBadRequest)
-			return
-		}
-		value, err = s.product.SearchPage(ctx, in)
-
-	case "navigate":
-		var in cliNavigateRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid navigate request", http.StatusBadRequest)
-			return
-		}
-		value, err = s.product.Navigate(ctx, in.IDs, in.Relations, in.Depth, in.Limit)
-
-	case "status":
-		var in struct {
-			ID string `json:"id"`
-		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil && !errors.Is(dErr, io.EOF) {
-			http.Error(w, "invalid status request", http.StatusBadRequest)
-			return
-		}
-		if strings.TrimSpace(in.ID) != "" {
-			value, err = s.product.OrganizationFor(ctx, strings.TrimSpace(in.ID))
-		} else if st := s.store(); st != nil {
-			var live boundedstore.DeploymentInspection
-			live, err = st.InspectLiveStore(ctx, s.dataDir)
-			if err == nil {
-				value = map[string]any{
-					"action":   assembly.ActionDirectOpen,
-					"live":     true,
-					"store_id": st.StoreID(),
-					"system":   s.control.SystemID(),
-					"semantic": s.product.SemanticStatus(),
-					"inspect":  live,
-				}
-			}
-		} else {
-			value = map[string]any{
-				"live":     true,
-				"system":   s.control.SystemID(),
-				"semantic": s.product.SemanticStatus(),
-			}
-		}
-
-	case "forget-propose":
-		var in contract.ForgetRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid forget-propose request", http.StatusBadRequest)
-			return
-		}
-		value, err = s.product.ProposeForget(ctx, in)
-
-	case "forget-status":
-		var in struct {
-			ID string `json:"id"`
-		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
-		dec.DisallowUnknownFields()
-		if dErr := dec.Decode(&in); dErr != nil {
-			http.Error(w, "invalid forget-status request", http.StatusBadRequest)
-			return
-		}
-		value, err = s.product.ForgetStatus(ctx, in.ID)
-
-	default:
-		http.NotFound(w, r)
-		return
-	}
-	if err != nil {
-		code := http.StatusBadRequest
-		if errors.Is(err, contract.ErrForgetConflict) {
-			code = http.StatusConflict
-		}
-		http.Error(w, err.Error(), code)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(value)
 }

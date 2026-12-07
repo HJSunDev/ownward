@@ -16,90 +16,106 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	_ "modernc.org/sqlite"
 )
 
 const ChunkBytes = 64 * 1024
-const schemaVersion = 2
+const schemaVersion = 1
 
 type Options struct {
-	Budget                *resourcebudget.Budget
-	LockPath              string
-	AllowFormatUpgrade    bool
-	PauseMaintenance      bool // Disables automatic background maintenance goroutine.
-	DeferForgetCompletion bool
-	DeferProbingMutations bool
-	paused                bool      // Restore drains control cleanup before background admission.
-	lease                 io.Closer // Deployment already owns the shared legacy lock.
+	Budget           *resourcebudget.Budget
+	LockPath         string
+	PauseMaintenance bool      // Disables automatic background maintenance goroutine.
+	paused           bool      // Restore/deployment initialization finishes before background admission.
+	lease            io.Closer // Deployment already owns the shared directory lock.
 }
 
 type Store struct {
-	db                     *sql.DB
-	writer                 *sql.Conn
-	readers                chan struct{}
-	idleReaders            []*sql.Conn
-	jobsMu                 sync.Mutex
-	jobsChanged            chan struct{}
-	jobsWaiters            int
-	writeMu                writeGate
-	vectorMu               sync.Mutex
-	organizationMu         sync.Mutex
-	writeFailure           error
-	mu                     sync.RWMutex
-	closed                 bool
-	budget                 *resourcebudget.Budget
-	closeOnce              sync.Once
-	closeErr               error
-	lock                   io.Closer
-	directory              string
-	path                   string
-	root                   string
-	storeID                string
-	deferForget            atomic.Bool
-	deferProbing           atomic.Bool
-	onAdmittedMu           sync.Mutex
-	onAdmitted             []func()
-	cleanRelatedFnMu       sync.RWMutex
-	cleanRelatedFn         func() error
-	readerMu               sync.Mutex
-	readerChanged          chan struct{}
-	readerReleaseSeq       uint64
-	activeReaders          map[*sql.Conn]readerLease
-	draining               bool
-	walRetryPending        bool
-	forgetTruncatePending  bool
-	walNeedsPassive        bool
-	walRetryWake           chan struct{}
-	vecDepleteSeq          atomic.Uint64
-	vecCheckedMu           sync.Mutex
-	vecCheckedSeq          map[string]uint64
-	vecDepleteScanCount    atomic.Int64
-	maintainRunCount       atomic.Int64
-	maintenanceMu          sync.Mutex
-	maintenanceBatch       writeGate
-	workAdmission          workGate
-	copyMu                 sync.Mutex
-	copyFrozen             bool
-	rebuildPauseOwner      string
-	rebuildBarrierCancel   context.CancelFunc
-	maintenanceWake        chan struct{}
-	maintenanceLifecycleMu sync.Mutex
-	maintenanceStopped     bool
-	allowMaintenanceStart  bool
-	maintenanceCancel      context.CancelFunc
-	maintenanceDone        chan struct{}
-	maintenanceErr         error
-	lexSessionsMu          sync.Mutex
-	lexSessions            map[string]*LexicalRebuildSession
-	lexWorkspaceSeq        atomic.Uint64
-	runEpoch               int64
-	releaseCache           func()
+	db                      *sql.DB
+	writer                  *sql.Conn
+	readers                 chan struct{}
+	idleReaders             []*sql.Conn
+	jobsMu                  sync.Mutex
+	jobsChanged             chan struct{}
+	jobsWaiters             int
+	writeMu                 writeGate
+	vectorMu                sync.Mutex
+	organizationMu          sync.Mutex
+	writeFailure            error
+	mu                      sync.RWMutex
+	closed                  bool
+	budget                  *resourcebudget.Budget
+	closeOnce               sync.Once
+	closeErr                error
+	lock                    io.Closer
+	directory               string
+	path                    string
+	root                    string
+	storeID                 string
+	cleanRelatedFnMu        sync.RWMutex
+	cleanRelatedFn          func() error
+	readerMu                sync.Mutex
+	readerChanged           chan struct{}
+	readerReleaseSeq        uint64
+	activeReaders           map[*sql.Conn]readerLease
+	draining                bool
+	walRetryPending         bool
+	purgeRetryPending       bool
+	walNeedsPassive         bool
+	walRetryWake            chan struct{}
+	vecDepleteSeq           atomic.Uint64
+	vecCheckedMu            sync.Mutex
+	vecCheckedSeq           map[string]uint64
+	vecDepleteScanCount     atomic.Int64
+	maintainRunCount        atomic.Int64
+	maintenanceMu           sync.Mutex
+	maintenanceBatch        writeGate
+	workAdmission           workGate
+	copyMu                  sync.Mutex
+	copyFrozen              bool
+	rebuildPauseOwner       string
+	rebuildBarrierCancel    context.CancelFunc
+	maintenanceWake         chan struct{}
+	maintenanceLifecycleMu  sync.Mutex
+	maintenanceStopped      bool
+	allowMaintenanceStart   bool
+	maintenanceCancel       context.CancelFunc
+	maintenanceDone         chan struct{}
+	maintenanceErr          error
+	lexSessionsMu           sync.Mutex
+	lexSessions             map[string]*LexicalRebuildSession
+	lexWorkspaceSeq         atomic.Uint64
+	runEpoch                int64
+	releaseCache            func()
+	clockMu                 sync.RWMutex
+	clockOffset             time.Duration
+	leaseObservationReadyAt time.Time
+	deliveryLeasesMu        sync.Mutex
+	deliveryLeases          map[string]*deliveryLeaseEntry
+}
+
+func (s *Store) now() time.Time {
+	if s == nil {
+		return time.Now()
+	}
+	s.clockMu.RLock()
+	off := s.clockOffset
+	s.clockMu.RUnlock()
+	return time.Now().Add(off)
+}
+
+func (s *Store) advanceClockForTest(d time.Duration) {
+	s.clockMu.Lock()
+	s.clockOffset += d
+	s.clockMu.Unlock()
+	s.wakeMaintenance()
 }
 
 // SetRelatedCleanup registers host/delivery material cleanup that must succeed
-// before finishForget marks a forget operation complete.
+// before finishPurge marks a purge operation completed.
 func (s *Store) SetRelatedCleanup(fn func() error) {
 	if s == nil {
 		return
@@ -138,6 +154,12 @@ func newSecretHex() (string, error) {
 func tableExistsQueryer(ctx context.Context, q queryer, name string) (bool, error) {
 	var present bool
 	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", name).Scan(&present)
+	return present, err
+}
+
+func viewExistsQueryer(ctx context.Context, q queryer, name string) (bool, error) {
+	var present bool
+	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name=?)", name).Scan(&present)
 	return present, err
 }
 
@@ -198,50 +220,15 @@ func checkIntPKQueryer(ctx context.Context, q queryer, table, col string) error 
 	return nil
 }
 
-func verifyFirstVersionSQLiteShape(ctx context.Context, q queryer) error {
-	if hook := testInspectShapeQueryerHook; hook != nil {
-		q = hook(q)
-	}
-	required := []string{
-		"store_meta", "store_compat", "payloads", "content_chunks", "assets", "control_records",
-		"lexical_documents", "lexical_payload_ids", "postings", "generations", "derived_state",
-		"organizations", "organization_headers", "organization_chunks", "vectors", "vector_blocks",
-		"vector_filter_pages", "graph_links", "graph_units", "owner_drafts", "organization_execution",
-		"forget_operations", "upgrade_sessions", "rebuild_state",
-	}
-	for _, tbl := range required {
-		ok, err := tableExistsQueryer(ctx, q, tbl)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return structureIssueError{msg: fmt.Sprintf("缺少首版核心存储表 %s", tbl)}
-		}
-	}
-	if err := checkIntPKQueryer(ctx, q, "organizations", "id"); err != nil {
-		return err
-	}
-	if err := checkIntPKQueryer(ctx, q, "vector_filter_pages", "key"); err != nil {
-		return err
-	}
-	hasBg, err := hasColumnQueryer(ctx, q, "organization_execution", "background")
-	if err != nil {
-		return err
-	}
-	if !hasBg {
-		return structureIssueError{msg: "表 organization_execution 缺少首版字段 background"}
-	}
-	return nil
-}
-
-func verifyV2SQLiteShape(ctx context.Context, q queryer) error {
+func verifySQLiteShape(ctx context.Context, q queryer) error {
 	if hook := testInspectShapeQueryerHook; hook != nil {
 		q = hook(q)
 	}
 	required := []string{
 		"store_meta", "store_compat", "storage_migration", "authority_header", "access_header",
 		"payloads", "content_chunks", "assets", "asset_originals", "explicit_links",
-		"source_epochs", "operation_receipts", "reclaim_jobs", "forget_operations", "forget_targets",
+		"source_epochs", "operation_receipts", "reclaim_jobs",
+		"purge_operations", "purge_targets", "scrub_payloads",
 		"controlled_copies", "lexical_documents", "lexical_payload_ids", "postings", "generations",
 		"derived_state", "organizations", "organization_headers", "organization_chunks", "dependencies",
 		"vectors", "vector_blocks", "vector_filter_pages", "graph_links", "graph_units",
@@ -253,16 +240,47 @@ func verifyV2SQLiteShape(ctx context.Context, q queryer) error {
 			return err
 		}
 		if !ok {
-			return structureIssueError{msg: fmt.Sprintf("缺少 v2 核心存储表 %s", tbl)}
+			return structureIssueError{msg: fmt.Sprintf("缺少核心存储表 %s", tbl)}
 		}
 	}
-	for _, retired := range []string{"owner_drafts", "owner_events", "access_principals", "authority_items", "control_records", "upgrade_sessions", "precomputed_vectors"} {
+	for _, vw := range []string{"live_assets", "searchable_assets"} {
+		ok, err := viewExistsQueryer(ctx, q, vw)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return structureIssueError{msg: fmt.Sprintf("缺少核心存储视图 %s", vw)}
+		}
+	}
+	for _, retired := range []string{
+		"owner_drafts", "owner_draft_grants", "owner_draft_invitations", "owner_draft_delegations", "owner_draft_requests",
+		"owner_events", "owner_event_access", "owner_event_relation_changes", "owner_operation_times",
+		"access_principals", "authority_items", "control_records", "upgrade_sessions", "upgrade_progress",
+		"precomputed_vectors", "forget_operations", "forget_targets", "navigation_cursors",
+		"lifecycle_operations", "lifecycle_targets",
+	} {
 		ok, err := tableExistsQueryer(ctx, q, retired)
 		if err != nil {
 			return err
 		}
 		if ok {
-			return structureIssueError{msg: fmt.Sprintf("v2 存储含未清退旧表 %s", retired)}
+			return structureIssueError{msg: fmt.Sprintf("存储含不支持的历史遗留表 %s", retired)}
+		}
+	}
+	for _, forbiddenCol := range []struct{ tbl, col string }{
+		{"assets", "deleted"},
+		{"assets", "archive_reviewed"},
+		{"access_header", "control_revision"},
+		{"access_header", "frozen"},
+		{"access_header", "retired"},
+		{"asset_originals", "redacted_from_rev"},
+	} {
+		has, err := hasColumnQueryer(ctx, q, forbiddenCol.tbl, forbiddenCol.col)
+		if err != nil {
+			return err
+		}
+		if has {
+			return structureIssueError{msg: fmt.Sprintf("表 %s 含已废弃字段 %s", forbiddenCol.tbl, forbiddenCol.col)}
 		}
 	}
 	if err := checkIntPKQueryer(ctx, q, "organizations", "id"); err != nil {
@@ -272,36 +290,43 @@ func verifyV2SQLiteShape(ctx context.Context, q queryer) error {
 		return err
 	}
 	for _, pair := range []struct{ tbl, col string }{
-		{"organization_execution", "background"},
+		{"assets", "lifecycle_state"},
+		{"assets", "retrieval_tier"},
+		{"assets", "archived_at"},
+		{"assets", "archive_op"},
+		{"payloads", "asset_id"},
+		{"payloads", "source_epoch"},
+		{"reclaim_jobs", "asset_id"},
+		{"reclaim_jobs", "created_del_epoch"},
+		{"explicit_links", "rel_type"},
+		{"purge_operations", "barrier_del_epoch"},
+		{"purge_targets", "barrier_source_epoch"},
+		{"scrub_payloads", "reason"},
+		{"controlled_copies", "temp_path"},
+		{"controlled_copies", "destination_path"},
 		{"organizations", "source_epoch"},
 		{"dependencies", "source_epoch"},
-		{"forget_operations", "instance_id"},
-		{"forget_operations", "target_hash"},
-		{"forget_operations", "status"},
+		{"organization_execution", "background"},
+		{"organization_execution", "attempts"},
+		{"organization_execution", "max_attempts"},
+		{"organization_execution", "tokens_used"},
+		{"organization_execution", "max_tokens"},
+		{"organization_execution", "uncertain_state"},
+		{"organization_execution", "last_block_reason"},
+		{"organization_execution", "covered_end_rune"},
 	} {
 		ok, err := hasColumnQueryer(ctx, q, pair.tbl, pair.col)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return structureIssueError{msg: fmt.Sprintf("表 %s 缺少 v2 字段 %s", pair.tbl, pair.col)}
+			return structureIssueError{msg: fmt.Sprintf("表 %s 缺少核心字段 %s", pair.tbl, pair.col)}
 		}
 	}
 	return nil
 }
 
-func verifySQLiteShapeByFormat(ctx context.Context, q queryer, version int) error {
-	switch version {
-	case 1:
-		return verifyFirstVersionSQLiteShape(ctx, q)
-	case 2:
-		return verifyV2SQLiteShape(ctx, q)
-	default:
-		return structureIssueError{msg: fmt.Sprintf("不支持的数据库格式版本 %d", version)}
-	}
-}
-
-func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options) error {
+func checkExistingSQLiteQueryer(ctx context.Context, q queryer) error {
 	var tableCount int
 	if err := q.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tableCount); err != nil {
 		return err
@@ -314,11 +339,8 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options)
 			}
 			return err
 		}
-		if version < MinSQLiteFormat || version > schemaVersion {
-			return errors.New("不支持的数据库格式")
-		}
-		if version < schemaVersion && !options.AllowFormatUpgrade {
-			return ErrFormatUpgradeRequired
+		if version != schemaVersion {
+			return fmt.Errorf("不支持的数据库格式版本 %d（要求 sqlite_format=%d）", version, schemaVersion)
 		}
 		var pageSize, vacuum int
 		if err := q.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
@@ -330,7 +352,7 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options)
 		if pageSize != 16384 || vacuum != 2 {
 			return errors.New("数据库物理格式不匹配")
 		}
-		if err := verifySQLiteShapeByFormat(ctx, q, version); err != nil {
+		if err := verifySQLiteShape(ctx, q); err != nil {
 			var si structureIssueError
 			if errors.As(err, &si) {
 				return fmt.Errorf("不支持的数据库格式: %w", err)
@@ -341,7 +363,7 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer, options Options)
 	return nil
 }
 
-func preverifyExistingSQLiteFile(ctx context.Context, path string, options Options) error {
+func preverifyExistingSQLiteFile(ctx context.Context, path string, _ Options) error {
 	mainInfo, mainErr := os.Stat(path)
 	if mainErr != nil && !errors.Is(mainErr, os.ErrNotExist) {
 		return mainErr
@@ -396,7 +418,7 @@ func preverifyExistingSQLiteFile(ctx context.Context, path string, options Optio
 	if pragmaErr != nil {
 		checkErr = pragmaErr
 	} else {
-		checkErr = checkExistingSQLiteQueryer(ctx, conn, options)
+		checkErr = checkExistingSQLiteQueryer(ctx, conn)
 	}
 	_ = conn.Close()
 	_ = db.Close()
@@ -411,20 +433,31 @@ func preverifyExistingSQLiteFile(ctx context.Context, path string, options Optio
 
 const schema = `
 CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
-INSERT OR IGNORE INTO store_meta VALUES('format',2),('operation_generation',1),('asset_epoch',1);
+INSERT OR IGNORE INTO store_meta VALUES('format',1),('operation_generation',1),('asset_epoch',1),('deletion_epoch',0);
 CREATE TABLE IF NOT EXISTS storage_migration(id TEXT PRIMARY KEY, activated INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS authority_header(singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS payloads(
  id TEXT PRIMARY KEY, operation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('staging','ready','published')),
  content_bytes INTEGER NOT NULL DEFAULT 0, details_bytes INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '',
+ asset_id TEXT NOT NULL DEFAULT '', source_epoch INTEGER NOT NULL DEFAULT 0,
  CHECK(content_bytes>=0 AND details_bytes>=0)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pending_payloads ON payloads(state,operation,id);
+CREATE INDEX IF NOT EXISTS payloads_by_asset ON payloads(asset_id,id);
 CREATE TABLE IF NOT EXISTS content_chunks(
  payload TEXT NOT NULL REFERENCES payloads(id), part INTEGER NOT NULL, ordinal INTEGER NOT NULL,
  bytes BLOB NOT NULL CHECK(length(bytes)<=65536), PRIMARY KEY(payload,part,ordinal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS assets(
  id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
- kind TEXT NOT NULL, payload TEXT NOT NULL REFERENCES payloads(id), deleted INTEGER NOT NULL DEFAULT 0,
+ kind TEXT NOT NULL, payload TEXT NOT NULL REFERENCES payloads(id),
+ lifecycle_state INTEGER NOT NULL DEFAULT 0 CHECK(lifecycle_state IN (0,1)),
+ retrieval_tier INTEGER NOT NULL DEFAULT 0 CHECK(retrieval_tier IN (0,1)),
+ archived_at TEXT NOT NULL DEFAULT '',
+ archive_op TEXT NOT NULL DEFAULT '',
  CHECK(revision>0)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS assets_lifecycle ON assets(lifecycle_state,id);
+CREATE INDEX IF NOT EXISTS assets_archive_op ON assets(archive_op,id) WHERE lifecycle_state=1 AND archive_op<>'';
+CREATE INDEX IF NOT EXISTS assets_retrieval_tier ON assets(retrieval_tier,id) WHERE lifecycle_state=0;
+CREATE INDEX IF NOT EXISTS assets_browse_order ON assets(lifecycle_state,archived_at DESC,updated DESC,id ASC);
 CREATE TABLE IF NOT EXISTS operation_receipts(
  system TEXT NOT NULL, principal TEXT NOT NULL, id TEXT NOT NULL, generation INTEGER NOT NULL,
  kind TEXT NOT NULL, digest TEXT NOT NULL, results BLOB NOT NULL,
@@ -433,14 +466,16 @@ CREATE INDEX IF NOT EXISTS receipt_generation ON operation_receipts(generation);
 CREATE TABLE IF NOT EXISTS semantic_jobs(
  asset TEXT PRIMARY KEY REFERENCES assets(id), revision INTEGER NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reclaim_jobs(
- payload TEXT PRIMARY KEY REFERENCES payloads(id), reason TEXT NOT NULL) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS pending_payloads ON payloads(state,operation,id);
+ payload TEXT PRIMARY KEY REFERENCES payloads(id), reason TEXT NOT NULL,
+ asset_id TEXT NOT NULL DEFAULT '', created_del_epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS reclaim_jobs_asset ON reclaim_jobs(asset_id,created_del_epoch,payload);
 CREATE TABLE IF NOT EXISTS access_header(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), system TEXT NOT NULL, revision INTEGER NOT NULL,
  deletion_epoch INTEGER NOT NULL, stopping INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS explicit_links(
- payload TEXT NOT NULL REFERENCES payloads(id), ordinal INTEGER NOT NULL,target TEXT NOT NULL,
- qualifies INTEGER NOT NULL,start_rune INTEGER NOT NULL,end_rune INTEGER NOT NULL,
+ payload TEXT NOT NULL REFERENCES payloads(id), ordinal INTEGER NOT NULL, target TEXT NOT NULL,
+ rel_type TEXT NOT NULL, qualifies INTEGER NOT NULL CHECK(qualifies IN (0,1)),
+ start_rune INTEGER NOT NULL, end_rune INTEGER NOT NULL,
  PRIMARY KEY(payload,ordinal)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS explicit_target ON explicit_links(target,payload,ordinal);
 CREATE TABLE IF NOT EXISTS source_epochs(id TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID;
@@ -513,10 +548,26 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	}
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(3)
-	s := &Store{jobsChanged: make(chan struct{}), db: db, readers: make(chan struct{}, 2), idleReaders: make([]*sql.Conn, 0, 2), budget: options.Budget, lock: lock, releaseCache: releaseCache, directory: filepath.Dir(path), path: path, readerChanged: make(chan struct{}), activeReaders: map[*sql.Conn]readerLease{}, walNeedsPassive: true, walRetryWake: make(chan struct{}, 1), vecCheckedSeq: map[string]uint64{}, maintenanceWake: make(chan struct{}, 1), lexSessions: map[string]*LexicalRebuildSession{}}
+	s := &Store{
+		jobsChanged:     make(chan struct{}),
+		db:              db,
+		readers:         make(chan struct{}, 2),
+		idleReaders:     make([]*sql.Conn, 0, 2),
+		budget:          options.Budget,
+		lock:            lock,
+		releaseCache:    releaseCache,
+		directory:       filepath.Dir(path),
+		path:            path,
+		readerChanged:   make(chan struct{}),
+		activeReaders:   map[*sql.Conn]readerLease{},
+		walNeedsPassive: true,
+		walRetryWake:    make(chan struct{}, 1),
+		vecCheckedSeq:   map[string]uint64{},
+		maintenanceWake: make(chan struct{}, 1),
+		lexSessions:     map[string]*LexicalRebuildSession{},
+		deliveryLeases:  map[string]*deliveryLeaseEntry{},
+	}
 	s.vecDepleteSeq.Store(1)
-	s.deferForget.Store(options.DeferForgetCompletion)
-	s.deferProbing.Store(options.DeferProbingMutations)
 	fail := func(err error) (*Store, error) { s.Close(); return nil, err }
 	s.writer, err = db.Conn(ctx)
 	if err != nil {
@@ -531,19 +582,19 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		if err = s.writer.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='format'").Scan(&version); err != nil {
 			return fail(errors.New("不支持的数据库格式"))
 		}
-		if version < MinSQLiteFormat || version > schemaVersion {
-			return fail(errors.New("不支持的数据库格式"))
+		if version != schemaVersion {
+			return fail(fmt.Errorf("不支持的数据库格式版本 %d（要求 sqlite_format=%d）", version, schemaVersion))
 		}
-		if version < schemaVersion && !options.AllowFormatUpgrade {
-			return fail(ErrFormatUpgradeRequired)
-		}
-		if err = verifySQLiteShapeByFormat(ctx, s.writer, version); err != nil {
+		if err = verifySQLiteShape(ctx, s.writer); err != nil {
 			var si structureIssueError
 			if errors.As(err, &si) {
 				return fail(fmt.Errorf("不支持的数据库格式: %w", err))
 			}
 			return fail(err)
 		}
+		// Unconditionally establish the 15s delivery lease observation window on every
+		// non-empty existing store open regardless of whether HasPendingPurge is currently true.
+		s.leaseObservationReadyAt = s.now().Add(DefaultDeliveryLeaseTTL)
 	}
 	// 页大小与增量回收必须在新库写入表结构前确定。
 	if _, err = s.writer.ExecContext(ctx, "PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL;"); err != nil {
@@ -603,7 +654,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	if err = s.writer.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='format'").Scan(&version); err != nil {
 		return fail(err)
 	}
-	if version != schemaVersion && !options.AllowFormatUpgrade {
+	if version != schemaVersion {
 		return fail(errors.New("不支持的数据库格式"))
 	}
 	for i := 0; i < 2; i++ {
@@ -619,7 +670,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		s.readers <- struct{}{}
 	}
 	s.allowMaintenanceStart = !options.paused && !options.PauseMaintenance
-	if s.allowMaintenanceStart && !options.DeferForgetCompletion && !options.DeferProbingMutations {
+	if s.allowMaintenanceStart {
 		s.startMaintenance()
 	}
 	return s, nil
@@ -682,13 +733,13 @@ func (s *Store) reader(ctx context.Context) (*readConnection, func(), error) {
 					s.readerReleaseSeq++
 					draining := s.draining
 					walRetry := s.walRetryPending
-					forgetRetry := s.forgetTruncatePending
+					purgeRetry := s.purgeRetryPending
 					s.signalReadersLocked()
 					s.readerMu.Unlock()
 					s.readers <- struct{}{}
 					s.mu.RUnlock()
 					if classOf(ctx) != maintenanceWork {
-						if draining || forgetRetry || s.walBytes()+walTransactionReserve >= walOrdinary {
+						if draining || purgeRetry || s.walBytes()+walTransactionReserve >= walOrdinary {
 							s.wakeMaintenance()
 						} else if walRetry {
 							s.wakeWALRetry()
@@ -817,52 +868,16 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
-func (s *Store) IsMaintenanceDeferred() bool {
-	if s == nil {
-		return false
-	}
-	return s.deferForget.Load() || s.deferProbing.Load()
-}
-
-// HasPendingForget reports whether any committed forget operation is still in
+// HasPendingPurge reports whether any committed purge operation is still in
 // durable state='cleaning' awaiting physical erasure or copy cleanup.
-func (s *Store) HasPendingForget(ctx context.Context) (bool, error) {
+func (s *Store) HasPendingPurge(ctx context.Context) (bool, error) {
 	if s == nil {
 		return false, errors.New("存储不可用")
 	}
 	ctx = workContext(ctx, controlWork)
 	var pending bool
 	err := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning')").Scan(&pending)
+		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning')").Scan(&pending)
 	})
 	return pending, err
-}
-
-func (s *Store) SetOnAdmitted(fn func()) {
-	if s == nil || fn == nil {
-		return
-	}
-	s.onAdmittedMu.Lock()
-	s.onAdmitted = append(s.onAdmitted, fn)
-	s.onAdmittedMu.Unlock()
-}
-
-func (s *Store) EnableForgetCompletion() {
-	if s == nil {
-		return
-	}
-	wasDeferred := s.deferForget.Swap(false)
-	wasProbing := s.deferProbing.Swap(false)
-	if s.allowMaintenanceStart {
-		s.startMaintenance()
-	}
-	if wasDeferred || wasProbing {
-		s.wakeMaintenance()
-	}
-	s.onAdmittedMu.Lock()
-	callbacks := append([]func(){}, s.onAdmitted...)
-	s.onAdmittedMu.Unlock()
-	for _, fn := range callbacks {
-		fn()
-	}
 }

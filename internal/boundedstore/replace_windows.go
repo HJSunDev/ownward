@@ -4,6 +4,8 @@ package boundedstore
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -44,4 +46,31 @@ func replaceDurable(from, to string) error {
 		err = windows.MoveFileEx(a, b, flags)
 	}
 	return err
+}
+
+// publishNoOverwrite publishes from -> to atomically on the same volume without
+// overwriting an existing target. It uses os.Link on NTFS/ReFS and falls back to
+// MoveFileEx without MOVEFILE_REPLACE_EXISTING on volumes without hard links.
+func publishNoOverwrite(from, to string) error {
+	if err := os.Link(from, to); err == nil {
+		return nil
+	} else if errors.Is(err, os.ErrExist) {
+		return err
+	}
+	a, err := windows.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	b, err := windows.UTF16PtrFromString(to)
+	if err != nil {
+		return err
+	}
+	err = windows.MoveFileEx(a, b, windows.MOVEFILE_WRITE_THROUGH)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_FILE_EXISTS) {
+			return os.ErrExist
+		}
+		return fmt.Errorf("当前卷不支持同卷原子防覆盖发布，请先导出至本地卷再拷贝: %w", err)
+	}
+	return nil
 }

@@ -169,7 +169,7 @@ func sourceDigest(ctx context.Context, path string) (string, error) {
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return "", errors.New("迁移来源不是普通文件")
+		return "", errors.New("存储文件不是普通文件")
 	}
 	h := sha256.New()
 	if _, err = copyContext(ctx, h, f); err != nil {
@@ -178,30 +178,63 @@ func sourceDigest(ctx context.Context, path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func copyRegularFile(ctx context.Context, src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("源存储文件不是普通文件")
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = copyContext(ctx, out, in)
+	err = errors.Join(err, out.Sync(), out.Close())
+	return err
+}
+
+func recoverCopiedSQLiteWAL(ctx context.Context, dbPath string) error {
+	db, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA mmap_size=0; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE; PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		return err
+	}
+	return nil
+}
+
 func OpenDeployment(ctx context.Context, root string, options DeploymentOptions) (*Store, error) {
 	if !filepath.IsAbs(root) || options.Budget == nil {
 		return nil, errors.New("缺少绝对资料目录或共享预算")
 	}
 	root = filepath.Clean(root)
-	if blocked, reason, bErr := checkLegacyBlockingArtifacts(root); bErr != nil {
-		return nil, bErr
-	} else if blocked {
-		return nil, errors.New(reason)
-	}
 
 	borrowedOuter := options.Lease != nil
 	if !borrowedOuter {
 		if _, sErr := os.Lstat(filepath.Join(root, "storage.json")); errors.Is(sErr, os.ErrNotExist) {
 			if _, iErr := os.Lstat(filepath.Join(root, ".init.json")); errors.Is(iErr, os.ErrNotExist) {
 				if _, rErr := os.Lstat(filepath.Join(root, "restore.json")); errors.Is(rErr, os.ErrNotExist) {
-					if _, mErr := os.Lstat(filepath.Join(root, "migrate.json")); errors.Is(mErr, os.ErrNotExist) {
-						blank, bErr := isBlankDeploymentRoot(root)
-						if bErr != nil {
-							return nil, bErr
-						}
-						if !blank {
-							return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开或隐式迁移")
-						}
+					blank, bErr := isBlankDeploymentRoot(root)
+					if bErr != nil {
+						return nil, bErr
+					}
+					if !blank {
+						return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开")
 					}
 				}
 			}
@@ -233,11 +266,6 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 		return nil, errors.New("备份恢复尚未完成，请使用同一备份继续恢复")
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
-	}
-	if blocked, reason, bErr := checkLegacyBlockingArtifacts(root); bErr != nil {
-		return nil, bErr
-	} else if blocked {
-		return nil, errors.New(reason)
 	}
 
 	initPath := filepath.Join(root, ".init.json")
@@ -284,11 +312,6 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 		}
 	}
 
-	// Reconcile any migrate.json cutpoints under exclusive assets/.ownward.lock!
-	if err := reconcileMigrationOnOpenLocked(ctx, root, pointerErr == nil, pointer, options); err != nil {
-		return nil, err
-	}
-
 	if options.Assess != nil && pointerErr == nil {
 		ins, iErr := InspectDeployment(ctx, root, InspectOptions{LockHeld: true})
 		if iErr != nil {
@@ -307,7 +330,7 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			return nil, bErr
 		}
 		if !blank {
-			return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开或隐式迁移")
+			return nil, errors.New("资料目录非空但缺少活动存储指针，拒绝作为新库打开")
 		}
 		if err := resourcebudget.CheckFree(filepath.Join(root, "storage.json"), 64*uint64(resourcebudget.MiB)); err != nil {
 			return nil, err
@@ -388,11 +411,16 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 	if err = s.checkActivated(ctx, id); err != nil {
 		return nil, err
 	}
+	if !initializingFresh && strings.TrimSpace(options.VectorSpace) != "" {
+		if err = s.EnsureEmptyDerivedSpaceInitialized(ctx, options.VectorSpace); err != nil {
+			return nil, err
+		}
+	}
 	s.root = root
 	s.storeID = id
 	s.lock = lock
 	s.allowMaintenanceStart = !options.paused && !options.PauseMaintenance
-	if s.allowMaintenanceStart && !options.DeferForgetCompletion && !options.DeferProbingMutations {
+	if s.allowMaintenanceStart {
 		s.startMaintenance()
 	}
 	owned = true
@@ -416,7 +444,7 @@ func (s *Store) beginMigration(ctx context.Context, id string) error {
 		return err
 	}
 	if count != 1 {
-		return errors.New("目标含有其他迁移身份")
+		return errors.New("目标含有其他活动身份")
 	}
 	return nil
 }
@@ -427,7 +455,7 @@ func (s *Store) checkActivated(ctx context.Context, id string) error {
 		return err
 	}
 	if !active {
-		return errors.New("迁移目标尚未激活")
+		return errors.New("存储尚未激活")
 	}
 	return nil
 }
@@ -439,7 +467,7 @@ func (s *Store) activateMigration(ctx context.Context, id string) error {
 			return err
 		}
 		if n, err := r.RowsAffected(); err != nil || n != 1 {
-			return errors.New("迁移身份不存在")
+			return errors.New("活动身份不存在")
 		}
 		return nil
 	})

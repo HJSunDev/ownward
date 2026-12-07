@@ -15,6 +15,26 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 )
 
+func execPurgeAssetForTest(t *testing.T, ctx context.Context, s *Store, opID, id string, rev uint64) {
+	t.Helper()
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: opID,
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: id, ExpectedRevision: rev}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func purgeStateForTest(ctx context.Context, s *Store, opID string) (string, error) {
+	rec, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionStatus,
+		OperationID: opID,
+	})
+	return rec.State, err
+}
+
 func publishTestAsset(t *testing.T, s *Store, id, text string) contract.AssetMeta {
 	t.Helper()
 	op := operation("pub-" + id)
@@ -65,22 +85,17 @@ func TestLexicalWorkspaceForgetActiveSessionYieldsBeforeComplete(t *testing.T) {
 		t.Fatalf("fixture: expected tracked assets=1 and wiped doc_terms=0, got assets=%d terms=%d", trackedAssets, trackedTerms)
 	}
 
-	if err = s.StageForget(ctx, "d3-forget", []ForgetTarget{{ID: meta.ID, Revision: meta.Revision}}); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.CommitForget(ctx, "d3-forget"); err != nil {
-		t.Fatal(err)
-	}
+	execPurgeAssetForTest(t, ctx, s, "d3-forget", meta.ID, meta.Revision)
 	if err = s.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	state, err := s.ForgetState(ctx, "d3-forget")
+	state, err := purgeStateForTest(ctx, s, "d3-forget")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state != "complete" {
-		t.Fatalf("expected forget state=complete after session yielded workspace, got %s", state)
+	if state != "completed" {
+		t.Fatalf("expected purge state=completed after session yielded workspace, got %s", state)
 	}
 	if _, statErr := os.Stat(session.path); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected lexical scratch file %s to be physically removed before complete, statErr=%v", session.path, statErr)
@@ -122,23 +137,18 @@ func TestLexicalWorkspaceForgetRetiresPostCloseLockedFileAndHoldsWhileBusy(t *te
 	}
 	path := handle.Name()
 
-	// Part A: Release external handle BEFORE forget (exact TestD3R3CompletedRebuildAndForgetRetiresScratch).
+	// Part A: Release external handle BEFORE purge (exact TestD3R3CompletedRebuildAndForgetRetiresScratch).
 	_ = handle.Close()
-	if err = s.StageForget(ctx, "closed-workspace-forget", []ForgetTarget{{ID: meta.ID, Revision: meta.Revision}}); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.CommitForget(ctx, "closed-workspace-forget"); err != nil {
-		t.Fatal(err)
-	}
+	execPurgeAssetForTest(t, ctx, s, "closed-workspace-forget", meta.ID, meta.Revision)
 	if err = s.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	state, err := s.ForgetState(ctx, "closed-workspace-forget")
+	state, err := purgeStateForTest(ctx, s, "closed-workspace-forget")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state != "complete" {
-		t.Fatalf("expected forget state=complete once unlocked workspace retired, got %s", state)
+	if state != "completed" {
+		t.Fatalf("expected purge state=completed once unlocked workspace retired, got %s", state)
 	}
 	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected post-close workspace %s to be deleted before complete, statErr=%v", path, statErr)
@@ -176,11 +186,12 @@ func TestLexicalWorkspaceForgetRetiresPostCloseLockedFileAndHoldsWhileBusy(t *te
 	}
 	path2 := handle2.Name()
 
-	if err = sB.StageForget(ctx, "busy-workspace-forget", []ForgetTarget{{ID: meta2.ID, Revision: meta2.Revision}}); err != nil {
-		_ = handle2.Close()
-		t.Fatal(err)
-	}
-	if err = sB.CommitForget(ctx, "busy-workspace-forget"); err != nil {
+	if _, err = sB.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "busy-workspace-forget",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: meta2.ID, ExpectedRevision: meta2.Revision}},
+	}); err != nil {
 		_ = handle2.Close()
 		t.Fatal(err)
 	}
@@ -189,27 +200,27 @@ func TestLexicalWorkspaceForgetRetiresPostCloseLockedFileAndHoldsWhileBusy(t *te
 		t.Fatal(err)
 	}
 	if _, statErr := os.Stat(path2); statErr == nil {
-		// On Windows where open handle blocks unlink, forget MUST NOT claim 'complete'!
-		midState, sErr := sB.ForgetState(ctx, "busy-workspace-forget")
+		// On Windows where open handle blocks unlink, purge MUST NOT claim 'completed'!
+		midState, sErr := purgeStateForTest(ctx, sB, "busy-workspace-forget")
 		if sErr != nil {
 			_ = handle2.Close()
 			t.Fatal(sErr)
 		}
 		if midState != "cleaning" {
 			_ = handle2.Close()
-			t.Fatalf("expected forget state='cleaning' while OS handle blocks removal, got %s", midState)
+			t.Fatalf("expected purge state='cleaning' while OS handle blocks removal, got %s", midState)
 		}
 	}
 	_ = handle2.Close()
 	if err = sB.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	finalState, err := sB.ForgetState(ctx, "busy-workspace-forget")
+	finalState, err := purgeStateForTest(ctx, sB, "busy-workspace-forget")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if finalState != "complete" {
-		t.Fatalf("expected forget state='complete' after external handle closed, got %s", finalState)
+	if finalState != "completed" {
+		t.Fatalf("expected purge state='completed' after external handle closed, got %s", finalState)
 	}
 	if _, statErr := os.Stat(path2); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected %s to be deleted after handle release, statErr=%v", path2, statErr)
@@ -248,11 +259,12 @@ func TestLexicalWorkspaceCrashContinuationAndZeroNormalResidue(t *testing.T) {
 		t.Fatalf("expected 0 lexical_workspace ledger rows after clean rebuild, got %d", ledgerLeftovers)
 	}
 
-	if err := s.StageForget(ctx, "crash-forget", []ForgetTarget{{ID: meta.ID, Revision: meta.Revision}}); err != nil {
-		_ = s.Close()
-		t.Fatal(err)
-	}
-	if err := s.CommitForget(ctx, "crash-forget"); err != nil {
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "crash-forget",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: meta.ID, ExpectedRevision: meta.Revision}},
+	}); err != nil {
 		_ = s.Close()
 		t.Fatal(err)
 	}
@@ -293,12 +305,13 @@ func TestLexicalWorkspaceCrashContinuationAndZeroNormalResidue(t *testing.T) {
 	}
 	defer s2.Close()
 
+	s2.advanceClockForTest(16 * time.Second)
 	if err := s2.DrainMaintenance(ctx); err != nil {
 		_ = extHandle.Close()
 		t.Fatal(err)
 	}
 	if _, statErr := os.Stat(crashPath); statErr == nil {
-		st, fErr := s2.ForgetState(ctx, "crash-forget")
+		st, fErr := purgeStateForTest(ctx, s2, "crash-forget")
 		if fErr != nil {
 			_ = extHandle.Close()
 			t.Fatal(fErr)
@@ -312,12 +325,12 @@ func TestLexicalWorkspaceCrashContinuationAndZeroNormalResidue(t *testing.T) {
 	if err := s2.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	st, err := s2.ForgetState(ctx, "crash-forget")
+	st, err := purgeStateForTest(ctx, s2, "crash-forget")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st != "complete" {
-		t.Fatalf("expected crash-forget to reach 'complete' once crash workspace released, got %s", st)
+	if st != "completed" {
+		t.Fatalf("expected crash-forget to reach 'completed' once crash workspace released, got %s", st)
 	}
 	if _, statErr := os.Stat(crashPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected crash workspace %s to be physically deleted, statErr=%v", crashPath, statErr)
@@ -355,12 +368,7 @@ func TestPostFenceWorkspaceIndependentCompletionAndBookkeepingRetry(t *testing.T
 				if err = old.VerifyAndRepairOnline(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err = s.StageForget(ctx, "review-forget", []ForgetTarget{{ID: dropped.ID, Revision: dropped.Revision}}); err != nil {
-					t.Fatal(err)
-				}
-				if err = s.CommitForget(ctx, "review-forget"); err != nil {
-					t.Fatal(err)
-				}
+				execPurgeAssetForTest(t, ctx, s, "review-forget", dropped.ID, dropped.Revision)
 				if _, err = os.Stat(old.path); !os.IsNotExist(err) {
 					t.Fatalf("pre-barrier file was not retired: %v", err)
 				}
@@ -392,12 +400,12 @@ func TestPostFenceWorkspaceIndependentCompletionAndBookkeepingRetry(t *testing.T
 						_ = fresh.Close()
 						t.Fatal(err)
 					}
-					activeState, err := s.ForgetState(ctx, "review-forget")
+					activeState, err := purgeStateForTest(ctx, s, "review-forget")
 					if err != nil {
 						_ = fresh.Close()
 						t.Fatal(err)
 					}
-					if activeState != "complete" {
+					if activeState != "completed" {
 						_ = fresh.Close()
 						t.Fatalf("expected post-barrier workspace not to block review-forget completion, got %s", activeState)
 					}
@@ -427,11 +435,11 @@ func TestPostFenceWorkspaceIndependentCompletionAndBookkeepingRetry(t *testing.T
 						t.Fatal(err)
 					}
 				}
-				after, err := s.ForgetState(ctx, "review-forget")
+				after, err := purgeStateForTest(ctx, s, "review-forget")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if after != "complete" {
+				if after != "completed" {
 					t.Fatalf("transient fault cleared, no handles remain: cleanup did not converge (state=%s)", after)
 				}
 				files, _ := filepath.Glob(filepath.Join(filepath.Dir(p), "lexical-rebuild-*"))
@@ -551,12 +559,7 @@ func TestPostFenceWorkspaceNeverPersistsForgottenAggregate(t *testing.T) {
 				t.Fatal("empty fixture")
 			}
 
-			if err = s.StageForget(ctx, "already-fenced", []ForgetTarget{{ID: gone.ID, Revision: gone.Revision}}); err != nil {
-				t.Fatal(err)
-			}
-			if err = s.CommitForget(ctx, "already-fenced"); err != nil {
-				t.Fatal(err)
-			}
+			execPurgeAssetForTest(t, ctx, s, "already-fenced", gone.ID, gone.Revision)
 			if drainFirst {
 				if err = s.DrainMaintenance(ctx); err != nil {
 					t.Fatal(err)
@@ -595,7 +598,7 @@ func TestPostFenceWorkspaceNeverPersistsForgottenAggregate(t *testing.T) {
 				<-done
 				t.Fatal(err)
 			}
-			state, err := s.ForgetState(ctx, "already-fenced")
+			state, err := purgeStateForTest(ctx, s, "already-fenced")
 			if err != nil {
 				close(proceed)
 				<-done
@@ -626,8 +629,8 @@ func TestPostFenceWorkspaceNeverPersistsForgottenAggregate(t *testing.T) {
 			if scanErr := <-done; scanErr != nil {
 				t.Fatal(scanErr)
 			}
-			if state != "complete" {
-				t.Fatalf("expected post-fence clean session to allow forget completion, got %s", state)
+			if state != "completed" {
+				t.Fatalf("expected post-fence clean session to allow purge completion, got %s", state)
 			}
 			if targets != 0 || survivors != 1 || matchedExact != 0 || matchedAnyPID != 0 {
 				t.Fatalf("unexpected scratch state: targets=%d survivors=%d matchedExact=%d matchedAnyPID=%d", targets, survivors, matchedExact, matchedAnyPID)
@@ -652,12 +655,7 @@ func TestScratchCleanupErrorObservableBlocksAndResumesInProcess(t *testing.T) {
 	if err = s.writer.QueryRowContext(ctx, "SELECT i.id FROM assets a JOIN lexical_payload_ids i ON i.payload=a.payload WHERE a.id=?", gone.ID).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.StageForget(ctx, "already-fenced", []ForgetTarget{{ID: gone.ID, Revision: gone.Revision}}); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.CommitForget(ctx, "already-fenced"); err != nil {
-		t.Fatal(err)
-	}
+	execPurgeAssetForTest(t, ctx, s, "already-fenced", gone.ID, gone.Revision)
 
 	l, err := s.NewLexicalRebuildSession(ctx)
 	if err != nil {
@@ -688,27 +686,27 @@ func TestScratchCleanupErrorObservableBlocksAndResumesInProcess(t *testing.T) {
 	if err = s.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	stateDuringFault, err := s.ForgetState(ctx, "already-fenced")
+	stateDuringFault, err := purgeStateForTest(ctx, s, "already-fenced")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stateDuringFault != "cleaning" {
-		t.Fatalf("expected forget to remain 'cleaning' while scratch cleanup fault is active, got %s", stateDuringFault)
+		t.Fatalf("expected purge to remain 'cleaning' while scratch cleanup fault is active, got %s", stateDuringFault)
 	}
 
-	// Clear temporary fault -> same-process DrainMaintenance cleans scratch tables and completes forget without restart!
+	// Clear temporary fault -> same-process DrainMaintenance cleans scratch tables and completes purge without restart!
 	if _, err = l.db.ExecContext(ctx, "DROP TRIGGER review_stop_cleanup"); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	stateAfterClear, err := s.ForgetState(ctx, "already-fenced")
+	stateAfterClear, err := purgeStateForTest(ctx, s, "already-fenced")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stateAfterClear != "complete" {
-		t.Fatalf("expected forget to reach 'complete' in-process after clearing scratch fault, got %s", stateAfterClear)
+	if stateAfterClear != "completed" {
+		t.Fatalf("expected purge to reach 'completed' in-process after clearing scratch fault, got %s", stateAfterClear)
 	}
 	var remExpected, remAccum int
 	if err = l.db.QueryRowContext(ctx, "SELECT count(*) FROM expected_payloads").Scan(&remExpected); err != nil {

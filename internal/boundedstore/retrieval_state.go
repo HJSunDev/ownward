@@ -101,7 +101,7 @@ func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) 
 	e := s.view(ctx, func(q queryer) error {
 		rows, e := q.QueryContext(ctx, `SELECT j.asset
  FROM semantic_jobs j
- CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision
  LEFT JOIN derived_state d ON d.singleton=1
  LEFT JOIN organization_execution x ON x.asset=j.asset
  WHERE (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>coalesce(d.generation,'')
@@ -159,7 +159,7 @@ func (s *Store) ShortVectorCandidatesAt(ctx context.Context, maxBytes int64, lim
  coalesce((SELECT organization FROM organization_heads WHERE gen_id=? AND asset=a.id), coalesce(o.id,0)),
  coalesce(o.id,0), coalesce(o.work_id,''), coalesce(o.status,'')
  FROM semantic_jobs j
- CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision
  CROSS JOIN payloads p ON p.id=a.payload
  LEFT JOIN organization_execution x ON x.asset=j.asset
  LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active'
@@ -175,11 +175,14 @@ func (s *Store) ShortVectorCandidatesAt(ctx context.Context, maxBytes int64, lim
 		for rows.Next() {
 			var m contract.AssetMeta
 			var created, updated, workID, status string
+			var lifecycleInt, tierInt int
 			var srcEpoch uint64
 			var headID, orgID int64
-			if e := rows.Scan(&m.ID, &m.Revision, &created, &updated, &m.Kind, &m.ContentBytes, &m.ContentSHA256, &srcEpoch, &headID, &orgID, &workID, &status); e != nil {
+			if e := rows.Scan(&m.ID, &m.Revision, &created, &updated, &m.Kind, &lifecycleInt, &tierInt, &m.ArchivedAt, &m.ArchiveOp, &m.ContentBytes, &m.ContentSHA256, &srcEpoch, &headID, &orgID, &workID, &status); e != nil {
 				return e
 			}
+			m.LifecycleState = decodeLifecycleState(lifecycleInt)
+			m.RetrievalTier = decodeRetrievalTier(tierInt)
 			if orgID != 0 {
 				var hdrBlob []byte
 				if e := q.QueryRowContext(ctx, "SELECT data FROM organization_headers WHERE organization=?", orgID).Scan(&hdrBlob); e == nil {
@@ -236,7 +239,7 @@ func (s *Store) NextShortVectorLeaseWakeAfter(ctx context.Context, maxBytes int6
 		rows, e := q.QueryContext(ctx, `SELECT x.expires, coalesce(o.id,0)
  FROM organization_execution x
  CROSS JOIN semantic_jobs j ON j.asset=x.asset
- CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+ CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision
  CROSS JOIN payloads p ON p.id=a.payload
  LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active'
  WHERE p.content_bytes>0 AND p.content_bytes<=?

@@ -784,7 +784,7 @@ func measureCandidateDeployment(ctx context.Context, dataDir, archiveDir, author
 	_ = db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount)
 
 	var liveAssets, activeOrgs, vecCount, memberCount, blockCount, filterPageCount, deltaCount int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM live_assets WHERE deleted=0").Scan(&liveAssets); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM live_assets").Scan(&liveAssets); err != nil {
 		return out, err
 	}
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM derived_state d JOIN generations g ON g.id=d.generation JOIN organizations o ON o.gen_id=g.seq AND o.state='active' WHERE d.singleton=1`).Scan(&activeOrgs); err != nil {
@@ -904,7 +904,7 @@ func measureCandidateDeployment(ctx context.Context, dataDir, archiveDir, author
 			"vector_members": true, "vector_member_owner": true, "vector_filter_pages": true,
 			"derived_reclaim": true, "graph_links": true, "graph_forward": true, "graph_reverse": true,
 			"graph_explicit": true, "graph_units": true, "graph_unit_fingerprint": true,
-			"graph_names": true, "navigation_cursors": true, "cursor_expiry": true, "organization_heads": true,
+			"graph_names": true, "organization_heads": true,
 		}
 		for rows.Next() {
 			var name, ptype string

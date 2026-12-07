@@ -10,13 +10,17 @@ import (
 
 // AssetMeta 不携带正文或可随正文增长的场景、来源和关系列表。
 type AssetMeta struct {
-	ID            string
-	Revision      uint64
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	Kind          domain.InformationKind
-	ContentBytes  int64
-	ContentSHA256 string
+	ID             string
+	Revision       uint64
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	Kind           domain.InformationKind
+	LifecycleState string
+	RetrievalTier  string
+	ArchivedAt     string
+	ArchiveOp      string
+	ContentBytes   int64
+	ContentSHA256  string
 }
 
 type AssetPage struct {

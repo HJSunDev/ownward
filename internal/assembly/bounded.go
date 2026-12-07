@@ -22,9 +22,6 @@ func compatibilityCheckError(v CompatibilityVerdict) error {
 	case ActionUpgradeRequired:
 		return &CompatibilityError{Err: ErrUpgradeRequired, Verdict: v}
 	default:
-		if v.Inspection.LegacyRetired || (v.Inspection.HasControl && v.Inspection.ControlState.Access != nil && v.Inspection.ControlState.Access.Handoff != nil && v.Inspection.ControlState.Access.Handoff.Phase == "retired") {
-			return informationcontrol.ErrInactive
-		}
 		return &CompatibilityError{Err: ErrIncompatibleStore, Verdict: v}
 	}
 }
@@ -55,8 +52,7 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 		return nil, e
 	}
 	options := boundedstore.Options{
-		Budget:             budget,
-		AllowFormatUpgrade: false,
+		Budget: budget,
 	}
 	if request.AllowDerivedRebuild {
 		options.PauseMaintenance = true
@@ -111,7 +107,7 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 			if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
 				compatErr = iErr
 			}
-		} else if !ins.HasUnfinishedInit && !(ins.HasMigrationJournal && ins.StoreID != "") {
+		} else if !ins.HasUnfinishedInit {
 			compatErr = checkVerdict(AssessCompatibility(ins, targetContract))
 		}
 		vecWg.Wait()
@@ -146,12 +142,9 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 			return nil, errors.New("不支持的备份格式")
 		}
 		if _, e = boundedstore.RestoreArchiveWithOptions(context.Background(), request.RestoreBackup, request.DataDir, boundedstore.RestoreOptions{
-			Options:             options,
-			NewSystemID:         request.RestoreNewSystemID,
-			DropDrafts:          request.RestoreDropDrafts,
-			DraftExportManifest: request.RestoreDraftExport,
-			DataContract:        &targetContract,
-			InitialControl:      &initial,
+			Options:        options,
+			DataContract:   &targetContract,
+			InitialControl: &initial,
 		}); e != nil {
 			return nil, e
 		}
@@ -165,7 +158,7 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 			if !errors.Is(iErr, boundedstore.ErrNeedsExclusiveRecovery) {
 				return nil, iErr
 			}
-		} else if !ins.HasUnfinishedInit && !(ins.HasMigrationJournal && ins.StoreID != "") {
+		} else if !ins.HasUnfinishedInit {
 			verdict := AssessCompatibility(ins, targetContract)
 			if err := checkVerdict(verdict); err != nil {
 				return nil, err

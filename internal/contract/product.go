@@ -182,6 +182,7 @@ type ProductCapability interface {
 	SubmitSemanticBatch(context.Context, []semantics.Submission) ([]SemanticSubmissionResult, error)
 	SemanticStatus() map[string]int
 	Organization(string) (OrganizationState, error)
+	LifecycleControl
 }
 
 // DeferredOrganizationV1 opts a capable host into leased organization work.

@@ -3,11 +3,16 @@ package boundedstore
 import (
 	"context"
 	"errors"
-	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"io"
+
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
 func (s *Store) OpenRange(ctx context.Context, id string, revision uint64, start, end int64) (io.ReadCloser, error) {
+	return s.OpenRangeScope(ctx, id, revision, start, end, false)
+}
+
+func (s *Store) OpenRangeScope(ctx context.Context, id string, revision uint64, start, end int64, includeArchived bool) (io.ReadCloser, error) {
 	release, e := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, 2*ChunkBytes, false)
 	if e != nil {
 		return nil, e
@@ -18,12 +23,20 @@ func (s *Store) OpenRange(ctx context.Context, id string, revision uint64, start
 		return nil, e
 	}
 	finish := func() { done(); release() }
+	viewName := "live_assets"
+	if includeArchived {
+		viewName = "searchable_assets"
+	}
 	var payload string
 	var length int64
-	e = q.QueryRowContext(ctx, "SELECT a.payload,p.content_bytes FROM live_assets a JOIN payloads p ON p.id=a.payload WHERE a.id=? AND a.deleted=0 AND a.revision=?", id, revision).Scan(&payload, &length)
+	var lifecycleInt int
+	e = q.QueryRowContext(ctx, "SELECT a.payload,p.content_bytes,a.lifecycle_state FROM "+viewName+" a JOIN payloads p ON p.id=a.payload WHERE a.id=? AND a.revision=?", id, revision).Scan(&payload, &length, &lifecycleInt)
 	if e != nil {
 		finish()
 		return nil, e
+	}
+	if includeArchived && lifecycleInt == 1 {
+		recordDeliveryAllowArchived(ctx)
 	}
 	if start < 0 || end < start || end > length {
 		finish()

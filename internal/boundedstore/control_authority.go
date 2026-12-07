@@ -37,7 +37,6 @@ type persistedControlHeader struct {
 	ActiveKernelGeneration string                            `json:"active_kernel_generation"`
 	ConfirmSecret          string                            `json:"confirm_secret,omitempty"`
 	InformationControl     *contract.InformationControlState `json:"information_control,omitempty"`
-	Access                 *contract.LegacyAccessState       `json:"access,omitempty"`
 }
 
 func encodePersistedControlHeader(h contract.ControlState) ([]byte, error) {
@@ -48,7 +47,6 @@ func encodePersistedControlHeader(h contract.ControlState) ([]byte, error) {
 		ActiveKernelGeneration: h.ActiveKernelGeneration,
 		ConfirmSecret:          h.ConfirmSecret,
 		InformationControl:     h.InformationControl,
-		Access:                 h.Access,
 	})
 }
 
@@ -64,8 +62,38 @@ func decodePersistedControlHeader(data []byte) (contract.ControlState, error) {
 		ActiveKernelGeneration: raw.ActiveKernelGeneration,
 		ConfirmSecret:          raw.ConfirmSecret,
 		InformationControl:     raw.InformationControl,
-		Access:                 raw.Access,
 	}, nil
+}
+
+func readSystemAndConfirmSecret(ctx context.Context, q queryer) (string, string, uint64, error) {
+	var data []byte
+	if err := q.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&data); err != nil {
+		return "", "", 0, err
+	}
+	cs, err := decodePersistedControlHeader(data)
+	if err != nil {
+		return "", "", 0, err
+	}
+	sysID := ""
+	var delEpoch uint64
+	if cs.InformationControl != nil {
+		sysID = strings.TrimSpace(cs.InformationControl.SystemID)
+		delEpoch = cs.InformationControl.DeletionRevision
+	}
+	var accSys string
+	var accDel uint64
+	if aErr := q.QueryRowContext(ctx, "SELECT system, deletion_epoch FROM access_header WHERE singleton=1").Scan(&accSys, &accDel); aErr == nil {
+		if sysID == "" {
+			sysID = strings.TrimSpace(accSys)
+		}
+		if accDel > delEpoch {
+			delEpoch = accDel
+		}
+	}
+	if sysID == "" || len(cs.ConfirmSecret) != 64 {
+		return "", "", 0, sql.ErrNoRows
+	}
+	return sysID, cs.ConfirmSecret, delEpoch, nil
 }
 
 // OpenControlAuthority opens or initializes the single-system local authority header.
@@ -125,6 +153,9 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 			if _, e = tx.ExecContext(ctx, "INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping) VALUES(1,?,?,?,0) ON CONFLICT(singleton) DO UPDATE SET system=excluded.system,revision=max(access_header.revision,excluded.revision),deletion_epoch=max(access_header.deletion_epoch,excluded.deletion_epoch)", h.InformationControl.SystemID, h.Revision, h.InformationControl.DeletionRevision); e != nil {
 				return e
 			}
+			if _, e = tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('deletion_epoch',?) ON CONFLICT(key) DO UPDATE SET value=max(store_meta.value,excluded.value)", h.InformationControl.DeletionRevision); e != nil {
+				return e
+			}
 		} else {
 			var b []byte
 			if e := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&b); e != nil {
@@ -139,7 +170,7 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 				return e
 			}
 			if !policy.AcceptCompatible && (h.ActiveComposition != initial.ActiveComposition || h.ActiveKernelGeneration != initial.ActiveKernelGeneration) {
-				return errors.New("存储的组合身份不兼容，需要显式迁移")
+				return errors.New("存储的组合身份不兼容")
 			}
 			if h.InformationControl == nil || strings.TrimSpace(h.InformationControl.SystemID) == "" {
 				if mustAlreadyHaveControl {
@@ -180,6 +211,9 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 			if _, aErr := tx.ExecContext(ctx, "INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping) VALUES(1,?,?,?,0) ON CONFLICT(singleton) DO UPDATE SET system=excluded.system,revision=max(access_header.revision,excluded.revision),deletion_epoch=max(access_header.deletion_epoch,excluded.deletion_epoch)", h.InformationControl.SystemID, h.Revision, h.InformationControl.DeletionRevision); aErr != nil {
 				return aErr
 			}
+			if _, aErr := tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('deletion_epoch',?) ON CONFLICT(key) DO UPDATE SET value=max(store_meta.value,excluded.value)", h.InformationControl.DeletionRevision); aErr != nil {
+				return aErr
+			}
 		}
 		var hasInst bool
 		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key='instance_id')").Scan(&hasInst); e != nil {
@@ -199,12 +233,25 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 			if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM derived_state WHERE singleton=1)").Scan(&hasGen); e != nil {
 				return e
 			}
-			mode := DerivedStateEmpty
-			if hasGen {
-				mode = DerivedStatePopulated
+			// Never overwrite an incompatible existing derived_schema/derived_layout when
+			// opening under AllowDerivedRebuild (offline backup or pending from-scratch rebuild):
+			// only FinishRebuildCatchUp may promote store_compat after rebuilding from scratch.
+			canWriteCompat := true
+			if exists && hasGen {
+				derivedCompat, cErr := isCurrentDerivedContractQueryer(ctx, tx)
+				if cErr != nil {
+					return cErr
+				}
+				canWriteCompat = derivedCompat
 			}
-			if e := writeStoreCompatTx(ctx, tx, *policy.DataContract, mode); e != nil {
-				return e
+			if canWriteCompat {
+				mode := DerivedStateEmpty
+				if hasGen {
+					mode = DerivedStatePopulated
+				}
+				if e := writeStoreCompatTx(ctx, tx, *policy.DataContract, mode); e != nil {
+					return e
+				}
 			}
 		}
 		return nil
@@ -295,6 +342,9 @@ func (a *ControlAuthority) CompareAndSwapControl(expected uint64, next contract.
 			}
 			if _, e := tx.ExecContext(ctx, "INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping) VALUES(1,?,?,?,0) ON CONFLICT(singleton) DO UPDATE SET revision=max(access_header.revision,excluded.revision),deletion_epoch=max(access_header.deletion_epoch,excluded.deletion_epoch)",
 				next.InformationControl.SystemID, next.Revision, next.InformationControl.DeletionRevision); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('deletion_epoch',?) ON CONFLICT(key) DO UPDATE SET value=max(store_meta.value,excluded.value)", next.InformationControl.DeletionRevision); e != nil {
 				return e
 			}
 		}

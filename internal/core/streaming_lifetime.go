@@ -80,13 +80,13 @@ func (s *StreamingAssets) cleanDeliveryMaterials(all bool) error {
 	// Executions finish their temporary parsing/building before cleanup can
 	// complete. Network delivery is outside this barrier.
 	s.deliveryMu.Lock()
-	defer s.deliveryMu.Unlock()
 	s.materialMu.Lock()
 	list := make([]*deliveryMaterials, 0, len(s.materials))
 	for d := range s.materials {
 		list = append(list, d)
 	}
 	s.materialMu.Unlock()
+	s.deliveryMu.Unlock()
 	var result error
 	for _, d := range list {
 		d.mu.Lock()

@@ -1489,7 +1489,9 @@ func (s *StreamingAssets) navigateTool(ctx context.Context, args streamjson.Node
 	}
 	return s.buildVerifiedRetrieval(ctx, true, func(ctx context.Context, w io.Writer) error {
 		generation, _, e := s.Store.Generation(ctx)
-		if e != nil {
+		if errors.Is(e, sql.ErrNoRows) {
+			generation = ""
+		} else if e != nil {
 			return e
 		}
 		page, e := s.Store.NavigatePage(ctx, generation, input.Start, input.Types, input.Depth, input.Limit)
@@ -1499,7 +1501,7 @@ func (s *StreamingAssets) navigateTool(ctx context.Context, args streamjson.Node
 		result := contract.NavigationResult{Continuation: page.Continuation, Incomplete: page.Incomplete, Nodes: []NavigationNode{}, Edges: []contract.NavigationEdge{}}
 		ids := map[string]bool{}
 		for _, id := range input.Start {
-			if strings.HasPrefix(id, "nav2:") || strings.HasPrefix(id, "nav3:") {
+			if strings.HasPrefix(id, "nav3:") {
 				continue
 			}
 			ids[id] = true
@@ -1522,12 +1524,14 @@ func (s *StreamingAssets) navigateTool(ctx context.Context, args streamjson.Node
 				return e
 			}
 			n := NavigationNode{ID: id, Kind: m.Kind, Summary: r.Summary, Contexts: r.Contexts, UpdatedAt: m.UpdatedAt}
-			if v, e := s.Store.CurrentOrganization(ctx, generation, id); e == nil {
-				record, e := s.Store.RecordHeader(ctx, v)
-				if e != nil {
-					return e
+			if generation != "" {
+				if v, e := s.Store.CurrentOrganization(ctx, generation, id); e == nil {
+					record, e := s.Store.RecordHeader(ctx, v)
+					if e != nil {
+						return e
+					}
+					n.Cues = record.Analysis.Cues
 				}
-				n.Cues = record.Analysis.Cues
 			}
 			result.Nodes = append(result.Nodes, n)
 		}

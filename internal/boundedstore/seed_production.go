@@ -186,7 +186,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 		}
 		prep := func(q string) (*sql.Stmt, error) { return tx.PrepareContext(ctx, q) }
 
-		stmtPayload, err := prep("INSERT INTO payloads(id,operation,state,content_bytes,details_bytes,digest) VALUES(?,'seed','published',?,?,?)")
+		stmtPayload, err := prep("INSERT INTO payloads(id,operation,state,content_bytes,details_bytes,digest,asset_id,source_epoch) VALUES(?,'seed','published',?,?,?,?,?)")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -206,7 +206,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			_ = tx.Rollback()
 			return err
 		}
-		stmtExplicitLink, err := prep("INSERT INTO explicit_links(payload,ordinal,target,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?)")
+		stmtExplicitLink, err := prep("INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -331,7 +331,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 					return err
 				}
 
-				if _, err := stmtPayload.ExecContext(ctx, payloadID, int64(len(contentBytes)), int64(len(detBytes)), contentHex); err != nil {
+				if _, err := stmtPayload.ExecContext(ctx, payloadID, int64(len(contentBytes)), int64(len(detBytes)), contentHex, asset.ID, asset.Revision); err != nil {
 					return err
 				}
 				for off, ord := 0, 0; off < len(contentBytes); off, ord = off+ChunkBytes, ord+1 {
@@ -380,7 +380,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 						}
 						startRune, endRune = span.Start, span.End
 					}
-					if _, err := stmtExplicitLink.ExecContext(ctx, payloadID, rOrd, rel.TargetID, qualifies, startRune, endRune); err != nil {
+					if _, err := stmtExplicitLink.ExecContext(ctx, payloadID, rOrd, rel.TargetID, rel.Type, qualifies, startRune, endRune); err != nil {
 						return err
 					}
 					if qualifies && rel.TargetID != "" && rel.TargetID != asset.ID {

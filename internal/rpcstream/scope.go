@@ -101,7 +101,7 @@ func (c *Call) SetServerRetry(fn func(context.Context) error) {
 
 func RepeatableReadTool(name string) bool {
 	switch name {
-	case "ownward_rules", "ownward_status", "ownward_check", "ownward_read", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read", "ownward_forget_status":
+	case "ownward_rules", "ownward_status", "ownward_check", "ownward_read", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read":
 		return true
 	}
 	return false
@@ -264,7 +264,7 @@ func (s *Scope) Project(ctx context.Context, r io.Reader) ([]byte, *Call, error)
 
 func StorageTool(name string) bool {
 	switch name {
-	case "ownward_rules", "ownward_status", "ownward_check", "ownward_create", "ownward_create_batch", "ownward_read", "ownward_update", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read", "ownward_semantic_jobs", "ownward_semantic_work", "ownward_semantic_submit", "ownward_semantic_submit_batch", "ownward_forget_request", "ownward_forget_status":
+	case "ownward_rules", "ownward_status", "ownward_check", "ownward_create", "ownward_create_batch", "ownward_read", "ownward_update", "ownward_curate", "ownward_purge", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read", "ownward_semantic_jobs", "ownward_semantic_work", "ownward_semantic_submit", "ownward_semantic_submit_batch":
 		return true
 	}
 	return false
@@ -294,7 +294,7 @@ func CanonicalCallDigest(ctx context.Context, tool string, args streamjson.Node)
 	h := sha256.New()
 	io.WriteString(h, tool+":")
 	switch tool {
-	case "ownward_create", "ownward_update":
+	case "ownward_create", "ownward_update", "ownward_curate", "ownward_purge":
 		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true, "organization_mode": true}, nil); err != nil {
 			return "", err
 		}
@@ -310,49 +310,6 @@ func CanonicalCallDigest(ctx context.Context, tool string, args streamjson.Node)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// LegacyCanonicalCallDigests computes historical Unit 1 canonical digests (where
-// organization_mode was part of the digest) so existing operation_receipts
-// replay idempotently without accepting altered business content.
-func LegacyCanonicalCallDigests(ctx context.Context, tool string, args streamjson.Node) ([]string, error) {
-	var out []string
-	add := func(d string) {
-		for _, existing := range out {
-			if existing == d {
-				return
-			}
-		}
-		if d != "" {
-			out = append(out, d)
-		}
-	}
-	hRaw := sha256.New()
-	io.WriteString(hRaw, tool+":")
-	if err := args.Canonical(ctx, hRaw); err != nil {
-		return nil, err
-	}
-	add(hex.EncodeToString(hRaw.Sum(nil)))
-
-	switch tool {
-	case "ownward_create", "ownward_update":
-		hNoClient := sha256.New()
-		io.WriteString(hNoClient, tool+":")
-		if err := writeCanonicalFilteredObject(ctx, hNoClient, args, map[string]bool{"client_operation_id": true}, nil); err != nil {
-			return nil, err
-		}
-		add(hex.EncodeToString(hNoClient.Sum(nil)))
-	case "ownward_create_batch":
-		hNoClient := sha256.New()
-		io.WriteString(hNoClient, tool+":")
-		if err := writeCanonicalFilteredObject(ctx, hNoClient, args, map[string]bool{"client_operation_id": true}, map[string]map[string]bool{
-			"items": {"client_operation_id": true},
-		}); err != nil {
-			return nil, err
-		}
-		add(hex.EncodeToString(hNoClient.Sum(nil)))
-	}
-	return out, nil
 }
 
 func writeCanonicalFilteredObject(ctx context.Context, w io.Writer, n streamjson.Node, drop map[string]bool, arrayItemDrops map[string]map[string]bool) error {

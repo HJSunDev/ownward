@@ -40,7 +40,7 @@ func TestOrganizationForegroundStatusAllowsPendingRouteWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer j.close()
-	if _, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:local-v2:1','work','budget exhausted')`); err != nil {
+	if _, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:local:1','work','budget exhausted')`); err != nil {
 		t.Fatal(err)
 	}
 	h := &hostConnector{system: "system"}
@@ -102,7 +102,7 @@ func TestOrganizationBlockedStatusSurvivesRestartAndIsScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:local-v2:1','version-one','budget exhausted')`)
+	_, err = j.db.Exec(`INSERT INTO execution_blocks VALUES('system:local:1','version-one','budget exhausted')`)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,9 +23,13 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 	clearModelEnvironment(t)
 	binary, root, sourceVector := buildIsolatedRelease(t)
 	dataDir := filepath.Join(root, "data")
-	rules := runPackagedCLI(t, binary, root, "rules", "--data-dir", dataDir)
-	if !bytes.Contains(rules, []byte("Ownward")) {
-		t.Fatalf("isolated release CLI did not assemble: %s", rules)
+	verOut := runPackagedCLI(t, binary, root, "version")
+	if !bytes.Contains(verOut, []byte("isolated-release")) {
+		t.Fatalf("isolated release CLI did not report version: %s", verOut)
+	}
+	maintOut := runPackagedCLI(t, binary, root, "maintain", "--data-dir", dataDir)
+	if !bytes.Contains(maintOut, []byte("{")) {
+		t.Fatalf("isolated release CLI did not assemble runtime: %s", maintOut)
 	}
 
 	mcpData := filepath.Join(root, "mcp-data")
@@ -92,12 +96,16 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 	if err != nil || reused.PID != descriptor.PID || reused.ServiceIdentity != descriptor.ServiceIdentity {
 		t.Fatalf("repeated connector did not retain the matching shared service: %v %#v", err, reused)
 	}
-	if err := shutdownSharedMCP(context.Background(), descriptor); err != nil {
+	ctrlDesc, err := readSharedMCPControlDescriptor(filepath.Join(mcpData, "runtime", "mcp-control.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shutdownSharedMCPWithControl(context.Background(), ctrlDesc.Endpoint, ctrlDesc.ControlToken); err != nil {
 		t.Fatal(err)
 	}
 
 	fullValidationData := filepath.Join(root, "full-validation-data")
-	command = exec.Command(binary, "rules", "--data-dir", fullValidationData)
+	command = exec.Command(binary, "maintain", "--data-dir", fullValidationData)
 	command.Dir = root
 	if output, err := command.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("校验向量模型")) {
 		t.Fatalf("runtime owner did not reject tampered full model: %v %s", err, output)
@@ -115,7 +123,7 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	tamperedData := filepath.Join(root, "tampered-data")
-	command = exec.Command(binary, "rules", "--data-dir", tamperedData)
+	command = exec.Command(binary, "maintain", "--data-dir", tamperedData)
 	command.Dir = root
 	if output, err := command.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("内置组合身份不一致")) {
 		t.Fatalf("tampered packaged vector was not rejected: %v %s", err, output)
@@ -201,7 +209,7 @@ func TestSharedMCPServicePublishesAuthenticatedIdentityAndShutsDown(t *testing.T
 	if _, err := probeSharedMCP(context.Background(), &wrong); err == nil {
 		t.Fatal("shared service accepted a wrong bearer token")
 	}
-	if err := shutdownSharedMCP(context.Background(), descriptor); err != nil {
+	if err := shutdownSharedMCPWithControl(context.Background(), ctrlDesc.Endpoint, ctrlDesc.ControlToken); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -272,9 +280,9 @@ func TestSharedMCPExternalBinaryConcurrentClients(t *testing.T) {
 		for _, session := range connections {
 			_ = session.Close()
 		}
-		descriptor, err := readSharedMCPDescriptor(filepath.Join(dataDir, "runtime", "mcp-service.json"))
+		ctrlDesc, err := readSharedMCPControlDescriptor(filepath.Join(dataDir, "runtime", "mcp-control.json"))
 		if err == nil {
-			_ = shutdownSharedMCP(context.Background(), descriptor)
+			_ = shutdownSharedMCPWithControl(context.Background(), ctrlDesc.Endpoint, ctrlDesc.ControlToken)
 		}
 	}()
 	created, err := connections[0].CallTool(ctx, &mcp.CallToolParams{Name: "ownward_create", Arguments: map[string]any{"content": "shared-core-integration-value"}})

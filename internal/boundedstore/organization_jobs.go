@@ -16,7 +16,11 @@ CREATE TABLE IF NOT EXISTS organization_execution(
  request_id TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', system TEXT NOT NULL DEFAULT '', principal TEXT NOT NULL DEFAULT '',
  principal_revision INTEGER NOT NULL DEFAULT 0, deletion_epoch INTEGER NOT NULL DEFAULT 0,
  revision INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL DEFAULT 0,
- background INTEGER NOT NULL DEFAULT 0
+ background INTEGER NOT NULL DEFAULT 0,
+ attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 0,
+ tokens_used INTEGER NOT NULL DEFAULT 0, max_tokens INTEGER NOT NULL DEFAULT 0,
+ uncertain_state INTEGER NOT NULL DEFAULT 0, last_block_reason TEXT NOT NULL DEFAULT '',
+ covered_end_rune INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS organization_execution_attempt ON organization_execution(system,principal,request_id);
 `
@@ -65,7 +69,7 @@ func checkOrganizationCredential(ctx context.Context, q querier, asset string, c
  FROM live_assets a
  LEFT JOIN derived_state d ON d.singleton=1
  LEFT JOIN organization_execution x ON x.asset=a.id
- WHERE a.id=? AND a.deleted=0`, asset).Scan(
+ WHERE a.id=?`, asset).Scan(
 		&currentRev, &currentGeneration, &pending, &hasRow,
 		&token, &system, &principal, &principalRev, &epoch, &rev, &generation, &expires, &headerValid)
 	if err := e; err != nil {
@@ -118,7 +122,7 @@ func (s *Store) DeferredOrganization(ctx context.Context, asset string) (bool, e
 	return n != 0, e
 }
 
-const availableOrganization = ` FROM semantic_jobs j CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision AND a.deleted=0
+const availableOrganization = ` FROM semantic_jobs j CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision
  CROSS JOIN derived_state d LEFT JOIN organization_execution x ON x.asset=j.asset
  WHERE d.singleton=1 AND (?='' OR j.asset=?) AND
  (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>d.generation
@@ -158,7 +162,7 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 		if background {
 			var occupied bool
 			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_execution x
- CROSS JOIN semantic_jobs j ON j.asset=x.asset CROSS JOIN live_assets a ON a.id=x.asset AND a.deleted=0 AND a.revision=x.revision
+ CROSS JOIN semantic_jobs j ON j.asset=x.asset CROSS JOIN live_assets a ON a.id=x.asset AND a.revision=x.revision
  CROSS JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.deletion_epoch=x.deletion_epoch AND h.stopping=0
  CROSS JOIN derived_state d ON d.singleton=1 AND d.generation=x.generation
  WHERE x.background=1 AND x.token<>'' AND x.expires>?)`, time.Now().UnixMilli()).Scan(&occupied); e != nil {
@@ -180,9 +184,29 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 			return e
 		}
 		v.ExpiresAt = time.Now().UTC().Add(time.Duration(seconds) * time.Second)
-		_, e = tx.ExecContext(ctx, `INSERT INTO organization_execution(asset,request_id,token,system,principal,principal_revision,deletion_epoch,revision,generation,expires,background)
- VALUES(?,?,?,?,?,?,?,?,?,?,?)
- ON CONFLICT(asset) DO UPDATE SET request_id=excluded.request_id,token=excluded.token,system=excluded.system,principal=excluded.principal,principal_revision=excluded.principal_revision,deletion_epoch=excluded.deletion_epoch,revision=excluded.revision,generation=excluded.generation,expires=excluded.expires,background=excluded.background`,
+		// When claiming under a new token on the same (revision, generation), reset covered_end_rune=0
+		// while preserving accumulated attempts/tokens_used/uncertain_state/last_block_reason;
+		// when revision or generation changed, reset all execution counters cleanly.
+		_, e = tx.ExecContext(ctx, `INSERT INTO organization_execution(asset,request_id,token,system,principal,principal_revision,deletion_epoch,revision,generation,expires,background,attempts,max_attempts,tokens_used,max_tokens,uncertain_state,last_block_reason,covered_end_rune)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,0,0,0,'',0)
+ ON CONFLICT(asset) DO UPDATE SET
+  request_id=excluded.request_id,
+  token=excluded.token,
+  system=excluded.system,
+  principal=excluded.principal,
+  principal_revision=excluded.principal_revision,
+  deletion_epoch=excluded.deletion_epoch,
+  attempts=CASE WHEN organization_execution.revision=excluded.revision AND organization_execution.generation=excluded.generation THEN organization_execution.attempts ELSE 0 END,
+  max_attempts=CASE WHEN organization_execution.revision=excluded.revision AND organization_execution.generation=excluded.generation THEN organization_execution.max_attempts ELSE 0 END,
+  tokens_used=CASE WHEN organization_execution.revision=excluded.revision AND organization_execution.generation=excluded.generation THEN organization_execution.tokens_used ELSE 0 END,
+  max_tokens=CASE WHEN organization_execution.revision=excluded.revision AND organization_execution.generation=excluded.generation THEN organization_execution.max_tokens ELSE 0 END,
+  uncertain_state=CASE WHEN organization_execution.revision=excluded.revision AND organization_execution.generation=excluded.generation THEN organization_execution.uncertain_state ELSE 0 END,
+  last_block_reason=CASE WHEN organization_execution.revision=excluded.revision AND organization_execution.generation=excluded.generation THEN organization_execution.last_block_reason ELSE '' END,
+  covered_end_rune=0,
+  revision=excluded.revision,
+  generation=excluded.generation,
+  expires=excluded.expires,
+  background=excluded.background`,
 			v.AssetID, requestID, v.Lease, a.system, a.principal, a.revision, a.epoch, v.Revision, v.Generation, v.ExpiresAt.UnixMilli(), background)
 		if e == nil {
 			out = v
@@ -258,16 +282,21 @@ func (s *Store) WaitOrganization(ctx context.Context, asset string, seconds int)
 			if e := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+availableOrganization+` LIMIT 1)`, asset, asset, time.Now().UnixMilli()).Scan(&available); e != nil {
 				return e
 			}
-			return q.QueryRowContext(ctx, `SELECT min(x.expires) FROM organization_execution x JOIN semantic_jobs j ON j.asset=x.asset WHERE x.expires>? AND (?='' OR x.asset=?)`, time.Now().UnixMilli(), asset, asset).Scan(&expiry)
+			return q.QueryRowContext(ctx, `SELECT min(x.expires) FROM semantic_jobs j CROSS JOIN organization_execution x ON x.asset=j.asset WHERE (?='' OR j.asset=?) AND x.token<>'' AND x.expires>?`, asset, asset, time.Now().UnixMilli()).Scan(&expiry)
 		})
-		if e != nil || available || !time.Now().Before(deadline) {
-			return available, e
+		if e != nil {
+			return false, e
 		}
-		until := deadline
-		if expiry.Valid && time.UnixMilli(expiry.Int64).Before(until) {
-			until = time.UnixMilli(expiry.Int64)
+		if available || seconds == 0 || !time.Now().Before(deadline) {
+			return available, nil
 		}
-		timer := time.NewTimer(time.Until(until))
+		wait := time.Until(deadline)
+		if expiry.Valid {
+			if until := time.Until(time.UnixMilli(expiry.Int64)); until < wait {
+				wait = max(until, time.Millisecond)
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

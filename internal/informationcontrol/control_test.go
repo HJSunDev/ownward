@@ -21,9 +21,10 @@ import (
 var initial = contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "test", ActiveKernelGeneration: "kernel"}
 
 type controlTestEnv struct {
-	store  *boundedstore.Store
-	kernel *core.StreamingAssets
-	budget *resourcebudget.Budget
+	store     *boundedstore.Store
+	authority *boundedstore.ControlAuthority
+	kernel    *core.StreamingAssets
+	budget    *resourcebudget.Budget
 }
 
 func openControlEnv(t *testing.T, root string, withEmbedder bool) (*controlTestEnv, *informationcontrol.Control) {
@@ -66,7 +67,7 @@ func openControlEnv(t *testing.T, root string, withEmbedder bool) (*controlTestE
 	}
 	kernel := &core.StreamingAssets{Store: store, Budget: budget, Scratch: scratch, DiskBytes: 256 * resourcebudget.MiB, Embedder: embedder}
 	kernel.BindRelatedCleanup()
-	env := &controlTestEnv{store: store, kernel: kernel, budget: budget}
+	env := &controlTestEnv{store: store, authority: a, kernel: kernel, budget: budget}
 	t.Cleanup(func() {
 		_ = kernel.Close()
 		_ = store.Close()
@@ -81,27 +82,21 @@ func setup(t *testing.T) (*controlTestEnv, *informationcontrol.Control, context.
 	return env, c, context.Background(), root
 }
 
-func approveForgetForTest(t *testing.T, env *controlTestEnv, p *informationcontrol.Product, ctx context.Context, opID string, targets []contract.AssetVersion) contract.ForgetReceipt {
+func executePurgeAssetForTest(t *testing.T, p *informationcontrol.Product, ctx context.Context, opID string, targets []contract.PurgeTarget) contract.PurgeReceipt {
 	t.Helper()
-	rec, err := p.ProposeForget(ctx, contract.ForgetRequest{ID: opID, Targets: targets})
+	rec, err := p.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: opID,
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     targets,
+	})
 	if err != nil {
-		t.Fatalf("ProposeForget(%s): %v", opID, err)
+		t.Fatalf("Purge(%s): %v", opID, err)
 	}
-	if rec.Status == "stopping" || rec.Status == "cleaning" || rec.Status == "completed" {
-		return rec
-	}
-	detail, err := env.kernel.InspectForgetProposal(ctx, opID, targets)
-	if err != nil {
-		t.Fatalf("InspectForgetProposal(%s): %v", opID, err)
-	}
-	decided, err := p.DecideForgetTargets(ctx, opID, true, detail.ConfirmCode, targets)
-	if err != nil {
-		t.Fatalf("DecideForgetTargets(%s): %v", opID, err)
-	}
-	return decided
+	return rec
 }
 
-func TestDeletionEpochBlocksInflightCommitAndDelivery(t *testing.T) {
+func TestControlRevisionBlocksInflightWhilePurgeIsolatesUnrelatedWrites(t *testing.T) {
 	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
 	defer p.Close()
@@ -109,17 +104,37 @@ func TestDeletionEpochBlocksInflightCommitAndDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound, finish, err := c.Begin(ctx, contract.MaintainPermission)
+	boundUnrelated, finishUnrelated, err := c.Begin(ctx, contract.MaintainPermission)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = approveForgetForTest(t, env, p, ctx, "epoch-bump", []contract.AssetVersion{{ID: asset.Information.ID, Revision: 1}})
-	wrote := false
-	if err := contract.Commit(bound, func() error { wrote = true; return nil }); err == nil || wrote {
-		t.Fatal("inflight commit succeeded across deletion epoch bump")
+	_ = executePurgeAssetForTest(t, p, ctx, "epoch-bump", []contract.PurgeTarget{{ID: asset.Information.ID, ExpectedRevision: 1}})
+	// Unrelated in-flight write across Purge(A) MUST NOT be aborted by A's DeletionRevision bump (§4.2.4 #1 ⑤)!
+	wroteUnrelated := false
+	if err := contract.Commit(boundUnrelated, func() error { wroteUnrelated = true; return nil }); err != nil || !wroteUnrelated {
+		t.Fatalf("unrelated inflight commit was falsely aborted by Purge DeletionRevision bump: %v", err)
 	}
-	if err := finish(); err == nil {
-		t.Fatal("inflight delivery succeeded across deletion epoch bump")
+	if err := finishUnrelated(); err != nil {
+		t.Fatalf("unrelated inflight finish failed: %v", err)
+	}
+	// ControlState.Revision bump (e.g. control authority transition) MUST still block inflight commits!
+	boundCtrl, finishCtrl, err := c.Begin(ctx, contract.MaintainPermission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curState := c.State()
+	prevRev := curState.Revision
+	curState.Revision = prevRev + 1
+	if _, err := env.authority.CompareAndSwapControl(prevRev, curState); err != nil {
+		t.Fatal(err)
+	}
+	c.NotifyChanged()
+	wroteStaleCtrl := false
+	if err := contract.Commit(boundCtrl, func() error { wroteStaleCtrl = true; return nil }); err == nil || wroteStaleCtrl {
+		t.Fatal("inflight commit succeeded across ControlState.Revision bump")
+	}
+	if err := finishCtrl(); err == nil {
+		t.Fatal("inflight delivery succeeded across ControlState.Revision bump")
 	}
 }
 
@@ -181,22 +196,22 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	}
 
 	front := time.Now()
-	op := approveForgetForTest(t, env, p, owner, "forget-1", []contract.AssetVersion{{ID: first.Information.ID, Revision: 1}})
-	if op.Status != "stopping" && op.Status != "cleaning" && op.Status != "completed" {
-		t.Fatalf("unexpected state %s", op.Status)
+	op := executePurgeAssetForTest(t, p, owner, "forget-1", []contract.PurgeTarget{{ID: first.Information.ID, ExpectedRevision: 1}})
+	if op.State != "cleaning" && op.State != "completed" {
+		t.Fatalf("unexpected state %s", op.State)
 	}
 	frontLatency := time.Since(front)
 	if _, err := p.Read(owner, first.Information.ID); err == nil {
-		t.Fatal("遗忘后仍可读取")
+		t.Fatal("擦除后仍可读取")
 	}
 	deadline := time.After(5 * time.Second)
-	for op.Status != "completed" {
+	for op.State != "completed" {
 		select {
 		case <-deadline:
 			t.Fatalf("未完成 %v", op)
 		case <-time.After(10 * time.Millisecond):
 		}
-		op, err = p.ForgetStatus(owner, "forget-1")
+		op, err = p.Purge(owner, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-1"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -243,7 +258,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	}
 }
 
-func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretInvalidatingCrossInstanceProposals(t *testing.T) {
+func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t *testing.T) {
 	env, c, ctx, root := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
 	defer p.Close()
@@ -251,13 +266,22 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretInvalidatingCrossInstan
 	if err != nil {
 		t.Fatal(err)
 	}
-	targets := []contract.AssetVersion{{ID: created.Information.ID, Revision: 1}}
-	if _, err := p.ProposeForget(ctx, contract.ForgetRequest{ID: "pre-backup-op", Targets: targets}); err != nil {
-		t.Fatal(err)
-	}
-	origDetail, err := env.kernel.InspectForgetProposal(ctx, "pre-backup-op", targets)
+	erased, err := p.Create(ctx, contract.CreateInput{Content: "purged before backup"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	op := executePurgeAssetForTest(t, p, ctx, "pre-backup-purge", []contract.PurgeTarget{{ID: erased.Information.ID, ExpectedRevision: 1}})
+	deadline := time.After(5 * time.Second)
+	for op.State != "completed" {
+		select {
+		case <-deadline:
+			t.Fatalf("pre-backup purge incomplete: %+v", op)
+		case <-time.After(10 * time.Millisecond):
+		}
+		op, err = p.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "pre-backup-purge"})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	origSys := c.SystemID()
 	origInst, _ := env.store.InstanceID(ctx)
@@ -298,23 +322,16 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretInvalidatingCrossInstan
 	if sec1 == origSecret || sec2 == origSecret || sec1 == sec2 {
 		t.Fatal("expected distinct 256-bit confirm_secrets across source and dual restores")
 	}
-	// Pre-backup proposal must not exist or be approvable on restored instance 1!
-	if _, err := p1.DecideForgetTargets(ctx, "pre-backup-op", true, origDetail.ConfirmCode, targets); err == nil {
-		t.Fatal("pre-backup confirm_code was accepted on restored instance")
+	if _, err := p1.Read(ctx, created.Information.ID); err != nil {
+		t.Fatalf("restored survivor asset unreadable: %v", err)
 	}
-	// Even if same op_id is re-proposed on both restored instances, r1's confirm_code MUST fail on r2!
-	if _, err := p1.ProposeForget(ctx, contract.ForgetRequest{ID: "cross-op", Targets: targets}); err != nil {
-		t.Fatal(err)
+	if _, err := p1.Read(ctx, erased.Information.ID); err == nil {
+		t.Fatal("purged asset resurrected after restore")
 	}
-	if _, err := p2.ProposeForget(ctx, contract.ForgetRequest{ID: "cross-op", Targets: targets}); err != nil {
-		t.Fatal(err)
-	}
-	d1, err := env1.kernel.InspectForgetProposal(ctx, "cross-op", targets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p2.DecideForgetTargets(ctx, "cross-op", true, d1.ConfirmCode, targets); err == nil {
-		t.Fatal("instance 1 confirm_code was accepted on instance 2")
+	// Purge on restored instance 1 MUST NOT erase survivor on restored instance 2!
+	_ = executePurgeAssetForTest(t, p1, ctx, "r1-only-purge", []contract.PurgeTarget{{ID: created.Information.ID, ExpectedRevision: 1}})
+	if _, err := p2.Read(ctx, created.Information.ID); err != nil {
+		t.Fatalf("purge on restored instance 1 affected restored instance 2: %v", err)
 	}
 }
 
@@ -357,7 +374,7 @@ func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
 	if err != nil || len(nav.Edges) != 1 {
 		t.Fatalf("expected 1 graph edge before forget: %#v %v", nav, err)
 	}
-	_ = approveForgetForTest(t, env, p, ctx, "forget-graph", []contract.AssetVersion{{ID: first.Information.ID, Revision: 1}})
+	_ = executePurgeAssetForTest(t, p, ctx, "forget-graph", []contract.PurgeTarget{{ID: first.Information.ID, ExpectedRevision: 1}})
 	for attempt := 0; attempt < 10; attempt++ {
 		nav, err = p.Navigate(ctx, []string{second.Information.ID}, nil, 1, 10)
 		if err == nil || !strings.Contains(err.Error(), "检索资料已变化") {

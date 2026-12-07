@@ -1,10 +1,7 @@
 package mcpserver
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"net/http"
 	"reflect"
 
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -13,13 +10,6 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-type Server struct {
-	service contract.ProductCapability
-	server  *mcp.Server
-}
-
-var _ contract.AccessAdapter = (*Server)(nil)
 
 type RulesInput struct{}
 
@@ -66,6 +56,7 @@ type EvidenceReadOutput = contract.EvidenceRead
 type CheckInput struct {
 	Bases []string `json:"bases" jsonschema:"实际读取取得的依据引用，每批最多 64 项。"`
 }
+
 type CheckOutput struct {
 	Results []contract.InformationCheck `json:"results"`
 }
@@ -101,22 +92,15 @@ type UpdateInput struct {
 	Source            *domain.Source             `json:"source,omitempty" jsonschema:"更新后的来源"`
 }
 
-type ForgetRequestInput struct {
-	ID      string                  `json:"id" jsonschema:"调用方为本次遗忘提议指定的唯一操作标识"`
-	Targets []contract.AssetVersion `json:"targets" jsonschema:"拟永久遗忘的整项资产身份与当前版本号，一到六十四项；局部修改须使用 ownward_update"`
-}
-
-type ForgetStatusInput struct {
-	ID string `json:"id" jsonschema:"遗忘提议的操作标识"`
-}
-
-type ForgetReceiptOutput struct {
-	Receipt contract.ForgetReceipt `json:"receipt"`
-}
-
 type UpdateOutput struct {
 	Result contract.MutationResult `json:"result"`
 }
+
+type CurateInput = contract.CurateRequest
+type CurateOutput = contract.CurateResult
+
+type PurgeInput = contract.PurgeRequest
+type PurgeOutput = contract.PurgeReceipt
 
 type SearchInput struct {
 	Query              string           `json:"query" jsonschema:"当前检索目标；复杂问题应随累计证据调整查询"`
@@ -168,7 +152,7 @@ type SemanticSubmitBatchOutput struct {
 }
 
 const (
-	DescRules               = "只读获取 Ownward 当前协作规则（ownward.product-rules/v5），说明信息沉淀范围、单轮可核验直取与多步主动探索规范、跨来源 qualifies 更正核验、按需语义组织及不可逆遗忘提议流程。首次接入或不确定操作边界时调用。"
+	DescRules               = "只读获取 Ownward 当前协作规则，说明长期信息沉淀范围、单轮可核验直取与多步探索规范、跨来源 qualifies 更正核验、可逆动态整理（ownward_curate）及物理彻底擦除（ownward_purge）分工。首次接入或不确定操作边界时调用。"
 	DescStatus              = "按稳定信息标识只读查询当前派生组织与本地向量处理状态（pending、ready、uncertain 或 not_enabled）及建议接续动作（如 ownward_semantic_jobs），用于核对长信息语义抽取与向量索引是否已完成，全程零数据库写入。"
 	DescCheck               = "在跨轮次接续或重新引用旧材料前，批量只读核对此前从 ownward_read、ownward_evidence_read 或 ownward_search（usable_directly=true）取得的 basis 是否仍然当前有效；变化须重读来源与更正说明。"
 	DescCreate              = "创建属于用户且可长期复用的完整信息并立即确定性落盘（词法检索 0ms 立即可查，向量与语义组织异步接续）。附加更正说明时用 explicit_relations(qualifies)；需要跨进程重试幂等时传入唯一 client_operation_id。"
@@ -182,101 +166,10 @@ const (
 	DescSemanticWork        = "以独立语义组织角色取得待分析的目标资产全文与有界候选上下文（已有有效工作快照且候选未变时走免写锁快路径，缺快照时幂等准备落盘；同时支持持执行租约调用与未领取按需调用）。分析仅能依据所给原文，外部补充引用须在 input_assets 携带读取 basis。"
 	DescSemanticSubmit      = "提交单条带能力来源、原文证据与不确定性的语义分析候选（支持持执行凭据或未领取按需提交）。内核严格复核资产修订、来源更正纪元（source_epoch）与证据锚点后决定发布；能可靠概括资产但无可靠跨资产关系时，须提交 complete 与空关系数组。"
 	DescSemanticSubmitBatch = "一次提交一到二十条语义分析候选以降低批量沉淀与恢复开销。每条提交均由内核独立复核修订号、来源更正纪元（source_epoch）与证据锚点并返回状态；单条失败不阻断有效项，调用方仅针对失败项修正重提，无可靠跨资产关系时提交 complete 与空关系。"
-	DescUpdate              = "按稳定标识与 expected_revision 条件更新既有信息（保留稳定 ID，防止覆盖并发修改；设 keep_original=true 可留存更新前原件）。局部纠错或内容修订一律使用本工具，不要误用遗忘提议；支持可选 client_operation_id。"
-	DescForgetRequest       = "登记一到六十四项整条资产的永久遗忘提议（纯提议零删除权，局部改写须用 ownward_update）。首次或未决提议返回服务端权威原文预览与终端指令，仅人类在真实终端运行 ownward forget --approve 输入核验码后才执行擦除。"
-	DescForgetStatus        = "按遗忘提议操作标识只读查询服务端真实进展与回执状态（awaiting_owner_confirmation 待终端确认、declined 已拒绝、stopping/cleaning 后台擦除中、completed 已彻底擦除），全程零数据库写入。"
+	DescUpdate              = "按稳定标识与 expected_revision 条件更新既有信息（保留稳定 ID，防止覆盖并发修改；设 keep_original=true 可留存更新前原件）。局部纠错或内容修订一律使用本工具，不要误用物理擦除；支持可选 client_operation_id。"
+	DescCurate              = "对一到六十四条已知资产执行单事务可逆动态整理：quiet 降为背景检索层、normal 恢复常规检索层、remove 移出默认活跃检索进入归档、restore 核验 archive_op 移出批次标识后恢复至活跃检索。全程保留原文与历史，不执行物理抹除。"
+	DescPurge               = "在用户明确要求物理彻底抹除时直接立起擦除屏障并执行零模型物理清零（action=execute 支持整项 asset、仅清历史原件与旧载荷 history、或唯一锚点局部脱敏 span_redact；action=status 按 operation_id 查询清理完成状态）。"
 )
-
-func New(service contract.ProductCapability, version string) *Server {
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "ownward", Version: version},
-		&mcp.ServerOptions{Instructions: service.Rules(context.Background()), Capabilities: &mcp.ServerCapabilities{}},
-	)
-	value := &Server{service: service, server: server}
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_forget_request",
-		Description: DescForgetRequest,
-		Annotations: ClosedWorldAnnotations(false, false, true),
-	}, value.forgetRequest)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_forget_status",
-		Description: DescForgetStatus,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.forgetStatus)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_check",
-		Description: DescCheck,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.check)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_rules",
-		Description: DescRules,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.rules)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_create",
-		Description: DescCreate,
-		Annotations: ClosedWorldAnnotations(false, false, false),
-	}, value.create)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_create_batch",
-		Description: DescCreateBatch,
-		Annotations: ClosedWorldAnnotations(false, false, false),
-	}, value.createBatch)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_read",
-		Description: DescRead,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.read)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_evidence_search",
-		Description: DescEvidenceSearch,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.evidenceSearch)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_evidence_read",
-		Description: DescEvidenceRead,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.evidenceRead)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_status",
-		Description: DescStatus,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.status)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_update",
-		Description: DescUpdate,
-		Annotations: ClosedWorldAnnotations(false, true, false),
-	}, value.update)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_search",
-		Description: DescSearch,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.search)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_navigate",
-		Description: DescNavigate,
-		Annotations: ClosedWorldAnnotations(true, false, true),
-	}, value.navigate)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_semantic_work",
-		Description: DescSemanticWork,
-		Annotations: ClosedWorldAnnotations(false, false, true),
-	}, value.semanticWork)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_semantic_submit",
-		Description: DescSemanticSubmit,
-		Annotations: ClosedWorldAnnotations(false, false, true),
-		InputSchema: semanticInputSchema[SemanticSubmitInput](),
-	}, value.semanticSubmit)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ownward_semantic_submit_batch",
-		Description: DescSemanticSubmitBatch,
-		Annotations: ClosedWorldAnnotations(false, false, true),
-		InputSchema: semanticInputSchema[SemanticSubmitBatchInput](),
-	}, value.semanticSubmitBatch)
-	return value
-}
 
 func semanticInputSchema[T any]() *jsonschema.Schema {
 	var organizationSchema jsonschema.Schema
@@ -350,230 +243,4 @@ func ClosedWorldAnnotations(readOnly, destructive, idempotent bool) *mcp.ToolAnn
 		IdempotentHint:  idempotent,
 		OpenWorldHint:   &openWorld,
 	}
-}
-
-func (s *Server) MCP() *mcp.Server {
-	return s.server
-}
-
-func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
-	return s.server.Run(ctx, transport)
-}
-
-func (s *Server) HTTPHandler() http.Handler {
-	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
-		return s.server
-	}, &mcp.StreamableHTTPOptions{JSONResponse: true})
-}
-
-func (s *Server) rules(ctx context.Context, _ *mcp.CallToolRequest, _ RulesInput) (*mcp.CallToolResult, RulesOutput, error) {
-	return nil, RulesOutput{Rules: s.service.Rules(ctx)}, nil
-}
-
-func (s *Server) create(ctx context.Context, _ *mcp.CallToolRequest, input CreateInput) (*mcp.CallToolResult, CreateOutput, error) {
-	value, err := coreCreateInput(input)
-	if err != nil {
-		return nil, CreateOutput{}, err
-	}
-	result, err := s.service.Create(ctx, value)
-	if err != nil {
-		return nil, CreateOutput{}, err
-	}
-	return nil, CreateOutput{Result: result}, nil
-}
-
-func (s *Server) createBatch(ctx context.Context, _ *mcp.CallToolRequest, input CreateBatchInput) (*mcp.CallToolResult, CreateBatchOutput, error) {
-	items := make([]contract.CreateInput, len(input.Items))
-	for index, item := range input.Items {
-		value, err := coreCreateInput(item)
-		if err != nil {
-			return nil, CreateBatchOutput{}, err
-		}
-		items[index] = value
-	}
-	if input.ClientOperationID != "" {
-		if op, ok := contract.Operation(ctx); ok && op.ID != "" && op.ID != input.ClientOperationID {
-			return nil, CreateBatchOutput{}, fmt.Errorf("client_operation_id 与传输操作身份不一致")
-		} else if !ok || op.ID == "" {
-			op.ID = input.ClientOperationID
-			ctx = contract.WithOperation(ctx, op)
-		}
-	}
-	results, err := s.service.CreateBatch(ctx, items)
-	if err != nil {
-		return nil, CreateBatchOutput{}, err
-	}
-	return nil, CreateBatchOutput{Results: results}, nil
-}
-
-func coreCreateInput(input CreateInput) (contract.CreateInput, error) {
-	kind := domain.KindGeneral
-	if input.Kind != "" {
-		parsed, err := domain.ParseKind(input.Kind)
-		if err != nil {
-			return contract.CreateInput{}, err
-		}
-		kind = parsed
-	}
-	return contract.CreateInput{ClientOperationID: input.ClientOperationID, OrganizationMode: input.OrganizationMode, Kind: kind, Content: input.Content, Contexts: input.Contexts, Relations: input.Relations, Source: input.Source}, nil
-}
-
-func (s *Server) read(ctx context.Context, _ *mcp.CallToolRequest, input ReadInput) (*mcp.CallToolResult, ReadOutput, error) {
-	value, err := s.service.ReadInformation(ctx, input.ID, contract.ReadOptions{IncludeOriginal: input.IncludeOriginal})
-	if err != nil {
-		return nil, ReadOutput{}, err
-	}
-	return nil, value, nil
-}
-
-func (s *Server) evidenceRead(ctx context.Context, _ *mcp.CallToolRequest, input EvidenceReadInput) (*mcp.CallToolResult, EvidenceReadOutput, error) {
-	value, err := s.service.ReadEvidenceWithBasis(ctx, input.ID)
-	if err != nil {
-		return nil, EvidenceReadOutput{}, err
-	}
-	return nil, value, nil
-}
-
-func (s *Server) check(ctx context.Context, _ *mcp.CallToolRequest, input CheckInput) (*mcp.CallToolResult, CheckOutput, error) {
-	results, err := s.service.CheckInformation(ctx, input.Bases)
-	return nil, CheckOutput{Results: results}, err
-}
-
-func (s *Server) evidenceSearch(ctx context.Context, _ *mcp.CallToolRequest, input EvidenceSearchInput) (*mcp.CallToolResult, EvidenceSearchOutput, error) {
-	limit := input.Limit
-	if limit == 0 {
-		limit = 3
-	}
-	values, err := s.service.SearchEvidence(ctx, contract.EvidenceSearchInput{SourceID: input.SourceID, Query: input.Query, Limit: limit})
-	if err != nil {
-		return nil, EvidenceSearchOutput{}, err
-	}
-	return nil, EvidenceSearchOutput{Evidence: values}, nil
-}
-
-func (s *Server) status(ctx context.Context, _ *mcp.CallToolRequest, input StatusInput) (*mcp.CallToolResult, StatusOutput, error) {
-	if contextual, ok := s.service.(interface {
-		OrganizationFor(context.Context, string) (contract.OrganizationState, error)
-	}); ok {
-		state, err := contextual.OrganizationFor(ctx, input.ID)
-		return nil, StatusOutput{Organization: state}, err
-	}
-	value, err := s.service.Organization(input.ID)
-	if err != nil {
-		return nil, StatusOutput{}, err
-	}
-	return nil, StatusOutput{Organization: value}, nil
-}
-
-func (s *Server) update(ctx context.Context, _ *mcp.CallToolRequest, input UpdateInput) (*mcp.CallToolResult, UpdateOutput, error) {
-	update := contract.UpdateInput{
-		ClientOperationID: input.ClientOperationID,
-		OrganizationMode:  input.OrganizationMode,
-		Relations:         input.Relations,
-		ID:                input.ID,
-		ExpectedRevision:  input.ExpectedRevision,
-		KeepOriginal:      input.KeepOriginal,
-		Content:           input.Content,
-		Contexts:          input.Contexts,
-		Source:            input.Source,
-	}
-	if input.Kind != nil {
-		kind, err := domain.ParseKind(*input.Kind)
-		if err != nil {
-			return nil, UpdateOutput{}, err
-		}
-		update.Kind = &kind
-	}
-	result, err := s.service.Update(ctx, update)
-	if err != nil {
-		return nil, UpdateOutput{}, err
-	}
-	return nil, UpdateOutput{Result: result}, nil
-}
-
-func (s *Server) forgetRequest(ctx context.Context, _ *mcp.CallToolRequest, input ForgetRequestInput) (*mcp.CallToolResult, ForgetReceiptOutput, error) {
-	fc, ok := s.service.(contract.ForgetControl)
-	if !ok {
-		return nil, ForgetReceiptOutput{}, fmt.Errorf("当前服务未启用遗忘提议接口")
-	}
-	rec, err := fc.ProposeForget(ctx, contract.ForgetRequest{ID: input.ID, Targets: input.Targets})
-	if err != nil {
-		return nil, ForgetReceiptOutput{}, err
-	}
-	return nil, ForgetReceiptOutput{Receipt: rec}, nil
-}
-
-func (s *Server) forgetStatus(ctx context.Context, _ *mcp.CallToolRequest, input ForgetStatusInput) (*mcp.CallToolResult, ForgetReceiptOutput, error) {
-	fc, ok := s.service.(contract.ForgetControl)
-	if !ok {
-		return nil, ForgetReceiptOutput{}, fmt.Errorf("当前服务未启用遗忘状态查询接口")
-	}
-	rec, err := fc.ForgetStatus(ctx, input.ID)
-	if err != nil {
-		return nil, ForgetReceiptOutput{}, err
-	}
-	return nil, ForgetReceiptOutput{Receipt: rec}, nil
-}
-
-func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest, input SearchInput) (*mcp.CallToolResult, SearchOutput, error) {
-	in := contract.SearchInput{
-		Query:              input.Query,
-		Contexts:           input.Contexts,
-		Limit:              input.Limit,
-		Cursor:             input.Cursor,
-		OrganizationOffset: input.OrganizationOffset,
-	}
-	if paged, ok := s.service.(contract.SearchPageCapability); ok {
-		page, err := paged.SearchPage(ctx, in)
-		if err != nil {
-			return nil, SearchOutput{}, err
-		}
-		return nil, page, nil
-	}
-	values, err := s.service.Search(ctx, in)
-	if err != nil {
-		return nil, SearchOutput{}, err
-	}
-	return nil, SearchOutput{Results: values}, nil
-}
-
-func (s *Server) navigate(ctx context.Context, _ *mcp.CallToolRequest, input NavigateInput) (*mcp.CallToolResult, NavigateOutput, error) {
-	result, err := s.service.Navigate(ctx, input.StartIDs, input.RelationTypes, input.Depth, input.Limit)
-	if err != nil {
-		return nil, NavigateOutput{}, err
-	}
-	return nil, NavigateOutput{Result: result}, nil
-}
-
-func (s *Server) semanticWork(ctx context.Context, _ *mcp.CallToolRequest, input SemanticWorkInput) (*mcp.CallToolResult, SemanticWorkOutput, error) {
-	if input.Lease != "" {
-		return nil, SemanticWorkOutput{}, fmt.Errorf("该入口不支持延后组织协议")
-	}
-	var work []semantics.Work
-	var err error
-	if len(input.AssetIDs) > 0 {
-		work, err = s.service.SemanticWorkFor(ctx, input.AssetIDs)
-	} else {
-		work, err = s.service.SemanticWork(ctx, input.Limit)
-	}
-	if err != nil {
-		return nil, SemanticWorkOutput{}, err
-	}
-	return nil, SemanticWorkOutput{Work: work}, nil
-}
-
-func (s *Server) semanticSubmit(ctx context.Context, _ *mcp.CallToolRequest, input SemanticSubmitInput) (*mcp.CallToolResult, SemanticSubmitOutput, error) {
-	state, err := s.service.SubmitSemantic(ctx, input.Submission)
-	if err != nil {
-		return nil, SemanticSubmitOutput{}, err
-	}
-	return nil, SemanticSubmitOutput{Organization: state}, nil
-}
-
-func (s *Server) semanticSubmitBatch(ctx context.Context, _ *mcp.CallToolRequest, input SemanticSubmitBatchInput) (*mcp.CallToolResult, SemanticSubmitBatchOutput, error) {
-	results, err := s.service.SubmitSemanticBatch(ctx, input.Submissions)
-	if err != nil {
-		return nil, SemanticSubmitBatchOutput{}, err
-	}
-	return nil, SemanticSubmitBatchOutput{Results: results}, nil
 }

@@ -1,0 +1,1010 @@
+package boundedstore
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/derived"
+	"github.com/HJSunDev/ownward/internal/domain"
+	"github.com/HJSunDev/ownward/internal/semantics"
+)
+
+func mustOpKeyB1(t *testing.T, op contract.OperationIdentity) string {
+	t.Helper()
+	k, err := OperationKey(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func runeBoundsForSubstrB1(t *testing.T, body, sub string) (int64, int64) {
+	t.Helper()
+	idx := strings.Index(body, sub)
+	if idx < 0 {
+		t.Fatalf("substring %q not found in %q", sub, body)
+	}
+	start := int64(utf8.RuneCountInString(body[:idx]))
+	return start, start + int64(utf8.RuneCountInString(sub))
+}
+
+func TestB1BatchReceiptTombstonePreventsPurgedReplay(t *testing.T) {
+	s := retrievalStore(t)
+	ctx := context.Background()
+
+	batchOp := contract.OperationIdentity{
+		System:     "sys",
+		Principal:  contract.LocalPrincipal,
+		ID:         "batch-ab-op",
+		Generation: 1,
+		Kind:       "ownward_create_batch",
+		Digest:     "digest-batch-ab",
+	}
+	wA := stageTest(t, s, batchOp, "asset-a", "batch target A secret", 1)
+	wB := stageTest(t, s, batchOp, "asset-b", "batch survivor B", 1)
+	batchReceipt := contract.MutationReceipt{
+		Operation: batchOp,
+		Results: []contract.MutationOutcome{
+			{Asset: contract.AssetVersion{ID: wA.Meta.ID, Revision: wA.Meta.Revision}},
+			{Asset: contract.AssetVersion{ID: wB.Meta.ID, Revision: wB.Meta.Revision}},
+		},
+	}
+	if err := s.Publish(ctx, batchReceipt, []AssetWrite{wA, wB}); err != nil {
+		t.Fatal(err)
+	}
+
+	singleOp := contract.OperationIdentity{
+		System:     "sys",
+		Principal:  contract.LocalPrincipal,
+		ID:         "single-s1-op",
+		Generation: 1,
+		Kind:       "ownward_create",
+		Digest:     "digest-single-s1",
+	}
+	wS1 := stageTest(t, s, singleOp, "asset-s1", "single target S1 secret", 1)
+	if err := s.Publish(ctx, receipt(singleOp, wS1), []AssetWrite{wS1}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purge-a-and-s1",
+		Scope:       contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{
+			{ID: "asset-a", ExpectedRevision: 1},
+			{ID: "asset-s1", ExpectedRevision: 1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	savedBatch, found, err := s.MutationReceipt(ctx, batchOp)
+	if err != nil || !found || len(savedBatch.Results) != 2 {
+		t.Fatalf("expected batch receipt lookup with 2 outcomes, got found=%v len=%d err=%v", found, len(savedBatch.Results), err)
+	}
+	if !savedBatch.Results[0].Purged || savedBatch.Results[0].Error != ErrPurgedReplayMessage {
+		t.Fatalf("expected purged tombstone on item 0 (asset-a), got %+v", savedBatch.Results[0])
+	}
+	if savedBatch.Results[1].Purged || savedBatch.Results[1].Asset.ID != "asset-b" {
+		t.Fatalf("expected survivor item 1 (asset-b) intact on replay, got %+v", savedBatch.Results[1])
+	}
+	if _, err := s.ReadAssetMeta(ctx, "asset-a", 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected asset-a to remain purged, got %v", err)
+	}
+
+	savedSingle, foundSingle, err := s.MutationReceipt(ctx, singleOp)
+	if err != nil || !foundSingle || len(savedSingle.Results) != 1 || !savedSingle.Results[0].Purged {
+		t.Fatalf("expected single-item receipt tombstone Purged=true, got found=%v outcomes=%+v err=%v", foundSingle, savedSingle.Results, err)
+	}
+}
+
+func TestB1ArchivedLifecyclePreservesLexicalVectorAndDeliveryGate(t *testing.T) {
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	ctx := context.Background()
+	if err := s.CreateGeneration(ctx, "g", "space"); err != nil {
+		t.Fatal(err)
+	}
+
+	putRetrievalAsset(t, s, domain.Information{ID: "arc-a", Revision: 1, Content: "archived rarekeyword8811 alpha"})
+	putRetrievalAsset(t, s, domain.Information{ID: "act-b", Revision: 1, Content: "active rarekeyword8811 beta"})
+
+	vecA := make([]float32, 512)
+	vecA[0] = 1
+	vecB := make([]float32, 512)
+	vecB[1] = 1
+	putRecord(t, s, derived.Record{
+		AssetID: "arc-a", AssetRevision: 1, Status: "ready", InputsKnown: true,
+		EmbeddingSpace:  "space",
+		Embedding:       vecA,
+		SemanticReceipt: &semantics.SubmissionReceipt{WorkID: "w-arc-a", Capability: semantics.Capability{ID: "test", Version: "1"}},
+		Analysis:        semantics.Analysis{Summary: "archived summary A"},
+	})
+	putRecord(t, s, derived.Record{
+		AssetID: "act-b", AssetRevision: 1, Status: "ready", InputsKnown: true,
+		EmbeddingSpace: "space",
+		Embedding:      vecB,
+		InputAssets:    []semantics.CandidateReference{{ID: "arc-a", Revision: 1, SourceEpoch: 0}},
+		Analysis:       semantics.Analysis{Summary: "active summary B depending on A"},
+	})
+	if err := s.ActivateGeneration(ctx, "g", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	curRes, err := s.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: "arc-a", ExpectedRevision: 1}},
+	})
+	if err != nil || curRes.ArchiveOp == "" {
+		t.Fatalf("Curate(remove) failed: %+v %v", curRes, err)
+	}
+
+	// Before DrainMaintenance runs invalidation_jobs, act-b's active organization still exists in organizations,
+	// yet AuthorizeDeliveryBasis MUST immediately reject it because cross-asset dependencies strictly require live_assets!
+	var idB int64
+	if err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT id FROM organizations WHERE asset='act-b' AND state='active'").Scan(&idB)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var epochB uint64
+	_ = s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id='act-b'),0)").Scan(&epochB)
+	})
+	if err := s.AuthorizeDeliveryBasis(ctx, DeliveryBasis{
+		AllowArchived: true,
+		Epochs:        map[string]uint64{"act-b": epochB},
+		UsedOrgIDs:    []int64{idB},
+	}); err == nil {
+		t.Fatal("AuthorizeDeliveryBasis admitted active organization whose cross-asset dependency is archived")
+	}
+
+	// Default active-only LexicalSearch excludes archived arc-a, while postings & vectors survive maintenance & online lexical repair!
+	activeHits, err := s.LexicalSearch(ctx, "rarekeyword8811", nil, 10)
+	if err != nil || len(activeHits) != 1 || activeHits[0].ID != "act-b" {
+		t.Fatalf("expected active-only LexicalSearch to return only act-b, got %+v err=%v", activeHits, err)
+	}
+	if _, err := s.PackVectors(ctx, "space", true); err != nil {
+		t.Fatal(err)
+	}
+	drainTest(t, s)
+	sess, err := s.NewLexicalRebuildSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.VerifyAndRepairOnline(ctx); err != nil {
+		_ = sess.Close()
+		t.Fatal(err)
+	}
+	_ = sess.Close()
+
+	if n := countTest(t, s, "SELECT count(*) FROM postings p JOIN lexical_payload_ids i ON i.id=p.payload JOIN assets a ON a.payload=i.payload WHERE a.id='arc-a'"); n == 0 {
+		t.Fatal("archived asset postings were deleted by maintenance or online lexical repair")
+	}
+	if _, err := s.CurrentOrganization(ctx, "g", "arc-a"); err == nil {
+		t.Fatal("expected default active-only CurrentOrganization to exclude archived arc-a")
+	}
+	orgA, err := s.CurrentOrganizationScope(ctx, "g", "arc-a", true)
+	if err != nil {
+		t.Fatalf("expected archived asset organization to remain loadable via searchable_assets: %v", err)
+	}
+	rawVecA, err := s.RawEmbedding(ctx, orgA)
+	if err != nil || len(rawVecA) == 0 {
+		t.Fatalf("expected archived asset vector to survive PackVectors + DrainMaintenance: len=%d err=%v", len(rawVecA), err)
+	}
+	if jobs := countTest(t, s, "SELECT count(*) FROM semantic_jobs WHERE asset='arc-a'"); jobs != 0 {
+		t.Fatalf("archived asset must have 0 semantic_jobs, got %d", jobs)
+	}
+
+	// Delivery gate: AllowArchived=false rejects arc-a; AllowArchived=true admits arc-a!
+	var epochA uint64
+	_ = s.view(ctx, func(q queryer) error {
+		_ = q.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id='arc-a'),0)").Scan(&epochA)
+		return nil
+	})
+	orgAID, err := strconv.ParseInt(orgA.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AuthorizeDeliveryBasis(ctx, DeliveryBasis{
+		AllowArchived: false,
+		Epochs:        map[string]uint64{"arc-a": epochA},
+		UsedOrgIDs:    []int64{orgAID},
+	}); err == nil {
+		t.Fatal("AuthorizeDeliveryBasis(AllowArchived=false) admitted archived asset")
+	}
+	if err := s.AuthorizeDeliveryBasis(ctx, DeliveryBasis{
+		AllowArchived: true,
+		Epochs:        map[string]uint64{"arc-a": epochA},
+		UsedOrgIDs:    []int64{orgAID},
+	}); err != nil {
+		t.Fatalf("AuthorizeDeliveryBasis(AllowArchived=true) rejected archived asset: %v", err)
+	}
+
+	// Wrong archive_op MUST reject restore; matching archive_op restores to active without queuing semantic_jobs (already has semantic result)!
+	if _, err := s.Curate(ctx, contract.CurateRequest{
+		Action:    contract.CurateActionRestore,
+		ArchiveOp: "arc_wrong_batch",
+	}); !errors.Is(err, contract.ErrPurgeScopeChanged) {
+		t.Fatalf("expected wrong archive_op restore to fail with ErrPurgeScopeChanged, got %v", err)
+	}
+	if _, err := s.Curate(ctx, contract.CurateRequest{
+		Action:    contract.CurateActionRestore,
+		ArchiveOp: curRes.ArchiveOp,
+	}); err != nil {
+		t.Fatalf("Curate(restore) with matching archive_op failed: %v", err)
+	}
+	if jobs := countTest(t, s, "SELECT count(*) FROM semantic_jobs WHERE asset='arc-a'"); jobs != 0 {
+		t.Fatalf("expected restored already-organized asset not to enqueue redundant semantic_jobs, got %d", jobs)
+	}
+}
+
+func TestB1PurgeHistoryEpochCarryForwardGuardsRetiredAndStaleOrgs(t *testing.T) {
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	ctx := context.Background()
+	if err := s.CreateGeneration(ctx, "g", "space"); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Part 1: Retired o_ret (state='retired') + externally invalidated o_stale (source_epoch < old_source_epoch) ---
+	putRetrievalAsset(t, s, domain.Information{ID: "c-stale", Revision: 1, Content: "c-stale rev1 old secret"})
+	putRecord(t, s, derived.Record{
+		AssetID: "c-stale", AssetRevision: 1, Status: "ready", InputsKnown: true,
+		Analysis: semantics.Analysis{Summary: "retired rev1 summary"},
+	})
+	if err := s.ActivateGeneration(ctx, "g", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update c-stale to rev 2 with KeepOriginal=true; pause maintenance so rev 1 org stays state='retired' (or un-reclaimed)!
+	opU := operation("upd-c-stale")
+	stU, err := s.StageForAsset(ctx, mustOpKeyB1(t, opU), "c-stale", 0, StringSource("c-stale rev2 current"), StringSource(`{"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stU, "c-stale"); err != nil {
+		t.Fatal(err)
+	}
+	metaStale1, err := s.ReadAssetMeta(ctx, "c-stale", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wU := AssetWrite{
+		Meta: contract.AssetMeta{
+			ID: "c-stale", Revision: 2, CreatedAt: metaStale1.CreatedAt, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral,
+		},
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+		Payload:          stU,
+	}
+	if err := s.Publish(ctx, receipt(opU, wU), []AssetWrite{wU}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark rev 1 org explicitly state='retired', insert a second retired rev 2 org whose source_epoch will match old_source_epoch (3)
+	// so `state<>'retired'` is tested independently of `source_epoch=old_source_epoch`, and publish active rev 2 org at source_epoch=2.
+	putRecord(t, s, derived.Record{
+		AssetID: "c-stale", AssetRevision: 2, Status: "ready", InputsKnown: true,
+		Analysis: semantics.Analysis{Summary: "rev2 retired candidate at epoch 3"},
+	})
+	var retiredSameRevOrgID int64
+	if err := s.write(workContext(ctx, controlWork), func(tx *sql.Tx) error {
+		if e := tx.QueryRowContext(ctx, "SELECT id FROM organizations WHERE asset='c-stale' AND revision=2 AND state='active'").Scan(&retiredSameRevOrgID); e != nil {
+			return e
+		}
+		_, e := tx.ExecContext(ctx, "UPDATE organizations SET state='retired', source_epoch=3 WHERE id=?", retiredSameRevOrgID)
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putRecord(t, s, derived.Record{
+		AssetID: "c-stale", AssetRevision: 2, Status: "ready", InputsKnown: true,
+		SourceEpoch: 2,
+		Analysis:    semantics.Analysis{Summary: "rev2 active summary before external qualification"},
+	})
+
+	// Now publish external qualifier Q -> c-stale (bumping c-stale's source_epoch from 0 to 1 while maintenance is paused!).
+	opQ := operation("create-q")
+	stQ, err := s.StageForAsset(ctx, mustOpKeyB1(t, opQ), "q-ext", 0, StringSource("external correction on c-stale"), StringSource(`{"explicit_relations":[{"type":"qualifies","target_id":"c-stale"}],"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, stQ, ExplicitLink{Ordinal: 0, Target: "c-stale", Type: "qualifies", Qualifies: true, StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stQ, "q-ext"); err != nil {
+		t.Fatal(err)
+	}
+	wQ := AssetWrite{
+		Meta:    contract.AssetMeta{ID: "q-ext", Revision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		Payload: stQ,
+	}
+	if err := s.Publish(ctx, receipt(opQ, wQ), []AssetWrite{wQ}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Execute Purge(history) on c-stale@2 (source_epoch advances 3 -> 4):
+	// NEITHER retired rev 1 org (epoch=1), retired rev 2 org (epoch=3 == old_source_epoch, state='retired'),
+	// NOR stale active rev 2 org (epoch=2 < old_source_epoch=3) may advance to 4!
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purge-hist-stale",
+		Scope:       contract.PurgeScopeHistory,
+		Targets:     []contract.PurgeTarget{{ID: "c-stale", ExpectedRevision: 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var retiredRev1Epoch, retiredRev2Epoch, staleActiveEpoch uint64
+	if err := s.view(ctx, func(q queryer) error {
+		if e := q.QueryRowContext(ctx, "SELECT source_epoch FROM organizations WHERE asset='c-stale' AND revision=1 AND state='retired'").Scan(&retiredRev1Epoch); e != nil {
+			return e
+		}
+		if e := q.QueryRowContext(ctx, "SELECT source_epoch FROM organizations WHERE id=? AND state='retired'", retiredSameRevOrgID).Scan(&retiredRev2Epoch); e != nil {
+			return e
+		}
+		return q.QueryRowContext(ctx, "SELECT source_epoch FROM organizations WHERE asset='c-stale' AND revision=2 AND state='active'").Scan(&staleActiveEpoch)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if retiredRev1Epoch != 1 || retiredRev2Epoch != 3 {
+		t.Fatalf("Purge(history) mutated retired organization source_epoch: rev1=%d (want 1), rev2_retired=%d (want 3)", retiredRev1Epoch, retiredRev2Epoch)
+	}
+	if staleActiveEpoch != 2 {
+		t.Fatalf("Purge(history) resurrected externally invalidated organization (source_epoch=%d, want 2)", staleActiveEpoch)
+	}
+	if _, err := s.CurrentOrganization(ctx, "g", "c-stale"); err == nil {
+		t.Fatal("Purge(history) resurrected stale organization in CurrentOrganization")
+	}
+
+	// --- Part 2: Valid current C2@2 + dependent D@1 carry forward cleanly and pass AuthorizeDeliveryBasis immediately! ---
+	putRetrievalAsset(t, s, domain.Information{ID: "c-clean", Revision: 1, Content: "clean rev1 history to scrub HISTORY_ONLY_9911"})
+	opU2 := operation("upd-c-clean")
+	stU2, err := s.StageForAsset(ctx, mustOpKeyB1(t, opU2), "c-clean", 0, StringSource("clean rev2 current text"), StringSource(`{"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stU2, "c-clean"); err != nil {
+		t.Fatal(err)
+	}
+	metaClean1, err := s.ReadAssetMeta(ctx, "c-clean", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wU2 := AssetWrite{
+		Meta:             contract.AssetMeta{ID: "c-clean", Revision: 2, CreatedAt: metaClean1.CreatedAt, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+		Payload:          stU2,
+	}
+	if err := s.Publish(ctx, receipt(opU2, wU2), []AssetWrite{wU2}); err != nil {
+		t.Fatal(err)
+	}
+	epochClean2, err := s.SourceEpoch(ctx, "c-clean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRecord(t, s, derived.Record{
+		AssetID: "c-clean", AssetRevision: 2, Status: "ready", InputsKnown: true,
+		SourceEpoch: epochClean2,
+		Analysis:    semantics.Analysis{Summary: "clean rev2 valid summary"},
+	})
+	putRetrievalAsset(t, s, domain.Information{ID: "d-dep", Revision: 1, Content: "dependent on c-clean@2"})
+	epochDep1, err := s.SourceEpoch(ctx, "d-dep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRecord(t, s, derived.Record{
+		AssetID: "d-dep", AssetRevision: 1, Status: "ready", InputsKnown: true,
+		SourceEpoch: epochDep1,
+		InputAssets: []semantics.CandidateReference{{ID: "c-clean", Revision: 2, SourceEpoch: epochClean2}},
+		Analysis:    semantics.Analysis{Summary: "dependent D valid summary"},
+	})
+
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purge-hist-clean",
+		Scope:       contract.PurgeScopeHistory,
+		Targets:     []contract.PurgeTarget{{ID: "c-clean", ExpectedRevision: 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	orgClean, err := s.CurrentOrganization(ctx, "g", "c-clean")
+	if err != nil {
+		t.Fatalf("valid current organization lost across Purge(history): %v", err)
+	}
+	orgDep, err := s.CurrentOrganization(ctx, "g", "d-dep")
+	if err != nil {
+		t.Fatalf("dependent organization on current revision lost across Purge(history): %v", err)
+	}
+	orgCleanID, _ := strconv.ParseInt(orgClean.ID, 10, 64)
+	orgDepID, _ := strconv.ParseInt(orgDep.ID, 10, 64)
+	if err := s.AuthorizeDeliveryBasis(ctx, DeliveryBasis{
+		Epochs:     map[string]uint64{"c-clean": epochClean2 + 1, "d-dep": epochDep1},
+		UsedOrgIDs: []int64{orgCleanID, orgDepID},
+	}); err != nil {
+		t.Fatalf("AuthorizeDeliveryBasis rejected carried-forward clean C2/D organizations: %v", err)
+	}
+	drainTest(t, s)
+	if n := countTest(t, s, "SELECT count(*) FROM asset_originals WHERE asset='c-clean'"); n != 0 {
+		t.Fatalf("expected asset_originals deleted after Purge(history), got %d", n)
+	}
+}
+
+func TestB1PurgeSpanRedactOriginalNeighborDriftGateAndExactScrub(t *testing.T) {
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	ctx := context.Background()
+	if err := s.CreateGeneration(ctx, "g", "space"); err != nil {
+		t.Fatal(err)
+	}
+
+	putRetrievalAsset(t, s, domain.Information{ID: "target-rel", Revision: 1, Content: "relation target"})
+
+	origBody := "门禁码 9527 与 订单号 9527，旧前缀 ALPHA_SECRET_7788 旧后缀，关联锚点说明文字。"
+	origDetails := `{"explicit_relations":[{"type":"related_to","target_id":"target-rel","selector":{"exact":"关联锚点说明文字"}}],"source":{"actor":"user"}}`
+	op1 := operation("create-redact")
+	st1, err := s.StageForAsset(ctx, mustOpKeyB1(t, op1), "doc-r", 0, StringSource(origBody), StringSource(origDetails))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1Start, s1End := runeBoundsForSubstrB1(t, origBody, "关联锚点说明文字")
+	if err := s.StageLink(ctx, st1, ExplicitLink{Ordinal: 0, Target: "target-rel", Type: "related_to", StartRune: s1Start, EndRune: s1End}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, st1, "doc-r"); err != nil {
+		t.Fatal(err)
+	}
+	w1 := AssetWrite{
+		Meta:    contract.AssetMeta{ID: "doc-r", Revision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		Payload: st1,
+	}
+	if err := s.Publish(ctx, receipt(op1, w1), []AssetWrite{w1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update to rev 2 with KeepOriginal=true: neighbor text around ALPHA_SECRET_7788 drifted, while "门禁码 9527 与 订单号 9527" stayed stable
+	// and a rev2-only secret "NEW_REV2_ONLY_5566" was added!
+	rev2Body := "门禁码 9527 与 订单号 9527，新改写前缀 ALPHA_SECRET_7788 新改写后缀，新增口令 NEW_REV2_ONLY_5566，关联锚点说明文字。"
+	op2 := operation("upd-redact")
+	st2, err := s.StageForAsset(ctx, mustOpKeyB1(t, op2), "doc-r", 0, StringSource(rev2Body), StringSource(origDetails))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2Start, s2End := runeBoundsForSubstrB1(t, rev2Body, "关联锚点说明文字")
+	if err := s.StageLink(ctx, st2, ExplicitLink{Ordinal: 0, Target: "target-rel", Type: "related_to", StartRune: s2Start, EndRune: s2End}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, st2, "doc-r"); err != nil {
+		t.Fatal(err)
+	}
+	w2 := AssetWrite{
+		Meta:             contract.AssetMeta{ID: "doc-r", Revision: 2, CreatedAt: w1.Meta.CreatedAt, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+		Payload:          st2,
+	}
+	if err := s.Publish(ctx, receipt(op2, w2), []AssetWrite{w2}); err != nil {
+		t.Fatal(err)
+	}
+	putRecord(t, s, derived.Record{
+		AssetID: "target-rel", AssetRevision: 1, Status: "ready", InputsKnown: true,
+		Analysis: semantics.Analysis{Summary: "target summary"},
+	})
+	putRecord(t, s, derived.Record{
+		AssetID: "doc-r", AssetRevision: 2, Status: "ready", InputsKnown: true,
+		Analysis: semantics.Analysis{Summary: "pre-redact summary NEW_REV2_ONLY_5566"},
+	})
+	if err := s.ActivateGeneration(ctx, "g", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Neighbor-drift hard gate: bare "ALPHA_SECRET_7788" exists in asset_originals, but current (prefix, S, suffix) does NOT match original -> MUST reject with zero mutation!
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "redact-drift-reject",
+		Scope:       contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "doc-r",
+			ExpectedRevision: 2,
+			Spans: []contract.PurgeSpan{{
+				Selector:    &domain.TextSelector{Prefix: "新改写前缀 ", Exact: "ALPHA_SECRET_7788", Suffix: " 新改写后缀"},
+				Replacement: "[REDACTED]",
+			}},
+		}},
+	}); err == nil || !strings.Contains(err.Error(), "scope=\"history\"") {
+		t.Fatalf("expected neighbor-drifted original secret to be rejected with scope=\"history\" guidance, got %v", err)
+	}
+	metaAfterReject, err := s.ReadAssetMeta(ctx, "doc-r", 0)
+	if err != nil || metaAfterReject.Revision != 2 {
+		t.Fatalf("rejected span_redact mutated doc-r: %+v %v", metaAfterReject, err)
+	}
+
+	// 2. Disambiguated unique anchor ("门禁码 ", "9527", " 与") + rev2-only secret ("NEW_REV2_ONLY_5566", 0x in original):
+	//    MUST redact "门禁码 9527" -> "门禁码 [PIN]" in BOTH current and original while preserving "订单号 9527" in BOTH!
+	recOK, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "redact-anchored-ok",
+		Scope:       contract.PurgeScopeSpanRedact,
+		Targets: []contract.PurgeTarget{{
+			ID:               "doc-r",
+			ExpectedRevision: 2,
+			Spans: []contract.PurgeSpan{
+				{
+					Selector:    &domain.TextSelector{Prefix: "门禁码 ", Exact: "9527", Suffix: " 与"},
+					Replacement: "[PIN]",
+				},
+				{
+					Selector:    &domain.TextSelector{Exact: "NEW_REV2_ONLY_5566"},
+					Replacement: "[KEY]",
+				},
+			},
+		}},
+	})
+	if err != nil || len(recOK.Targets) != 1 || recOK.Targets[0].Revision != 3 {
+		t.Fatalf("valid disambiguated span_redact failed: %+v %v", recOK, err)
+	}
+	// Publish a brand-new post-redaction organization for doc-r@rev3 BEFORE DrainMaintenance runs invalidation_jobs:
+	// DrainMaintenance MUST scrub the old pre-redact rev2 organization while preserving the clean post-redact rev3 organization!
+	epochRev3, err := s.SourceEpoch(ctx, "doc-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshOrg := putRecord(t, s, derived.Record{
+		AssetID: "doc-r", AssetRevision: 3, Status: "ready", InputsKnown: true,
+		SourceEpoch: epochRev3,
+		Analysis:    semantics.Analysis{Summary: "clean post-redact rev3 summary"},
+	})
+	drainTest(t, s)
+	curOrg, err := s.CurrentOrganization(ctx, "g", "doc-r")
+	if err != nil || curOrg.ID != freshOrg.ID {
+		t.Fatalf("async invalidation_jobs destroyed post-redaction fresh organization: got %+v (want %s) err=%v", curOrg, freshOrg.ID, err)
+	}
+	stDone, err := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "redact-anchored-ok"})
+	if err != nil || stDone.State != "completed" {
+		t.Fatalf("expected span_redact completed after drain, got %+v %v", stDone, err)
+	}
+
+	gotCur := readTest(t, s, "doc-r")
+	if !strings.Contains(gotCur, "门禁码 [PIN] 与 订单号 9527") || strings.Contains(gotCur, "NEW_REV2_ONLY_5566") {
+		t.Fatalf("unexpected redacted current body: %s", gotCur)
+	}
+	_, origRC, err := s.OpenOriginalScope(ctx, "doc-r", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBytes, _ := io.ReadAll(origRC)
+	_ = origRC.Close()
+	gotOrig := string(origBytes)
+	if !strings.Contains(gotOrig, "门禁码 [PIN] 与 订单号 9527") {
+		t.Fatalf("unexpected redacted original body: %s", gotOrig)
+	}
+
+	// Physical byte check: "NEW_REV2_ONLY_5566" MUST NOT remain anywhere in SQLite main DB or WAL!
+	dbPath := s.path
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"", "-wal"} {
+		b, rErr := os.ReadFile(dbPath + ext)
+		if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			t.Fatal(rErr)
+		}
+		if bytes.Contains(b, []byte("NEW_REV2_ONLY_5566")) {
+			t.Fatalf("redacted secret NEW_REV2_ONLY_5566 survived physical scrub in %s%s", dbPath, ext)
+		}
+	}
+}
+
+func TestB1TwoLayerBackupWhiteBoxAndDestinationPreservation(t *testing.T) {
+	ctx := context.Background()
+	srcRoot := t.TempDir()
+	o := deploymentOptions()
+	o.VectorSpace = "space-b1"
+	o.Initialize = func(ctx context.Context, s *Store, _ string) error {
+		if _, err := s.OpenControlAuthority(ctx, testControlInitial("comp-b1", "kern-b1")); err != nil {
+			return err
+		}
+		return s.InitializeDeploymentSpace(ctx, "space-b1")
+	}
+	s, err := OpenDeployment(ctx, srcRoot, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	putRetrievalAsset(t, s, domain.Information{ID: "x-old-target", Revision: 1, Content: "target X"})
+	putRetrievalAsset(t, s, domain.Information{ID: "y-cur-target", Revision: 1, Content: "target Y"})
+
+	// Active A rev 1 -> rev 2 (KeepOriginal=true), where rev 1 has explicit_link -> x-old-target and context oldctx=1,
+	// while rev 2 has explicit_link -> y-cur-target!
+	opA1 := operation("a-rev1")
+	stA1, err := s.StageForAsset(ctx, mustOpKeyB1(t, opA1), "asset-a", 0, StringSource("origonlytoken111 historical content"), StringSource(`{"contexts":[{"key":"oldctx","value":"1"}],"explicit_relations":[{"type":"related_to","target_id":"x-old-target"}],"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, stA1, ExplicitLink{Ordinal: 0, Target: "x-old-target", Type: "related_to", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stA1, "asset-a"); err != nil {
+		t.Fatal(err)
+	}
+	wA1 := AssetWrite{Meta: contract.AssetMeta{ID: "asset-a", Revision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral}, Payload: stA1}
+	if err := s.Publish(ctx, receipt(opA1, wA1), []AssetWrite{wA1}); err != nil {
+		t.Fatal(err)
+	}
+
+	opA2 := operation("a-rev2")
+	stA2, err := s.StageForAsset(ctx, mustOpKeyB1(t, opA2), "asset-a", 0, StringSource("curtoken222 active content"), StringSource(`{"contexts":[{"key":"curctx","value":"2"}],"explicit_relations":[{"type":"supports","target_id":"y-cur-target"}],"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, stA2, ExplicitLink{Ordinal: 0, Target: "y-cur-target", Type: "supports", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stA2, "asset-a"); err != nil {
+		t.Fatal(err)
+	}
+	wA2 := AssetWrite{
+		Meta:             contract.AssetMeta{ID: "asset-a", Revision: 2, CreatedAt: wA1.Meta.CreatedAt, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		ExpectedRevision: 1,
+		KeepOriginal:     true,
+		Payload:          stA2,
+	}
+	if err := s.Publish(ctx, receipt(opA2, wA2), []AssetWrite{wA2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archived B + Purged P!
+	putRetrievalAsset(t, s, domain.Information{ID: "asset-b-arch", Revision: 1, Content: "archivetoken333 archived content"})
+	if _, err := s.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: "asset-b-arch", ExpectedRevision: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putRetrievalAsset(t, s, domain.Information{ID: "asset-p-purged", Revision: 1, Content: "purgedtoken444 secret"})
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "tombstone-p",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "asset-p-purged", ExpectedRevision: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drainTest(t, s)
+
+	// Cancelled ExportArchive MUST preserve pre-existing destination_path 100% untouched!
+	existingDest := filepath.Join(t.TempDir(), "existing-user-backup.zip")
+	if err := os.WriteFile(existingDest, []byte("PRE_EXISTING_USER_ZIP_BYTES"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.ExportArchive(cancelledCtx, existingDest); err == nil {
+		t.Fatal("expected cancelled ExportArchive to fail")
+	}
+	preserved, err := os.ReadFile(existingDest)
+	if err != nil || string(preserved) != "PRE_EXISTING_USER_ZIP_BYTES" {
+		t.Fatalf("failed/cancelled ExportArchive clobbered or deleted destination_path: err=%v bytes=%q", err, preserved)
+	}
+
+	// Valid ExportArchive -> white-box inspect inner SQLite!
+	backupZip := filepath.Join(t.TempDir(), "two-layer.zip")
+	if err := s.ExportArchive(ctx, backupZip); err != nil {
+		t.Fatalf("ExportArchive failed: %v", err)
+	}
+
+	zr, err := zip.OpenReader(backupZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	extractedDB := filepath.Join(t.TempDir(), "extracted.sqlite")
+	foundSQLite := false
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "ownward.sqlite") {
+			rc, oErr := f.Open()
+			if oErr != nil {
+				t.Fatal(oErr)
+			}
+			raw, rErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if bytes.Contains(raw, []byte("purgedtoken444")) {
+				t.Fatal("purged asset text leaked into backup SQLite")
+			}
+			if err := os.WriteFile(extractedDB, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			foundSQLite = true
+		}
+	}
+	if !foundSQLite {
+		t.Fatal("backup zip missing ownward.sqlite")
+	}
+
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(extractedDB)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var totalPayloads, unionPayloads, origLexDocs, origLexIDs, origLexCtx, origLinks, orphanPostings, tombstoneOps, orgRows int
+	if err := db.QueryRow("SELECT count(*) FROM payloads").Scan(&totalPayloads); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM (SELECT payload FROM searchable_assets UNION SELECT payload FROM asset_originals)").Scan(&unionPayloads); err != nil {
+		t.Fatal(err)
+	}
+	if totalPayloads != 5 || totalPayloads != unionPayloads {
+		t.Fatalf("backup payloads mismatch: total=%d union=%d (want 5 = 4 searchable + 1 original)", totalPayloads, unionPayloads)
+	}
+	for _, q := range []struct {
+		sql string
+		dst *int
+	}{
+		{"SELECT count(*) FROM lexical_documents WHERE payload NOT IN (SELECT payload FROM searchable_assets)", &origLexDocs},
+		{"SELECT count(*) FROM lexical_payload_ids WHERE payload NOT IN (SELECT payload FROM searchable_assets)", &origLexIDs},
+		{"SELECT count(*) FROM lexical_contexts WHERE payload NOT IN (SELECT payload FROM searchable_assets)", &origLexCtx},
+		{"SELECT count(*) FROM explicit_links WHERE payload NOT IN (SELECT payload FROM searchable_assets)", &origLinks},
+		{"SELECT count(*) FROM postings WHERE payload NOT IN (SELECT id FROM lexical_payload_ids)", &orphanPostings},
+		{"SELECT count(*) FROM purge_operations WHERE id='tombstone-p' AND scope='asset' AND state='completed'", &tombstoneOps},
+		{"SELECT count(*) FROM organizations", &orgRows},
+	} {
+		if err := db.QueryRow(q.sql).Scan(q.dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if origLexDocs != 0 || origLexIDs != 0 || origLexCtx != 0 || origLinks != 0 || orphanPostings != 0 {
+		t.Fatalf("two-layer backup leaked original/orphan lexical or link rows: docs=%d ids=%d ctx=%d links=%d orphanPostings=%d",
+			origLexDocs, origLexIDs, origLexCtx, origLinks, orphanPostings)
+	}
+	if tombstoneOps != 1 || orgRows != 0 {
+		t.Fatalf("expected tombstoneOps=1 and orgRows=0 in backup, got tombstones=%d orgs=%d", tombstoneOps, orgRows)
+	}
+}
+
+func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "lease-window.sqlite")
+	budget := testCompatBudget(t)
+
+	// 1. Create store with 2 assets and 0 pending purges, then close cleanly.
+	s1, err := Open(ctx, dbPath, Options{Budget: budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.PublishAccess(ctx, AccessHeader{System: "sys-lease", Revision: 1, DeletionEpoch: 1}, 0); err != nil {
+		_ = s1.Close()
+		t.Fatal(err)
+	}
+	publishTestAsset(t, s1, "asset-target", "sensitive target text")
+	publishTestAsset(t, s1, "asset-other", "unrelated other text")
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Reopen non-empty store (0 pending purges at startup) -> unconditional 15s observation window MUST hold!
+	s2, err := Open(ctx, dbPath, Options{Budget: budget, PauseMaintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	// Acquire an unrelated lease on asset-other via "acquire".
+	acqOther, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
+		Action:         contract.DeliveryLeaseAcquire,
+		TargetAssetIDs: []string{"asset-other"},
+	}, func(string) (DeliveryBasis, error) {
+		return DeliveryBasis{Epochs: map[string]uint64{"asset-other": 0}}, nil
+	})
+	if err != nil || !acqOther.OK || acqOther.LeaseID == "" {
+		t.Fatalf("acquire lease on asset-other failed: %+v %v", acqOther, err)
+	}
+
+	// Immediately execute Purge(asset, asset-target) at t < 15s -> DrainMaintenance MUST keep state == 'cleaning'!
+	purgeRec, err := s2.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purge-after-reopen",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "asset-target", ExpectedRevision: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if purgeRec.BarrierDeletionEpoch < 2 {
+		t.Fatalf("expected BarrierDeletionEpoch >= 2, got %d", purgeRec.BarrierDeletionEpoch)
+	}
+	if err := s2.DrainMaintenance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stEarly, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "purge-after-reopen"})
+	if err != nil || stEarly.State != "cleaning" {
+		t.Fatalf("expected 15s startup observation window to hold state='cleaning', got %+v err=%v", stEarly, err)
+	}
+
+	// Connector with pre-restart blocked stdio writer re-registers its lease at t=+10s via "renew"!
+	s2.advanceClockForTest(10 * time.Second)
+	renewResp, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
+		Action:          contract.DeliveryLeaseRenew,
+		LeaseID:         "surviving-connector-lease-1",
+		TargetAssetIDs:  []string{"asset-target"},
+		GrantedDelEpoch: 1, // < purgeRec.BarrierDeletionEpoch (2)
+	}, nil)
+	if err != nil || !renewResp.OK {
+		t.Fatalf("renew surviving connector lease failed: %+v %v", renewResp, err)
+	}
+
+	// Advance clock another +6s (total +16s > 15s startup window, while renewed lease expires at +25s):
+	// DrainMaintenance MUST STILL hold state == 'cleaning' because surviving-connector-lease-1 covers asset-target!
+	s2.advanceClockForTest(6 * time.Second)
+	if purgeRec.BarrierDeletionEpoch < 2 {
+		t.Fatalf("expected BarrierDeletionEpoch >= 2, got %d", purgeRec.BarrierDeletionEpoch)
+	}
+	if err := s2.DrainMaintenance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stBlocked, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "purge-after-reopen"})
+	if err != nil || stBlocked.State != "cleaning" {
+		t.Fatalf("expected renewed pre-barrier lease to block completion past 15s window, got %+v err=%v", stBlocked, err)
+	}
+
+	// Connector unblocks and calls "reverify" before writing next chunk -> MUST reject and release the stale lease!
+	if _, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
+		Action:  contract.DeliveryLeaseReverify,
+		LeaseID: "surviving-connector-lease-1",
+		Token:   "tok-target",
+	}, func(string) (DeliveryBasis, error) {
+		return DeliveryBasis{Epochs: map[string]uint64{"asset-target": 0}}, nil
+	}); err == nil {
+		t.Fatal("expected reverify on purged asset-target to fail")
+	}
+
+	// Also explicitly call "release" (idempotent) while unrelated lease on asset-other is still active -> purge MUST now complete!
+	_, _ = s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
+		Action:  contract.DeliveryLeaseRelease,
+		LeaseID: "surviving-connector-lease-1",
+	}, nil)
+	if purgeRec.BarrierDeletionEpoch < 2 {
+		t.Fatalf("expected BarrierDeletionEpoch >= 2, got %d", purgeRec.BarrierDeletionEpoch)
+	}
+	if err := s2.DrainMaintenance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stFinal, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "purge-after-reopen"})
+	if err != nil || stFinal.State != "completed" {
+		t.Fatalf("expected purge to reach 'completed' once blocking lease released (unrelated lease still held), got %+v err=%v", stFinal, err)
+	}
+}
+
+func TestB1UpdateCarriedForwardRelationsExemptArchivedAndPurgedTargets(t *testing.T) {
+	s := retrievalStore(t)
+	ctx := context.Background()
+
+	putRetrievalAsset(t, s, domain.Information{ID: "rem-arch", Revision: 1, Content: "will be archived"})
+	putRetrievalAsset(t, s, domain.Information{ID: "rem-purg", Revision: 1, Content: "will be purged"})
+
+	detailsJSON := `{"explicit_relations":[{"type":"related_to","target_id":"rem-arch"},{"type":"supports","target_id":"rem-purg"}],"source":{"actor":"user"}}`
+	op1 := operation("holder-r1")
+	st1, err := s.StageForAsset(ctx, mustOpKeyB1(t, op1), "holder", 0, StringSource("holder rev 1"), StringSource(detailsJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, st1, ExplicitLink{Ordinal: 0, Target: "rem-arch", Type: "related_to", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, st1, ExplicitLink{Ordinal: 1, Target: "rem-purg", Type: "supports", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, st1, "holder"); err != nil {
+		t.Fatal(err)
+	}
+	w1 := AssetWrite{Meta: contract.AssetMeta{ID: "holder", Revision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral}, Payload: st1}
+	if err := s.Publish(ctx, receipt(op1, w1), []AssetWrite{w1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archive rem-arch and purge rem-purg!
+	if _, err := s.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: "rem-arch", ExpectedRevision: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "purge-rem",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "rem-purg", ExpectedRevision: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating holder while carrying forward existing explicit_relations MUST succeed!
+	op2 := operation("holder-r2")
+	st2, err := s.StageForAsset(ctx, mustOpKeyB1(t, op2), "holder", 0, StringSource("holder rev 2 updated text"), StringSource(detailsJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, st2, ExplicitLink{Ordinal: 0, Target: "rem-arch", Type: "related_to", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, st2, ExplicitLink{Ordinal: 1, Target: "rem-purg", Type: "supports", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, st2, "holder"); err != nil {
+		t.Fatal(err)
+	}
+	w2 := AssetWrite{
+		Meta:             contract.AssetMeta{ID: "holder", Revision: 2, CreatedAt: w1.Meta.CreatedAt, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		ExpectedRevision: 1,
+		Payload:          st2,
+	}
+	if err := s.Publish(ctx, receipt(op2, w2), []AssetWrite{w2}); err != nil {
+		t.Fatalf("update with carried-forward relations to archived/purged targets was blocked: %v", err)
+	}
+
+	// Adding a NEW relation targeting archived rem-arch or purged rem-purg MUST be rejected on BOTH create AND update!
+	putRetrievalAsset(t, s, domain.Information{ID: "rem-arch-extra", Revision: 1, Content: "second archived target"})
+	if _, err := s.Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: "rem-arch-extra", ExpectedRevision: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, badTarget := range []string{"rem-arch", "rem-purg"} {
+		opBad := operation("bad-" + badTarget)
+		stBad, err := s.StageForAsset(ctx, mustOpKeyB1(t, opBad), "new-doc-"+badTarget, 0, StringSource("bad link"), StringSource(`{"source":{"actor":"user"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.StageLink(ctx, stBad, ExplicitLink{Ordinal: 0, Target: badTarget, Type: "related_to", StartRune: 0, EndRune: 0}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.prepareLexical(ctx, stBad, "new-doc-"+badTarget); err != nil {
+			t.Fatal(err)
+		}
+		wBad := AssetWrite{Meta: contract.AssetMeta{ID: "new-doc-" + badTarget, Revision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral}, Payload: stBad}
+		if err := s.Publish(ctx, receipt(opBad, wBad), []AssetWrite{wBad}); err == nil {
+			t.Fatalf("expected newly created relation to non-active target %s to be rejected", badTarget)
+		}
+		_ = s.Abandon(ctx, stBad)
+	}
+	opUpdBad := operation("holder-r3-bad")
+	stUpdBad, err := s.StageForAsset(ctx, mustOpKeyB1(t, opUpdBad), "holder", 0, StringSource("holder rev 3 bad new link"), StringSource(`{"source":{"actor":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, stUpdBad, ExplicitLink{Ordinal: 0, Target: "rem-arch", Type: "related_to", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageLink(ctx, stUpdBad, ExplicitLink{Ordinal: 1, Target: "rem-arch-extra", Type: "related_to", StartRune: 0, EndRune: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareLexical(ctx, stUpdBad, "holder"); err != nil {
+		t.Fatal(err)
+	}
+	wUpdBad := AssetWrite{
+		Meta:             contract.AssetMeta{ID: "holder", Revision: 3, CreatedAt: w1.Meta.CreatedAt, UpdatedAt: time.Now().UTC(), Kind: domain.KindGeneral},
+		ExpectedRevision: 2,
+		Payload:          stUpdBad,
+	}
+	if err := s.Publish(ctx, receipt(opUpdBad, wUpdBad), []AssetWrite{wUpdBad}); err == nil {
+		t.Fatal("expected update adding a NEW relation to archived rem-arch-extra to be rejected")
+	}
+	_ = s.Abandon(ctx, stUpdBad)
+}

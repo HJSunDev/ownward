@@ -12,27 +12,23 @@ import (
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/composition"
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
-func approveForgetRuntime(t *testing.T, r *Runtime, ctx context.Context, opID string, targets []contract.AssetVersion) contract.ForgetReceipt {
+func executePurgeRuntime(t *testing.T, r *Runtime, ctx context.Context, opID string, targets []contract.PurgeTarget) contract.PurgeReceipt {
 	t.Helper()
-	rec, err := r.Management().ProposeForget(ctx, contract.ForgetRequest{ID: opID, Targets: targets})
+	rec, err := r.Management().Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: opID,
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     targets,
+	})
 	if err != nil {
-		t.Fatalf("ProposeForget(%s): %v", opID, err)
+		t.Fatalf("Purge(%s): %v", opID, err)
 	}
-	if rec.Status == "stopping" || rec.Status == "cleaning" || rec.Status == "completed" {
-		return rec
-	}
-	detail, err := r.Streaming().InspectForgetProposal(ctx, opID, targets)
-	if err != nil {
-		t.Fatalf("InspectForgetProposal(%s): %v", opID, err)
-	}
-	decided, err := r.Management().DecideForgetTargets(ctx, opID, true, detail.ConfirmCode, targets)
-	if err != nil {
-		t.Fatalf("DecideForgetTargets(%s): %v", opID, err)
-	}
-	return decided
+	return rec
 }
 
 func TestBoundedRuntimeControlChangesBackupAndReopen(t *testing.T) {
@@ -99,12 +95,166 @@ func TestBoundedRuntimeControlChangesBackupAndReopen(t *testing.T) {
 	if e != nil || got.Content != content {
 		t.Fatal("reopen changed original", got, e)
 	}
-	op := approveForgetRuntime(t, r, ctx, "forget", []contract.AssetVersion{{ID: id, Revision: 2}})
-	if op.Status != "stopping" && op.Status != "cleaning" && op.Status != "completed" {
+	op := executePurgeRuntime(t, r, ctx, "forget", []contract.PurgeTarget{{ID: id, ExpectedRevision: 2}})
+	if op.State != "cleaning" && op.State != "completed" {
 		t.Fatal(op)
 	}
 	if _, e = r.Product().Read(ctx, id); e == nil {
-		t.Fatal("forgotten source still readable")
+		t.Fatal("purged source still readable")
+	}
+}
+
+func TestCrossDerivedSchemaOfflineBackupAndFromScratchRebuild(t *testing.T) {
+	ctx := context.Background()
+	vecCap := embedding.HashForTesting{Dimensions: 512}
+	res := productionResources
+	res.openVector = func(string, composition.Manifest) (contract.VectorCapability, error) {
+		return vecCap, nil
+	}
+	manifest := testManifestWithCapabilities(t, Collaborative, nil, vecCap)
+
+	dataDir := t.TempDir()
+	vecDir := t.TempDir()
+	r, err := openBoundedWith(Request{
+		DataDir:          dataDir,
+		ProductSemantics: Collaborative,
+		VectorBundleDir:  vecDir,
+	}, manifest, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := r.Product().Create(ctx, contract.CreateInput{Content: "active asset surviving cross-derived rebuild"})
+	if err != nil {
+		_ = r.Close()
+		t.Fatal(err)
+	}
+	archived, err := r.Product().Create(ctx, contract.CreateInput{Content: "archived asset surviving cross-derived rebuild"})
+	if err != nil {
+		_ = r.Close()
+		t.Fatal(err)
+	}
+	w, err := r.Streaming().SemanticWorkFor(ctx, []string{active.Information.ID, archived.Information.ID})
+	if err != nil || len(w) != 2 {
+		_ = r.Close()
+		t.Fatalf("SemanticWorkFor: %v %+v", err, w)
+	}
+	for _, wk := range w {
+		if _, err := r.Streaming().SubmitSemantic(ctx, semantics.Submission{
+			Schema: semantics.SubmissionSchema, WorkID: wk.ID, AssetID: wk.Asset.ID, Revision: 1,
+			Capability: semantics.Capability{ID: "fixture", Version: "1"}, Status: semantics.SubmissionComplete,
+			Analysis: semantics.Analysis{Summary: "old summary that must not be reused across derived_schema bump"},
+		}); err != nil {
+			_ = r.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Management().Curate(ctx, contract.CurateRequest{
+		Action:  contract.CurateActionRemove,
+		Targets: []contract.CurateTarget{{ID: archived.Information.ID, ExpectedRevision: 1}},
+	}); err != nil {
+		_ = r.Close()
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an older derived_schema ('ownward.derived/v4') + corrupt old organization_headers bytes!
+	rawPtr, err := os.ReadFile(filepath.Join(dataDir, "storage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ptr struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rawPtr, &ptr); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dataDir, "stores", ptr.ID, "ownward.sqlite")
+	rawDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec("UPDATE store_compat SET value='ownward.derived/v4' WHERE key='derived_schema'; UPDATE organization_headers SET data=X'DEADBEEF';"); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// 1. Ordinary open MUST refuse with ErrUpgradeRequired!
+	if rBad, err := openBoundedWith(Request{
+		DataDir:          dataDir,
+		ProductSemantics: Collaborative,
+		VectorBundleDir:  vecDir,
+	}, manifest, res); !errors.Is(err, ErrUpgradeRequired) {
+		if rBad != nil {
+			_ = rBad.Close()
+		}
+		t.Fatalf("expected ErrUpgradeRequired on mismatched derived_schema, got %v", err)
+	}
+
+	// 2. Offline Backup with AllowDerivedRebuild=true MUST succeed WITHOUT mutating store_compat on the un-rebuilt store!
+	rBackup, err := openBoundedWith(Request{
+		DataDir:             dataDir,
+		AllowDerivedRebuild: true,
+		ProductSemantics:    Collaborative,
+		VectorBundleDir:     vecDir,
+	}, manifest, res)
+	if err != nil {
+		t.Fatalf("offline AllowDerivedRebuild open for backup failed: %v", err)
+	}
+	backupZip := filepath.Join(t.TempDir(), "cross-derived-backup.zip")
+	if err := rBackup.Backup(backupZip); err != nil {
+		_ = rBackup.Close()
+		t.Fatalf("offline cross-derived Backup failed: %v", err)
+	}
+	if err := rBackup.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rStillBad, err := openBoundedWith(Request{
+		DataDir:          dataDir,
+		ProductSemantics: Collaborative,
+		VectorBundleDir:  vecDir,
+	}, manifest, res); !errors.Is(err, ErrUpgradeRequired) {
+		if rStillBad != nil {
+			_ = rStillBad.Close()
+		}
+		t.Fatalf("offline Backup falsely cleared ErrUpgradeRequired before rebuild ran: %v", err)
+	}
+
+	// 3. Pure authoritative from-scratch Rebuild MUST ignore corrupt old organization_headers,
+	//    preserve archived lexical postings, queue ONLY active asset in semantic_jobs, and refresh store_compat!
+	rRebuild, err := openBoundedWith(Request{
+		DataDir:             dataDir,
+		AllowDerivedRebuild: true,
+		ProductSemantics:    Collaborative,
+		VectorBundleDir:     vecDir,
+	}, manifest, res)
+	if err != nil {
+		t.Fatalf("AllowDerivedRebuild open for rebuild failed: %v", err)
+	}
+	if _, err := rRebuild.Kernel().Maintain(ctx, true); err != nil {
+		_ = rRebuild.Close()
+		t.Fatalf("from-scratch Maintain(rebuild=true) across derived_schema failed: %v", err)
+	}
+	if err := rRebuild.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Ordinary open now succeeds without AllowDerivedRebuild!
+	rClean, err := openBoundedWith(Request{
+		DataDir:          dataDir,
+		ProductSemantics: Collaborative,
+		VectorBundleDir:  vecDir,
+	}, manifest, res)
+	if err != nil {
+		t.Fatalf("normal open after from-scratch rebuild failed: %v", err)
+	}
+	defer rClean.Close()
+
+	queue, err := rClean.Streaming().SemanticWork(ctx, 10)
+	if err != nil || len(queue) != 1 || queue[0].Asset.ID != active.Information.ID {
+		t.Fatalf("expected ONLY active asset in semantic_jobs after from-scratch rebuild, got %+v err=%v", queue, err)
 	}
 }
 

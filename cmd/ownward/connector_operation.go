@@ -15,7 +15,35 @@ import (
 )
 
 func isAssetMutation(name string) bool {
-	return name == "ownward_create" || name == "ownward_create_batch" || name == "ownward_update"
+	return name == "ownward_create" || name == "ownward_create_batch" || name == "ownward_update" || name == "ownward_curate" || name == "ownward_purge"
+}
+
+func isMutatingToolCall(ctx context.Context, request *mcp.CallToolRequest) bool {
+	if request == nil || !isAssetMutation(request.Params.Name) {
+		return false
+	}
+	if request.Params.Name != "ownward_purge" {
+		return true
+	}
+	if scope := rpcstream.FromContext(ctx); scope != nil && rpcstream.StorageTool(request.Params.Name) {
+		if call, err := scope.Resolve(request.Params.Name, request.Params.Arguments); err == nil {
+			if actNode, ok, fErr := call.Arguments.Field("action"); fErr == nil && ok && actNode.Kind == '"' {
+				if act, sErr := actNode.String(64); sErr == nil && strings.TrimSpace(act) == contract.PurgeActionStatus {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if len(request.Params.Arguments) > 0 {
+		var obj struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(request.Params.Arguments, &obj) == nil && strings.TrimSpace(obj.Action) == contract.PurgeActionStatus {
+			return false
+		}
+	}
+	return true
 }
 
 func mutationDigest(name string, args json.RawMessage) string {
@@ -107,7 +135,7 @@ func connectionID() string {
 
 func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
 	active := h.currentSession(session)
-	if !isAssetMutation(request.Params.Name) {
+	if !isMutatingToolCall(ctx, request) {
 		res, err := active.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
 		if err != nil && ctx.Err() == nil {
 			if next, rErr := h.reconnectSession(ctx, active); rErr == nil {

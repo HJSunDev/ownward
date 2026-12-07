@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -12,6 +13,7 @@ import (
 type ExplicitLink struct {
 	Ordinal            int64
 	Target             string
+	Type               string
 	Qualifies          bool
 	StartRune, EndRune int64
 }
@@ -19,6 +21,14 @@ type ExplicitLink struct {
 func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
 	if link.Ordinal < 0 || link.Target == "" || link.StartRune < 0 || link.EndRune < link.StartRune {
 		return errors.New("明确关系定位无效")
+	}
+	relType := strings.TrimSpace(link.Type)
+	if relType == "" {
+		if link.Qualifies {
+			relType = "qualifies"
+		} else {
+			relType = "related_to"
+		}
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
 		var state, owner string
@@ -28,7 +38,8 @@ func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink
 		if state != "ready" || owner != payload.Operation {
 			return errors.New("关系暂存已经失效")
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO explicit_links VALUES(?,?,?,?,?,?)", payload.ID, link.Ordinal, link.Target, link.Qualifies, link.StartRune, link.EndRune)
+		_, err := tx.ExecContext(ctx, "INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)",
+			payload.ID, link.Ordinal, link.Target, relType, link.Qualifies, link.StartRune, link.EndRune)
 		return err
 	})
 }
@@ -49,7 +60,13 @@ func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(Q
 		}
 		var q Qualifier
 		var created, updated string
-		err = c.QueryRowContext(ctx, "SELECT "+assetColumns+",l.ordinal,l.start_rune,l.end_rune FROM explicit_links l CROSS JOIN live_assets a ON a.payload=l.payload CROSS JOIN payloads p ON p.id=a.payload WHERE l.target=? AND l.qualifies=1 AND a.deleted=0 AND (a.id>? OR (a.id=? AND l.ordinal>?)) ORDER BY a.id,l.ordinal LIMIT 1", target, last, last, ordinal).Scan(&q.Meta.ID, &q.Meta.Revision, &created, &updated, &q.Meta.Kind, &q.Meta.ContentBytes, &q.Meta.ContentSHA256, &q.Link.Ordinal, &q.Link.StartRune, &q.Link.EndRune)
+		var lifecycleInt, tierInt int
+		err = c.QueryRowContext(ctx, "SELECT "+assetColumns+",l.ordinal,l.rel_type,l.start_rune,l.end_rune FROM explicit_links l CROSS JOIN live_assets a ON a.payload=l.payload CROSS JOIN payloads p ON p.id=a.payload WHERE l.target=? AND l.qualifies=1 AND (a.id>? OR (a.id=? AND l.ordinal>?)) ORDER BY a.id,l.ordinal LIMIT 1",
+			target, last, last, ordinal).Scan(
+			&q.Meta.ID, &q.Meta.Revision, &created, &updated, &q.Meta.Kind,
+			&lifecycleInt, &tierInt, &q.Meta.ArchivedAt, &q.Meta.ArchiveOp,
+			&q.Meta.ContentBytes, &q.Meta.ContentSHA256,
+			&q.Link.Ordinal, &q.Link.Type, &q.Link.StartRune, &q.Link.EndRune)
 		done()
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -57,6 +74,8 @@ func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(Q
 		if err != nil {
 			return err
 		}
+		q.Meta.LifecycleState = decodeLifecycleState(lifecycleInt)
+		q.Meta.RetrievalTier = decodeRetrievalTier(tierInt)
 		q.Link.Target = target
 		q.Meta.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
 		if err != nil {
@@ -74,6 +93,7 @@ func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(Q
 		}
 	}
 }
+
 func (s *Store) AssetEpoch(ctx context.Context) (uint64, error) {
 	var n uint64
 	err := s.view(ctx, func(q queryer) error {
@@ -81,6 +101,7 @@ func (s *Store) AssetEpoch(ctx context.Context) (uint64, error) {
 	})
 	return n, err
 }
+
 func (s *Store) SourceEpoch(ctx context.Context, id string) (uint64, error) {
 	var n uint64
 	err := s.view(ctx, func(q queryer) error {

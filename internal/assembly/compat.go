@@ -11,8 +11,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/composition"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
-	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
 type CompatibilityAction string
@@ -25,15 +23,14 @@ const (
 )
 
 const (
-	ReasonFormatUpgrade          = "format_upgrade"
 	ReasonCompatibleSpaceRelabel = "compatible_space_relabel"
+	ReasonDerivedSchemaRebuild   = "derived_schema_rebuild"
 	ReasonDerivedLayoutRebuild   = "derived_layout_rebuild"
 	ReasonVectorSpaceRebuild     = "vector_space_rebuild"
-	ReasonResumeMigration        = "resume_migration"
 )
 
 var (
-	ErrUpgradeRequired   = errors.New("当前资料库需要运行 ownward migrate 显式升级后再打开")
+	ErrUpgradeRequired   = errors.New("当前资料库需要运行 ownward rebuild 完成派生重建后再打开")
 	ErrIncompatibleStore = errors.New("当前资料库与本版本不兼容，未修改任何内容")
 )
 
@@ -159,22 +156,6 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		return v
 	}
 
-	if ins.HasMigrationJournal {
-		if !ins.StructureValid {
-			v.Action = ActionReject
-			v.Message = "资料库结构校验未通过：" + ins.StructureIssue
-			return v
-		}
-		if ins.StoreID == ins.MigrationSourceID {
-			v.Action = ActionUpgradeRequired
-			v.Reasons = []string{ReasonResumeMigration}
-			v.RequiresPause = true
-			v.ChangesFormat = true
-			v.Message = fmt.Sprintf("资料向 v2 迁移尚未完成（阶段：%s），请运行 ownward migrate 继续完成，或运行 ownward migrate --abort 安全回退", ins.MigrationPhase)
-			return v
-		}
-	}
-
 	if ins.SQLiteFormat < boundedstore.MinSQLiteFormat || ins.SQLiteFormat > boundedstore.CurrentSQLiteFormat {
 		v.Action = ActionReject
 		if ins.SQLiteFormat > boundedstore.CurrentSQLiteFormat {
@@ -192,22 +173,6 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		} else {
 			v.Message = "资料库结构无效，拒绝打开"
 		}
-		return v
-	}
-
-	if ins.LegacyRetired {
-		v.Action = ActionReject
-		v.Message = informationcontrol.ErrInactive.Error()
-		return v
-	}
-	if ins.LegacyFrozen {
-		v.Action = ActionReject
-		v.Message = "该资料库处于已冻结状态，拒绝直接可写打开；如需分叉为全新体系，请使用备份配合 `ownward restore --new-system-id`"
-		return v
-	}
-	if ins.OwnerDraftCount > 0 {
-		v.Action = ActionReject
-		v.Message = fmt.Sprintf("资料库含 %d 份旧版未发布草稿；请先运行 `ownward export-drafts` 导出草稿，再运行 `ownward migrate --drop-drafts --draft-export <manifest>` 升级", ins.OwnerDraftCount)
 		return v
 	}
 
@@ -235,16 +200,14 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		if val, ok := ins.StoreCompat["derived_schema"]; ok && val != "" {
 			srcContract.DerivedSchema = val
 		}
-		if val, ok := ins.StoreCompat["derived_layout"]; ok {
-			if val != "" {
-				parsed, err := strconv.Atoi(val)
-				if err != nil || parsed < 1 {
-					v.Action = ActionReject
-					v.Message = fmt.Sprintf("资料库记录的派生布局代次无效：%q", val)
-					return v
-				}
-				srcContract.DerivedLayout = parsed
+		if val, ok := ins.StoreCompat["derived_layout"]; ok && val != "" {
+			parsed, err := strconv.Atoi(val)
+			if err != nil || parsed < 1 {
+				v.Action = ActionReject
+				v.Message = fmt.Sprintf("资料库记录的派生布局代次无效：%q", val)
+				return v
 			}
+			srcContract.DerivedLayout = parsed
 		}
 	}
 	v.SourceContract = srcContract
@@ -254,31 +217,37 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		v.Message = fmt.Sprintf("资料库权威契约与当前程序不兼容（storage=%s, asset=%s）", srcContract.StorageFormat, srcContract.AssetSchema)
 		return v
 	}
-	if ins.SQLiteFormat >= 2 {
-		if !ins.HasControl || ins.ControlState.InformationControl == nil || strings.TrimSpace(ins.ControlState.InformationControl.SystemID) == "" {
-			v.Action = ActionReject
-			v.Message = "资料库缺少唯一的权威控制头记录，拒绝打开或按新体系初始化"
-			return v
-		}
-		if !ins.HasAccessHeader || ins.AccessSystemID != strings.TrimSpace(ins.ControlState.InformationControl.SystemID) {
-			v.Action = ActionReject
-			v.Message = "资料库权威控制头与访问控制头体系身份不一致，拒绝打开"
-			return v
+	if !ins.HasControl || ins.ControlState.InformationControl == nil || strings.TrimSpace(ins.ControlState.InformationControl.SystemID) == "" {
+		v.Action = ActionReject
+		v.Message = "资料库缺少唯一的权威控制头记录，拒绝打开或按新体系初始化"
+		return v
+	}
+	if !ins.HasAccessHeader || ins.AccessSystemID != strings.TrimSpace(ins.ControlState.InformationControl.SystemID) {
+		v.Action = ActionReject
+		v.Message = "资料库权威控制头与访问控制头体系身份不一致，拒绝打开"
+		return v
+	}
+	knownControl := false
+	for _, cs := range target.ControlSchemas {
+		if ins.ControlState.Schema == cs {
+			knownControl = true
+			break
 		}
 	}
-	if ins.HasControl {
-		knownControl := false
-		for _, cs := range target.ControlSchemas {
-			if ins.ControlState.Schema == cs {
-				knownControl = true
-				break
-			}
-		}
-		if !knownControl {
-			v.Action = ActionReject
-			v.Message = fmt.Sprintf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
-			return v
-		}
+	if !knownControl {
+		v.Action = ActionReject
+		v.Message = fmt.Sprintf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
+		return v
+	}
+	if err := ins.ControlState.Validate(); err != nil {
+		v.Action = ActionReject
+		v.Message = err.Error()
+		return v
+	}
+	if srcContract.DerivedLayout > target.DerivedLayout {
+		v.Action = ActionReject
+		v.Message = fmt.Sprintf("资料库派生布局代次（%d）高于当前程序支持上限（%d），请升级程序", srcContract.DerivedLayout, target.DerivedLayout)
+		return v
 	}
 
 	if ins.DerivedStateMode == boundedstore.DerivedStateEmpty {
@@ -288,31 +257,20 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 			return v
 		}
 		if ins.HasStoreCompat {
+			var reasons []string
 			if srcContract.DerivedSchema != target.DerivedSchema {
-				v.Action = ActionReject
-				v.Message = fmt.Sprintf("资料库派生语义契约（%s）与当前程序（%s）不兼容", srcContract.DerivedSchema, target.DerivedSchema)
+				reasons = append(reasons, ReasonDerivedSchemaRebuild)
+			}
+			if srcContract.DerivedLayout < target.DerivedLayout {
+				reasons = append(reasons, ReasonDerivedLayoutRebuild)
+			}
+			if len(reasons) > 0 {
+				v.Action = ActionUpgradeRequired
+				v.Reasons = reasons
+				v.RequiresPause = true
+				v.Message = fmt.Sprintf("当前资料库需运行 ownward rebuild 完成派生重建（%s）；原资料未修改", strings.Join(reasons, ", "))
 				return v
 			}
-			if srcContract.DerivedLayout > target.DerivedLayout {
-				v.Action = ActionReject
-				v.Message = fmt.Sprintf("资料库派生布局代次（%d）高于当前程序支持上限（%d），请升级程序", srcContract.DerivedLayout, target.DerivedLayout)
-				return v
-			}
-		}
-		if ins.PendingFormatUpgrade || ins.SQLiteFormat < target.SQLiteFormat {
-			v.Action = ActionUpgradeRequired
-			v.Reasons = []string{ReasonFormatUpgrade}
-			v.ChangesFormat = true
-			v.RequiresPause = true
-			v.Message = fmt.Sprintf("资料库物理格式需从 v%d 升级到 v%d，请运行 ownward migrate", ins.SQLiteFormat, target.SQLiteFormat)
-			return v
-		}
-		if ins.HasStoreCompat && srcContract.DerivedLayout < target.DerivedLayout {
-			v.Action = ActionUpgradeRequired
-			v.Reasons = []string{ReasonDerivedLayoutRebuild}
-			v.RequiresPause = true
-			v.Message = fmt.Sprintf("资料库派生布局代次需从 %d 升级到 %d，请运行 ownward rebuild", srcContract.DerivedLayout, target.DerivedLayout)
-			return v
 		}
 		v.Action = ActionDirectOpen
 		v.Message = "空派生资料库与当前版本直接兼容，可直接打开"
@@ -329,21 +287,11 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		v.Message = "该资料库包含向量检索契约，不能以无向量的 basic 模式打开"
 		return v
 	}
-	if srcContract.DerivedSchema != target.DerivedSchema {
-		v.Action = ActionReject
-		v.Message = fmt.Sprintf("资料库派生语义契约（%s）与当前程序（%s）不兼容，不能以纯布局重建替代", srcContract.DerivedSchema, target.DerivedSchema)
-		return v
-	}
-	if srcContract.DerivedLayout > target.DerivedLayout {
-		v.Action = ActionReject
-		v.Message = fmt.Sprintf("资料库派生布局代次（%d）高于当前程序支持上限（%d），请升级程序", srcContract.DerivedLayout, target.DerivedLayout)
-		return v
-	}
 
 	var reasons []string
-	if ins.PendingFormatUpgrade || ins.SQLiteFormat < target.SQLiteFormat {
-		reasons = append(reasons, ReasonFormatUpgrade)
-		v.ChangesFormat = true
+	if srcContract.DerivedSchema != target.DerivedSchema {
+		reasons = append(reasons, ReasonDerivedSchemaRebuild)
+		v.RebuildsVectors = true
 	}
 	if srcContract.DerivedLayout < target.DerivedLayout {
 		reasons = append(reasons, ReasonDerivedLayoutRebuild)
@@ -376,7 +324,7 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 
 	if len(reasons) == 0 {
 		v.Action = ActionDirectOpen
-		v.Message = "资料库与当前版本完全兼容，无需数据迁移"
+		v.Message = "资料库与当前版本完全兼容，无需重建"
 		return v
 	}
 
@@ -387,11 +335,7 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		embedding.BidirectionalCompatibleSpace(ins.ActiveVectorSpace, target.VectorSpace) {
 		v.PostWriteRollbackSupported = true
 	}
-	if v.ChangesFormat {
-		v.Message = fmt.Sprintf("当前资料库需运行 ownward migrate 完成格式升级（%s）；原资料未修改", strings.Join(reasons, ", "))
-	} else {
-		v.Message = fmt.Sprintf("当前资料库需运行 ownward rebuild 完成派生重建（%s）；原资料未修改", strings.Join(reasons, ", "))
-	}
+	v.Message = fmt.Sprintf("当前资料库需运行 ownward rebuild 完成派生重建（%s）；原资料未修改", strings.Join(reasons, ", "))
 	return v
 }
 
@@ -454,79 +398,4 @@ func ReadLocalIdentity(ctx context.Context, dataDir string) (contract.ControlSta
 
 func ReadControlAt(dataDir string) (contract.ControlState, error) {
 	return ReadLocalIdentity(context.Background(), dataDir)
-}
-
-type MigrateRequest struct {
-	DataDir             string
-	VectorBundleDir     string
-	DropDrafts          bool
-	DraftExportManifest string
-}
-
-func Migrate(ctx context.Context, req MigrateRequest) (boundedstore.MigrateResult, error) {
-	manifest, err := currentManifest()
-	if err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	if _, err := verifyComposition(manifest, Collaborative); err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	absBundle, err := requireAbsolute("向量能力目录", req.VectorBundleDir)
-	if err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	if _, err := inspectProductionVector(absBundle, manifest); err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	targetContract, err := BuildDataContract(manifest, Collaborative)
-	if err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	initial, err := authorityInitial(manifest)
-	if err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	absData, err := requireAbsolute("数据目录", req.DataDir)
-	if err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	budget, err := resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
-	if err != nil {
-		return boundedstore.MigrateResult{}, err
-	}
-	return boundedstore.MigrateDeployment(ctx, absData, boundedstore.MigrateOptions{
-		Budget:                budget,
-		DataContract:          targetContract,
-		InitialControl:        initial,
-		DropDrafts:            req.DropDrafts,
-		DraftExportManifest:   req.DraftExportManifest,
-		CompatibleVectorSpace: embedding.CompatibleSpace,
-	})
-}
-
-func AbortMigration(ctx context.Context, dataDir string) error {
-	absData, err := requireAbsolute("数据目录", dataDir)
-	if err != nil {
-		return err
-	}
-	return boundedstore.AbortMigration(ctx, absData)
-}
-
-func ExportDrafts(ctx context.Context, dataDir, archivePath, outputDir string) (boundedstore.DraftExportManifest, error) {
-	absOut, err := requireAbsolute("导出目录", outputDir)
-	if err != nil {
-		return boundedstore.DraftExportManifest{}, err
-	}
-	if strings.TrimSpace(archivePath) != "" {
-		absArchive, err := requireAbsolute("备份文件", archivePath)
-		if err != nil {
-			return boundedstore.DraftExportManifest{}, err
-		}
-		return boundedstore.ExportDraftsFromArchive(ctx, absArchive, absOut)
-	}
-	absData, err := requireAbsolute("数据目录", dataDir)
-	if err != nil {
-		return boundedstore.DraftExportManifest{}, err
-	}
-	return boundedstore.ExportDraftsFromDeployment(ctx, absData, absOut)
 }

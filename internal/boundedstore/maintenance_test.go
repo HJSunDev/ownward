@@ -105,10 +105,12 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 	if e := s.ActivateGeneration(ctx, "g", ""); e != nil {
 		t.Fatal(e)
 	}
-	if e := s.StageForget(ctx, "forget-a", []ForgetTarget{{"a", 1}}); e != nil {
-		t.Fatal(e)
-	}
-	if e := s.CommitForget(ctx, "forget-a"); e != nil {
+	if _, e := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "forget-a",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+	}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := s.ReadAssetMeta(ctx, "a", 0); !errors.Is(e, ErrNotFound) {
@@ -124,9 +126,9 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 		t.Fatal("forgotten document still affects scoring", n)
 	}
 	drainTest(t, s)
-	state, e := s.ForgetState(ctx, "forget-a")
-	if e != nil || state != "complete" {
-		t.Fatal(state, e)
+	recA, e := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-a"})
+	if e != nil || recA.State != "completed" {
+		t.Fatal(recA, e)
 	}
 	if n := countTest(t, s, "SELECT count(*) FROM organizations WHERE asset='a' OR asset='b'"); n != 0 {
 		t.Fatal("contaminated bodies survived", n)
@@ -143,10 +145,15 @@ func TestForgetBarrierCleanupAndLatePublication(t *testing.T) {
 	}
 	drainTest(t, s)
 	// Forget all remaining instances so a byte scan can distinguish actual copies.
-	if e := s.StageForget(ctx, "forget-rest", []ForgetTarget{{"b", 1}, {"c", 1}}); e != nil {
-		t.Fatal(e)
-	}
-	if e := s.CommitForget(ctx, "forget-rest"); e != nil {
+	if _, e := s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "forget-rest",
+		Scope:       contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{
+			{ID: "b", ExpectedRevision: 1},
+			{ID: "c", ExpectedRevision: 1},
+		},
+	}); e != nil {
 		t.Fatal(e)
 	}
 	drainTest(t, s)
@@ -193,10 +200,12 @@ func TestSnapshotRestoreKeepsDeletionAndRotatesConfirmSecret(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = s.StageForget(ctx, "delete-a", []ForgetTarget{{"a", 1}}); e != nil {
-		t.Fatal(e)
-	}
-	if e = s.CommitForget(ctx, "delete-a"); e != nil {
+	if _, e = s.Purge(ctx, contract.PurgeRequest{
+		Action:      contract.PurgeActionExecute,
+		OperationID: "delete-a",
+		Scope:       contract.PurgeScopeAsset,
+		Targets:     []contract.PurgeTarget{{ID: "a", ExpectedRevision: 1}},
+	}); e != nil {
 		t.Fatal(e)
 	}
 	drainTest(t, s)

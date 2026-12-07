@@ -131,7 +131,7 @@ func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) err
 				return errors.New("派生世代不可发布")
 			}
 			var missing int
-			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM live_assets a WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.gen_id=? AND o.asset=a.id AND o.state='active' AND o.revision=a.revision)`, genSeq).Scan(&missing); err != nil {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM searchable_assets a WHERE NOT EXISTS(SELECT 1 FROM organizations o WHERE o.gen_id=? AND o.asset=a.id AND o.state='active' AND o.revision=a.revision)`, genSeq).Scan(&missing); err != nil {
 				return err
 			}
 			if missing > 0 {
@@ -156,7 +156,7 @@ func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) err
 				return e
 			}
 			for _, orgID := range orgIDs {
-				valid, e := organizationInputsCurrent(ctx, tx, orgID)
+				valid, e := organizationInputsCurrentScope(ctx, tx, orgID, true)
 				if e != nil {
 					return e
 				}
@@ -582,7 +582,8 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 				return reject(errors.New("派生结果已被替换"))
 			}
 			var actual uint64
-			if err = tx.QueryRowContext(ctx, "SELECT revision FROM live_assets WHERE id=? AND deleted=0", asset).Scan(&actual); err != nil {
+			var lifecycleInt int
+			if err = tx.QueryRowContext(ctx, "SELECT revision,lifecycle_state FROM searchable_assets WHERE id=?", asset).Scan(&actual, &lifecycleInt); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return reject(ErrNotFound)
 				}
@@ -594,7 +595,7 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 			if gstate == "retired" {
 				return reject(errors.New("派生世代已退出使用"))
 			}
-			valid, err := organizationInputsCurrent(ctx, tx, orgID)
+			valid, err := organizationInputsCurrentScope(ctx, tx, orgID, true)
 			if err != nil {
 				return err
 			}
@@ -642,7 +643,7 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 				return err
 			}
 			complete := !header.HasPendingSemanticWork() && header.Status != "pending"
-			if complete {
+			if complete || lifecycleInt != 0 {
 				if _, err = tx.ExecContext(ctx, "DELETE FROM semantic_jobs WHERE asset=? AND revision=?", asset, revision); err != nil {
 					return err
 				}
@@ -668,27 +669,63 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 // Dependencies are checked recursively at read/publication time. UNION uses a
 // disk-backed visited set, so cycles and high fan-out do not grow a Go map.
 func organizationInputsCurrent(ctx context.Context, q queryer, id int64) (bool, error) {
+	return organizationInputsCurrentScope(ctx, q, id, false)
+}
+
+func organizationInputsCurrentScope(ctx context.Context, q queryer, id int64, allowArchivedRoot bool) (bool, error) {
+	cacheKey := id * 2
+	if allowArchivedRoot {
+		cacheKey++
+	}
 	var snapCache *orgValidityCache
 	if snap, ok := ctx.Value(snapshotKey{}).(snapshot); ok && snap.tx == q {
 		snapCache = snap.validOrgs
-		if cached, hit := snapCache.get(id); hit {
+		if cached, hit := snapCache.get(cacheKey); hit {
 			if cached {
+				if allowArchivedRoot {
+					recordDeliveryAllowArchived(ctx)
+				}
 				recordDeliveryOrg(ctx, id)
 			}
 			return cached, nil
 		}
 	}
+	rootView := "live_assets"
+	if allowArchivedRoot {
+		rootView = "searchable_assets"
+	}
 	var invalid int
-	err := q.QueryRowContext(ctx, `WITH RECURSIVE closure(id) AS (
- SELECT ? UNION SELECT target.id FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations o ON o.id=x.id JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active' WHERE d.snapshot<>''
-) SELECT EXISTS(SELECT 1 FROM closure x JOIN organizations o ON o.id=x.id LEFT JOIN live_assets owner ON owner.id=o.asset AND owner.deleted=0 WHERE owner.id IS NULL OR owner.revision<>o.revision OR coalesce((SELECT revision FROM source_epochs WHERE id=o.asset),0)<>o.source_epoch
- UNION ALL SELECT 1 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations owner ON owner.id=x.id LEFT JOIN live_assets a ON a.id=d.asset AND a.deleted=0 LEFT JOIN organizations target ON target.gen_id=owner.gen_id AND target.asset=d.asset AND target.state='active'
+	err := q.QueryRowContext(ctx, `WITH RECURSIVE closure(id, is_root) AS (
+ SELECT ?, 1
+ UNION
+ SELECT target.id, 0 FROM closure x
+  JOIN dependencies d ON d.organization=x.id
+  JOIN organizations o ON o.id=x.id
+  JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active'
+ WHERE d.snapshot<>''
+) SELECT EXISTS(
+ SELECT 1 FROM closure x
+  JOIN organizations o ON o.id=x.id
+  LEFT JOIN `+rootView+` root_owner ON x.is_root=1 AND root_owner.id=o.asset
+  LEFT JOIN live_assets dep_owner ON x.is_root=0 AND dep_owner.id=o.asset
+ WHERE (x.is_root=1 AND (root_owner.id IS NULL OR root_owner.revision<>o.revision))
+    OR (x.is_root=0 AND (dep_owner.id IS NULL OR dep_owner.revision<>o.revision))
+    OR coalesce((SELECT revision FROM source_epochs WHERE id=o.asset),0)<>o.source_epoch
+ UNION ALL
+ SELECT 1 FROM closure x
+  JOIN dependencies d ON d.organization=x.id
+  JOIN organizations owner ON owner.id=x.id
+  LEFT JOIN live_assets a ON a.id=d.asset
+  LEFT JOIN organizations target ON target.gen_id=owner.gen_id AND target.asset=d.asset AND target.state='active'
  WHERE a.id IS NULL OR (d.revision<>0 AND a.revision<>d.revision) OR coalesce((SELECT revision FROM source_epochs WHERE id=d.asset),0)<>d.source_epoch OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision)))`, id).Scan(&invalid)
 	valid := invalid == 0 && err == nil
 	if err == nil && snapCache != nil {
-		snapCache.put(id, valid)
+		snapCache.put(cacheKey, valid)
 	}
 	if valid {
+		if allowArchivedRoot {
+			recordDeliveryAllowArchived(ctx)
+		}
 		recordDeliveryOrg(ctx, id)
 	}
 	return invalid == 0, err
@@ -717,18 +754,27 @@ func (s *Store) AbandonStagedOrganization(ctx context.Context, v OrganizationVer
 }
 
 func (s *Store) CurrentOrganization(ctx context.Context, generation, asset string) (OrganizationVersion, error) {
+	return s.CurrentOrganizationScope(ctx, generation, asset, false)
+}
+
+func (s *Store) CurrentOrganizationScope(ctx context.Context, generation, asset string, includeArchived bool) (OrganizationVersion, error) {
+	viewName := "live_assets"
+	if includeArchived {
+		viewName = "searchable_assets"
+	}
 	var v OrganizationVersion
 	err := s.view(ctx, func(q queryer) error {
 		var orgID, expectedID int64
-		err := q.QueryRowContext(ctx, `SELECT o.id,g.id,o.asset,o.revision,o.snapshot,o.status,o.work_id,o.expected
+		var lifecycleInt int
+		err := q.QueryRowContext(ctx, `SELECT o.id,g.id,o.asset,o.revision,o.snapshot,o.status,o.work_id,o.expected,a.lifecycle_state
  FROM generations g
  CROSS JOIN organizations o ON o.gen_id=g.seq AND o.asset=? AND o.state='active'
- CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
- WHERE g.id=?`, asset, generation).Scan(&orgID, &v.Generation, &v.Asset, &v.Revision, &v.Snapshot, &v.Status, &v.WorkID, &expectedID)
+ CROSS JOIN `+viewName+` a ON a.id=o.asset AND a.revision=o.revision
+ WHERE g.id=?`, asset, generation).Scan(&orgID, &v.Generation, &v.Asset, &v.Revision, &v.Snapshot, &v.Status, &v.WorkID, &expectedID, &lifecycleInt)
 		if err != nil {
 			return err
 		}
-		valid, err := organizationInputsCurrent(ctx, q, orgID)
+		valid, err := organizationInputsCurrentScope(ctx, q, orgID, includeArchived && lifecycleInt == 1)
 		if err != nil {
 			return err
 		}

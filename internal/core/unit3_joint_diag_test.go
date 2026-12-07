@@ -506,8 +506,8 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, gErr := dstStore.Generation(authDst); gErr == nil {
-			t.Fatal("expected restored store to start with zero active generation before first SemanticWorkFor")
+		if genID, genSpace, gErr := dstStore.Generation(authDst); gErr != nil || genID == "" || genSpace != vec.Space().ID {
+			t.Fatalf("expected OpenDeployment with VectorSpace on restored empty-derived store to auto-initialize active generation (§4.2.1 #2), got gen=%q space=%q err=%v", genID, genSpace, gErr)
 		}
 		dstSvc := makeStreaming(dstStore, vec, filepath.Join(dstDir, "scratch"), dstBudget)
 		works, err := dstSvc.SemanticWorkFor(authDst, []string{created.Information.ID})

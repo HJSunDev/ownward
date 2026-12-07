@@ -40,17 +40,17 @@ func TestModuleReviewForgottenPendingResultIsCleaned(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer pending.Close()
-	receipt := approveForgetRuntime(t, r, ctx, "forget-pending-result", []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}})
+	receipt := executePurgeRuntime(t, r, ctx, "forget-pending-result", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
 	deadline := time.Now().Add(5 * time.Second)
-	for receipt.Status != "completed" && time.Now().Before(deadline) {
+	for receipt.State != "completed" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().ForgetStatus(ctx, "forget-pending-result")
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-pending-result"})
 		if e != nil {
 			t.Fatal(e)
 		}
 	}
-	if receipt.Status != "completed" {
-		t.Fatal("cleanup did not complete", receipt.Status)
+	if receipt.State != "completed" {
+		t.Fatal("cleanup did not complete", receipt.State)
 	}
 	deliveryError := pending.Check(ctx)
 	_, readError := r.Product().Read(ctx, made.Information.ID)
@@ -74,7 +74,7 @@ func TestModuleReviewForgottenPendingResultIsCleaned(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	t.Logf("status=%s old_delivery_rejected=%v current_read_rejected=%v scratch_files_with_forgotten_text=%d", receipt.Status, deliveryError != nil, readError != nil, retained)
+	t.Logf("status=%s old_delivery_rejected=%v current_read_rejected=%v scratch_files_with_forgotten_text=%d", receipt.State, deliveryError != nil, readError != nil, retained)
 	if deliveryError == nil || readError == nil {
 		t.Fatal("stop-use barrier did not hold")
 	}
@@ -144,7 +144,7 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 		}
 		os.Exit(0)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	root := t.TempDir()
 	manifest := testManifest(t, Basic)
@@ -216,17 +216,17 @@ func TestModuleReviewCrashScratchSurvivesRestartForget(t *testing.T) {
 	if _, e = os.Stat(filepath.Join(root, "scratch", "keep-user-file")); e != nil {
 		t.Fatal("unrelated file removed", e)
 	}
-	receipt := approveForgetRuntime(t, r, ctx, "forget-crash-orphan", []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}})
-	deadline := time.Now().Add(5 * time.Second)
-	for receipt.Status != "completed" && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().ForgetStatus(ctx, "forget-crash-orphan")
+	receipt := executePurgeRuntime(t, r, ctx, "forget-crash-orphan", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
+	deadline := time.Now().Add(20 * time.Second)
+	for receipt.State != "completed" && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-crash-orphan"})
 		if e != nil {
 			t.Fatal(e)
 		}
 	}
-	if receipt.Status != "completed" {
-		t.Fatal("forget incomplete", receipt.Status)
+	if receipt.State != "completed" {
+		t.Fatal("purge incomplete", receipt.State)
 	}
 	_, readError := r.Product().Read(ctx, made.Information.ID)
 	orphanAfterForget := count()

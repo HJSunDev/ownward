@@ -175,18 +175,15 @@ func TestOrganizationWaitReleaseControlAdvanceCorrectionAndForget(t *testing.T) 
 	if e != nil || c == nil {
 		t.Fatal("stale holder blocked fresh claim", e)
 	}
-	manage, e := s.BeginAccess(context.Background(), "", contract.ManagePermission)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = s.StageForget(manage, "forget", []ForgetTarget{{ID: "one", Revision: 2}}); e != nil {
-		t.Fatal(e)
-	}
-	if e = s.CommitForget(manage, "forget"); e != nil {
+	if _, e = s.Purge(ctx, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "one", ExpectedRevision: 2}},
+	}); e != nil {
 		t.Fatal(e)
 	}
 	if e = s.CheckOrganizationExecution(WithOrganizationExecution(ctx, "one", c.Lease), "one"); e == nil {
-		t.Fatal("forgotten executor survived")
+		t.Fatal("purged executor survived")
 	}
 }
 
@@ -205,7 +202,6 @@ func TestOrganizationRejectsPreV1MissingExecutionTable(t *testing.T) {
 		t.Fatal(e)
 	}
 	opts := deploymentOptions().Options
-	opts.AllowFormatUpgrade = true
 	if refused, rErr := Open(context.Background(), path, opts); rErr == nil {
 		_ = refused.Close()
 		t.Fatal("expected Open to reject SQLite store missing organization_execution")

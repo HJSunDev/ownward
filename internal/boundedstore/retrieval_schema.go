@@ -37,7 +37,6 @@ CREATE TABLE IF NOT EXISTS graph_explicit(organization INTEGER NOT NULL,target T
 CREATE TABLE IF NOT EXISTS graph_units(organization INTEGER NOT NULL,id TEXT NOT NULL,fingerprint TEXT NOT NULL,ordinal INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(organization,id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS graph_unit_fingerprint ON graph_units(organization,fingerprint,id);
 CREATE TABLE IF NOT EXISTS graph_names(term TEXT NOT NULL,organization INTEGER NOT NULL,PRIMARY KEY(term,organization)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS navigation_cursors(id TEXT PRIMARY KEY,principal TEXT NOT NULL,generation TEXT NOT NULL,asset_epoch INTEGER NOT NULL,derived_epoch INTEGER NOT NULL,expires INTEGER NOT NULL,state BLOB NOT NULL CHECK(length(state)<=65536)) WITHOUT ROWID;
 `
 
 const retrievalSchema = lexicalSchema + derivedV7Schema

@@ -34,28 +34,41 @@ CREATE TRIGGER IF NOT EXISTS organization_stage_published AFTER UPDATE OF state 
 CREATE TRIGGER IF NOT EXISTS block_stage_owner AFTER INSERT ON vector_blocks WHEN NEW.state<>'active' BEGIN INSERT INTO staging_owners SELECT 'vector_block',CAST(NEW.id AS TEXT),value FROM store_meta WHERE key='run_epoch'; END;
 CREATE TRIGGER IF NOT EXISTS block_stage_published AFTER UPDATE OF state ON vector_blocks WHEN NEW.state='active' BEGIN DELETE FROM staging_owners WHERE kind='vector_block' AND id=CAST(NEW.id AS TEXT); END;
 CREATE TABLE IF NOT EXISTS invalidation_jobs(asset TEXT NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,forget INTEGER NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(asset,revision,snapshot,forget)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS forget_operations(
- id TEXT PRIMARY KEY,
- principal TEXT NOT NULL,
- instance_id TEXT NOT NULL DEFAULT '',
- deletion_epoch INTEGER NOT NULL DEFAULT 0,
- digest TEXT NOT NULL,
- target_hash TEXT NOT NULL DEFAULT '',
- state TEXT NOT NULL,
- status TEXT NOT NULL DEFAULT '',
- targets INTEGER NOT NULL DEFAULT 0,
- terms INTEGER NOT NULL DEFAULT 0,
- proposed_at INTEGER NOT NULL DEFAULT 0,
- request_json BLOB NOT NULL DEFAULT X'',
- error TEXT NOT NULL DEFAULT ''
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS forget_targets(operation TEXT NOT NULL REFERENCES forget_operations(id),asset TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(operation,asset)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS forget_target_asset ON forget_targets(asset,operation);
-CREATE VIEW IF NOT EXISTS live_assets AS SELECT a.* FROM assets a WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state IN ('cleaning','complete'));
+CREATE TABLE IF NOT EXISTS purge_operations(
+ id TEXT PRIMARY KEY, principal TEXT NOT NULL,
+ scope TEXT NOT NULL CHECK(scope IN ('asset','history','span_redact')),
+ state TEXT NOT NULL CHECK(state IN ('cleaning','completed')),
+ barrier_del_epoch INTEGER NOT NULL,
+ started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0,
+ error TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS purge_ops_state ON purge_operations(state,started_at,id);
+CREATE TABLE IF NOT EXISTS purge_targets(
+ operation TEXT NOT NULL REFERENCES purge_operations(id),
+ asset TEXT NOT NULL, revision INTEGER NOT NULL,
+ barrier_source_epoch INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(operation,asset)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS purge_target_asset ON purge_targets(asset,operation);
+CREATE TABLE IF NOT EXISTS scrub_payloads(
+ operation TEXT NOT NULL REFERENCES purge_operations(id),
+ payload TEXT NOT NULL REFERENCES payloads(id),
+ reason TEXT NOT NULL,
+ PRIMARY KEY(operation,payload)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS scrub_payloads_payload ON scrub_payloads(payload,operation);
+CREATE VIEW IF NOT EXISTS live_assets AS
+ SELECT a.* FROM assets a
+ WHERE a.lifecycle_state=0
+   AND NOT EXISTS(
+     SELECT 1 FROM purge_targets t JOIN purge_operations o ON o.id=t.operation
+     WHERE t.asset=a.id AND o.scope='asset' AND o.state IN ('cleaning','completed'));
+CREATE VIEW IF NOT EXISTS searchable_assets AS
+ SELECT a.* FROM assets a
+ WHERE a.lifecycle_state IN (0,1)
+   AND NOT EXISTS(
+     SELECT 1 FROM purge_targets t JOIN purge_operations o ON o.id=t.operation
+     WHERE t.asset=a.id AND o.scope='asset' AND o.state IN ('cleaning','completed'));
 CREATE INDEX IF NOT EXISTS organization_state ON organizations(state,id) WHERE state<>'active';
 CREATE INDEX IF NOT EXISTS block_state ON vector_blocks(state,id);
-CREATE INDEX IF NOT EXISTS cursor_expiry ON navigation_cursors(expires,id);
-CREATE TABLE IF NOT EXISTS controlled_copies(id TEXT PRIMARY KEY,epoch INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS controlled_copies(id TEXT PRIMARY KEY,epoch INTEGER NOT NULL,state TEXT NOT NULL,temp_path TEXT,destination_path TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS organization_heads(gen_id INTEGER NOT NULL,asset TEXT NOT NULL,organization INTEGER NOT NULL,PRIMARY KEY(gen_id,asset)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS rebuild_state(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),

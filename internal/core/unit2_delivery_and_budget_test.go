@@ -365,7 +365,7 @@ func TestUnit2ReceiptsAcross4096AndSupersededVisibility(t *testing.T) {
 	if _, err := tx.Exec(`INSERT INTO operation_receipts VALUES('sys-4096','p_legacy01','leg-1',1,'ownward_create','deadbeef','[]')`); err != nil {
 		t.Fatal(err)
 	}
-	stmt, err := tx.Prepare(`INSERT INTO operation_receipts VALUES('sys-4096','local-v2',?,1,'ownward_create','feedface','[]')`)
+	stmt, err := tx.Prepare(`INSERT INTO operation_receipts VALUES('sys-4096','local',?,1,'ownward_create','feedface','[]')`)
 	if err != nil {
 		t.Fatal(err)
 	}

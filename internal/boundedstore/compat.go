@@ -21,23 +21,20 @@ import (
 
 const (
 	StorageFormatV1           = storageFormat // "ownward.sqlite-storage/v1"
-	CurrentSQLiteFormat       = schemaVersion // 2
+	CurrentSQLiteFormat       = schemaVersion // 1
 	MinSQLiteFormat           = 1
 	AssetSchemaV1             = "ownward.information/v1"
 	CurrentDerivedSchema      = "ownward.derived/v5"
 	CurrentDerivedLayout      = 1
 	SupportedVectorDimensions = vectorDimensions // 512
 
-	MigratingMarkerFormat    = "ownward.deployment-marker/migrating-v2"
-	legacyUpgradingMarkerFmt = "ownward.deployment-marker/upgrading-v1"
-	DerivedStateEmpty        = "empty"
-	DerivedStatePopulated    = "populated"
+	DerivedStateEmpty     = "empty"
+	DerivedStatePopulated = "populated"
 )
 
 var (
-	ErrFormatUpgradeRequired  = errors.New("数据库物理格式需要运行 ownward migrate 显式升级")
-	ErrNeedsExclusiveRecovery = errors.New("资料存在上次异常退出遗留的未恢复日志，需要经正式入口独占恢复或升级")
-	ErrMigrationIncomplete    = errors.New("资料向 v2 迁移尚未完成，请运行 ownward migrate 继续完成，或运行 ownward migrate --abort 安全回退")
+	ErrNeedsExclusiveRecovery = errors.New("资料存在上次异常退出遗留的未恢复日志，需要经正式入口独占恢复")
+	ErrDerivedRebuildRequired = errors.New("派生索引契约或向量空间已更新，请运行 ownward rebuild 从零重建派生索引")
 )
 
 const compatSchema = `
@@ -82,7 +79,7 @@ func (c DataContract) Validate() error {
 	if c.StorageFormat != StorageFormatV1 {
 		return fmt.Errorf("不支持的存储格式 %q", c.StorageFormat)
 	}
-	if c.SQLiteFormat < MinSQLiteFormat || c.SQLiteFormat > CurrentSQLiteFormat {
+	if c.SQLiteFormat != CurrentSQLiteFormat {
 		return fmt.Errorf("不支持的 SQLite 格式版本 %d", c.SQLiteFormat)
 	}
 	if c.AssetSchema != AssetSchemaV1 {
@@ -131,6 +128,7 @@ func (c DataContract) CompatibilityDigest() string {
 }
 
 type StoreStamp struct {
+	SystemID         string `json:"system_id,omitempty"`
 	HasWriteSeq      bool   `json:"has_write_seq"`
 	WriteSeq         uint64 `json:"write_seq"`
 	BusinessWriteSeq uint64 `json:"business_write_seq"`
@@ -166,7 +164,6 @@ type DeploymentInspection struct {
 	MarkerFormat           string                         `json:"marker_format,omitempty"`
 	MarkerID               string                         `json:"marker_id,omitempty"`
 	SQLiteFormat           int                            `json:"sqlite_format,omitempty"`
-	PendingFormatUpgrade   bool                           `json:"pending_format_upgrade,omitempty"`
 	PageSize               int                            `json:"page_size,omitempty"`
 	AutoVacuum             int                            `json:"auto_vacuum,omitempty"`
 	StructureValid         bool                           `json:"structure_valid"`
@@ -179,40 +176,23 @@ type DeploymentInspection struct {
 	ControlSummary         *contract.PublicControlSummary `json:"control_state,omitempty"`
 	HasAccessHeader        bool                           `json:"-"`
 	AccessSystemID         string                         `json:"-"`
-	HasLegacyControlRecord bool                           `json:"-"`
 	ActiveGenerationID     string                         `json:"active_generation_id,omitempty"`
 	ActiveVectorSpace      string                         `json:"active_vector_space,omitempty"`
 	ActiveVectorDimensions int                            `json:"active_vector_dimensions,omitempty"`
 	Generations            []GenerationInspect            `json:"generations,omitempty"`
 	RegisteredRebuildGen   string                         `json:"registered_rebuild_gen,omitempty"`
 	LiveAssetCount         int                            `json:"live_asset_count"`
+	ArchivedAssetCount     int                            `json:"archived_asset_count"`
 	OrganizationCount      int                            `json:"organization_count"`
 	VectorCount            int                            `json:"vector_count"`
-	HasPendingForget       bool                           `json:"has_pending_forget"`
-	OwnerDraftCount        int                            `json:"owner_draft_count,omitempty"`
-	OwnerWorkEpoch         uint64                         `json:"owner_work_epoch,omitempty"`
-	LegacyFrozen           bool                           `json:"legacy_frozen,omitempty"`
-	LegacyRetired          bool                           `json:"legacy_retired,omitempty"`
+	HasPendingPurge        bool                           `json:"has_pending_purge"`
 	HasUnfinishedInit      bool                           `json:"has_unfinished_init,omitempty"`
-	HasLegacyManagedRoot   bool                           `json:"has_legacy_managed_root,omitempty"`
-	LegacyManagedReason    string                         `json:"legacy_managed_reason,omitempty"`
-	HasMigrationJournal    bool                           `json:"has_migration_journal,omitempty"`
-	MigrationPhase         string                         `json:"migration_phase,omitempty"`
-	MigrationSourceID      string                         `json:"migration_source_id,omitempty"`
-	MigrationTargetID      string                         `json:"migration_target_id,omitempty"`
 	Stamp                  StoreStamp                     `json:"stamp"`
 }
 
 type InspectOptions struct {
 	LockHeld    bool
 	LiveInspect func(context.Context, string) (DeploymentInspection, bool, error)
-}
-
-func validateControlHeaderForInspect(s contract.ControlState, sqliteFmt int) error {
-	if sqliteFmt == 1 {
-		return s.ValidateInspectHeader()
-	}
-	return s.Validate()
 }
 
 func isSQLiteReadonlyRecovery(err error) bool {
@@ -256,51 +236,8 @@ func isSQLiteDefiniteInvalidFile(err error) bool {
 	return false
 }
 
-func checkLegacyBlockingArtifacts(root string) (bool, string, error) {
-	root = filepath.Clean(root)
-	checks := []struct {
-		rel    string
-		reason string
-	}{
-		{"protected", "检测到已清退的托管服务安装目录 protected/（含接收预备态），拒绝作为本地库打开"},
-		{"transfers", "检测到未完结的跨地点接收目录 transfers/，拒绝打开"},
-		{"upgrade.json", "检测到旧版双副本在线升级未完结日志 upgrade.json，拒绝直接打开"},
-		{filepath.Join("runtime", "service-probing.flag"), "检测到旧版托管服务探测标记 runtime/service-probing.flag，拒绝打开"},
-		{filepath.Join("runtime", "handover.json"), "检测到旧版本机服务交接未完结日志 runtime/handover.json，拒绝打开"},
-		{filepath.Join("runtime", "mcp-service.probing.json"), "检测到旧版探测运行态 runtime/mcp-service.probing.json，拒绝打开"},
-	}
-	for _, item := range checks {
-		if _, err := os.Lstat(filepath.Join(root, item.rel)); err == nil {
-			return true, item.reason, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, "", err
-		}
-	}
-	if strings.EqualFold(filepath.Base(root), "data") {
-		parent := filepath.Dir(root)
-		if parent != "" && parent != root {
-			parentChecks := []struct {
-				rel    string
-				reason string
-			}{
-				{"protected", "检测到所属托管服务安装根目录含 protected/（含接收预备态），拒绝直接打开或迁移子目录 data/"},
-				{"transfers", "检测到所属托管服务安装根目录含未完结跨地点接收目录 transfers/，拒绝直接打开或迁移子目录 data/"},
-				{"upgrade.json", "检测到所属托管服务安装根目录含未完结升级日志 upgrade.json，拒绝直接打开或迁移子目录 data/"},
-			}
-			for _, item := range parentChecks {
-				if _, err := os.Lstat(filepath.Join(parent, item.rel)); err == nil {
-					return true, item.reason, nil
-				} else if !errors.Is(err, os.ErrNotExist) {
-					return false, "", err
-				}
-			}
-		}
-	}
-	return false, "", nil
-}
-
 // InspectDeployment inspects a data directory strictly read-only without
-// modifying files, deleting .init.json, upgrading SQLite format, or creating copies.
+// modifying files, deleting .init.json, or creating copies.
 func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions) (DeploymentInspection, error) {
 	var opt InspectOptions
 	if len(opts) > 0 {
@@ -319,36 +256,10 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 		return DeploymentInspection{}, err
 	}
 
-	if blocked, reason, bErr := checkLegacyBlockingArtifacts(root); bErr != nil {
-		return DeploymentInspection{}, bErr
-	} else if blocked {
-		out.Kind = DeploymentUnsupported
-		out.HasLegacyManagedRoot = true
-		out.LegacyManagedReason = reason
-		out.StructureValid = false
-		out.StructureIssue = reason
-		return out, nil
-	}
-
-	var migJournal MigrationJournal
-	if mig, mErr := ReadMigrationJournal(root); mErr == nil {
-		migJournal = mig
-		out.HasMigrationJournal = true
-		out.MigrationPhase = mig.Phase
-		out.MigrationSourceID = mig.SourceID
-		out.MigrationTargetID = mig.TargetID
-	} else if !errors.Is(mErr, os.ErrNotExist) {
-		out.Kind = DeploymentUnsupported
-		out.StructureValid = false
-		out.StructureIssue = fmt.Sprintf("v2 迁移日志损坏: %v", mErr)
-		return out, nil
-	}
-
 	var pointer storagePointer
 	pointerErr := readSmallJSON(filepath.Join(root, "storage.json"), &pointer)
 	if errors.Is(pointerErr, os.ErrNotExist) {
 		if _, initErr := os.Lstat(filepath.Join(root, ".init.json")); initErr == nil {
-			// Strictly read-only: NEVER delete .init.json during inspection!
 			out.Kind = DeploymentUnsupported
 			out.HasUnfinishedInit = true
 			out.StructureValid = false
@@ -361,14 +272,14 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 		if bErr != nil {
 			return DeploymentInspection{}, fmt.Errorf("检查资料目录失败: %w", bErr)
 		}
-		if blank && !out.HasMigrationJournal {
+		if blank {
 			out.Kind = DeploymentFresh
 			out.StructureValid = true
 			return out, nil
 		}
 		out.Kind = DeploymentUnsupported
 		out.StructureValid = false
-		out.StructureIssue = "资料目录非空但缺少活动存储指针，拒绝作为新库打开或隐式迁移"
+		out.StructureIssue = "资料目录非空但缺少活动存储指针，拒绝作为新库打开"
 		return out, nil
 	}
 	if pointerErr != nil {
@@ -387,27 +298,21 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 	out.StoreID = pointer.ID
 
 	var marker storagePointer
-	hasMarker := false
 	if mErr := readSmallJSON(filepath.Join(root, "assets", "manifest.json"), &marker); mErr == nil {
-		hasMarker = true
 		out.MarkerFormat = marker.Format
 		out.MarkerID = marker.ID
+		if marker.Format != ActiveMarkerFormat || marker.ID != pointer.ID {
+			out.StructureValid = false
+			out.StructureIssue = "存储隔离标记与活动存储身份不一致"
+			return out, nil
+		}
 	} else if !errors.Is(mErr, os.ErrNotExist) {
 		out.StructureValid = false
 		out.StructureIssue = fmt.Sprintf("隔离标记无效: %v", mErr)
 		return out, nil
-	}
-
-	if marker.Format == legacyUpgradingMarkerFmt {
-		out.HasLegacyManagedRoot = true
-		out.LegacyManagedReason = "检测到未完结的旧版升级隔离标记 upgrading-v1，拒绝打开"
+	} else {
 		out.StructureValid = false
-		out.StructureIssue = out.LegacyManagedReason
-		return out, nil
-	}
-	if _, stErr := ValidateMigrationStateCombination(pointer, marker, hasMarker, out.HasMigrationJournal, migJournal); stErr != nil {
-		out.StructureValid = false
-		out.StructureIssue = stErr.Error()
+		out.StructureIssue = "缺少活动存储隔离标记"
 		return out, nil
 	}
 
@@ -435,10 +340,6 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 		if live, ok, err := opt.LiveInspect(ctx, root); err == nil && ok {
 			live.MarkerFormat = out.MarkerFormat
 			live.MarkerID = out.MarkerID
-			live.HasMigrationJournal = out.HasMigrationJournal
-			live.MigrationPhase = out.MigrationPhase
-			live.MigrationSourceID = out.MigrationSourceID
-			live.MigrationTargetID = out.MigrationTargetID
 			return live, nil
 		}
 	}
@@ -459,9 +360,6 @@ func InspectDeployment(ctx context.Context, root string, opts ...InspectOptions)
 			return out, ErrNeedsExclusiveRecovery
 		}
 		return out, err
-	}
-	if out.SQLiteFormat < CurrentSQLiteFormat {
-		out.PendingFormatUpgrade = true
 	}
 	return out, nil
 }
@@ -577,17 +475,6 @@ func IsDefiniteInvalidSQLiteError(err error) bool {
 	return isSQLiteDefiniteInvalidFile(err)
 }
 
-func ReadStoreSystemID(ctx context.Context, root, storeID string) (string, error) {
-	ins, err := InspectStoreCopy(ctx, root, storeID)
-	if err != nil {
-		return "", err
-	}
-	if !ins.HasControl || ins.ControlState.InformationControl == nil {
-		return "", nil
-	}
-	return strings.TrimSpace(ins.ControlState.InformationControl.SystemID), nil
-}
-
 func (s *Store) InspectLiveStore(ctx context.Context, root string) (DeploymentInspection, error) {
 	out := DeploymentInspection{
 		Root:    filepath.Clean(root),
@@ -604,8 +491,6 @@ func (s *Store) InspectLiveStore(ctx context.Context, root string) (DeploymentIn
 	})
 	return out, err
 }
-
-var testBeforeInspectFormatReadHook func()
 
 func populateInspectionFromQueryer(ctx context.Context, q queryer, out *DeploymentInspection) error {
 	out.StructureValid = false
@@ -641,9 +526,6 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		out.StructureIssue = "缺少 store_meta 元数据表"
 		return nil
 	}
-	if hook := testBeforeInspectFormatReadHook; hook != nil {
-		hook()
-	}
 	var rawFormat string
 	if err = q.QueryRowContext(ctx, "SELECT CAST(value AS TEXT) FROM store_meta WHERE key='format'").Scan(&rawFormat); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -658,8 +540,8 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		return nil
 	}
 	out.SQLiteFormat = parsedFormat
-	if out.SQLiteFormat < MinSQLiteFormat || out.SQLiteFormat > CurrentSQLiteFormat {
-		out.StructureIssue = fmt.Sprintf("不支持的数据库格式版本 %d", out.SQLiteFormat)
+	if out.SQLiteFormat != CurrentSQLiteFormat {
+		out.StructureIssue = fmt.Sprintf("不支持的数据库格式版本 %d（要求 sqlite_format=%d）", out.SQLiteFormat, CurrentSQLiteFormat)
 		return nil
 	}
 	if out.PageSize != 16384 || out.AutoVacuum != 2 {
@@ -667,7 +549,7 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		return nil
 	}
 
-	if shapeErr := verifySQLiteShapeByFormat(ctx, q, out.SQLiteFormat); shapeErr != nil {
+	if shapeErr := verifySQLiteShape(ctx, q); shapeErr != nil {
 		var si structureIssueError
 		if errors.As(shapeErr, &si) {
 			out.StructureIssue = si.msg
@@ -676,10 +558,6 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		return shapeErr
 	}
 	if out.StoreID != "" {
-		if !tables["storage_migration"] {
-			out.StructureIssue = "缺少活动身份记录表 storage_migration"
-			return nil
-		}
 		var migCount, activated int
 		var migID string
 		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM storage_migration").Scan(&migCount); err != nil {
@@ -693,7 +571,7 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 			return err
 		}
 		if migID != out.StoreID || activated != 1 {
-			out.StructureIssue = "存储副本身份与活动迁移记录不匹配"
+			out.StructureIssue = "存储副本身份与活动身份记录不匹配"
 			return nil
 		}
 	}
@@ -730,7 +608,7 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 				return nil
 			}
 			cs.ConfirmSecret = ""
-			if vErr := validateControlHeaderForInspect(cs, out.SQLiteFormat); vErr != nil {
+			if vErr := cs.Validate(); vErr != nil {
 				out.StructureIssue = fmt.Sprintf("权威控制头校验失败: %v", vErr)
 				return nil
 			}
@@ -738,14 +616,6 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 			out.HasControl = true
 			out.ControlState = cs
 			out.ControlSummary = &summary
-			if cs.Access != nil && cs.Access.Handoff != nil {
-				if cs.Access.Handoff.Phase == "frozen" {
-					out.LegacyFrozen = true
-				}
-				if cs.Access.Handoff.Phase == "retired" {
-					out.LegacyRetired = true
-				}
-			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -760,40 +630,11 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 			return err
 		}
 	}
-	if out.SQLiteFormat == 1 && tables["control_records"] {
-		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM control_records WHERE key='authority')").Scan(&out.HasLegacyControlRecord); err != nil {
-			return err
-		}
-	}
-	if out.SQLiteFormat == 1 && tables["access_header"] {
-		hasFrozen, fErr := hasColumnQueryer(ctx, q, "access_header", "frozen")
-		if fErr != nil {
-			return fErr
-		}
-		if hasFrozen {
-			var frozen, retired bool
-			if err := q.QueryRowContext(ctx, "SELECT frozen, retired FROM access_header WHERE singleton=1").Scan(&frozen, &retired); err == nil {
-				if frozen {
-					out.LegacyFrozen = true
-				}
-				if retired {
-					out.LegacyRetired = true
-				}
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-		}
-	}
-
-	if tables["owner_drafts"] {
-		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM owner_drafts").Scan(&out.OwnerDraftCount); err != nil {
-			return err
-		}
-		var owe int64
-		if err := q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='owner_work_epoch'").Scan(&owe); err == nil {
-			out.OwnerWorkEpoch = uint64(owe)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
+	if out.HasControl && out.ControlState.InformationControl != nil && out.HasAccessHeader {
+		ctrlSys := strings.TrimSpace(out.ControlState.InformationControl.SystemID)
+		if ctrlSys != "" && out.AccessSystemID != "" && ctrlSys != out.AccessSystemID {
+			out.StructureIssue = "权威控制头与访问控制头体系身份不一致"
+			return nil
 		}
 	}
 
@@ -819,11 +660,12 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 	}
 
 	if tables["live_assets"] {
-		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM live_assets WHERE deleted=0").Scan(&out.LiveAssetCount); err != nil {
+		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM live_assets").Scan(&out.LiveAssetCount); err != nil {
 			return err
 		}
-	} else if tables["assets"] {
-		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM assets WHERE deleted=0").Scan(&out.LiveAssetCount); err != nil {
+	}
+	if tables["searchable_assets"] {
+		if err := q.QueryRowContext(ctx, "SELECT count(*) FROM searchable_assets WHERE lifecycle_state=1").Scan(&out.ArchivedAssetCount); err != nil {
 			return err
 		}
 	}
@@ -838,8 +680,8 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		}
 	}
 
-	if tables["forget_operations"] {
-		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning')").Scan(&out.HasPendingForget); err != nil {
+	if tables["purge_operations"] {
+		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning')").Scan(&out.HasPendingPurge); err != nil {
 			return err
 		}
 	}
@@ -905,11 +747,7 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		out.DerivedStateMode = DerivedStatePopulated
 	}
 
-	stampQ := q
-	if wrap := testInspectStampQueryerHook; wrap != nil {
-		stampQ = wrap(q)
-	}
-	stamp, sErr := readStoreStampWithTables(ctx, stampQ, tables)
+	stamp, sErr := readStoreStampWithTables(ctx, q, tables)
 	if sErr != nil {
 		return sErr
 	}
@@ -921,8 +759,6 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 	out.StructureValid = true
 	return nil
 }
-
-var testInspectStampQueryerHook func(queryer) queryer
 
 func ReadStoreStamp(ctx context.Context, q queryer) (StoreStamp, error) {
 	return readStoreStampWithTables(ctx, q, nil)
@@ -961,13 +797,23 @@ func readStoreStampWithTables(ctx context.Context, q queryer, knownTables map[st
 		}
 	}
 	if hasAccessHeader {
+		var sys string
 		var cr, de int64
-		if err := q.QueryRowContext(ctx, "SELECT revision, deletion_epoch FROM access_header WHERE singleton=1").Scan(&cr, &de); err == nil {
+		if err := q.QueryRowContext(ctx, "SELECT system, revision, deletion_epoch FROM access_header WHERE singleton=1").Scan(&sys, &cr, &de); err == nil {
+			st.SystemID = strings.TrimSpace(sys)
 			st.ControlRevision = uint64(cr)
 			st.DeletionEpoch = uint64(de)
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return st, err
 		}
+	}
+	var metaDel int64
+	if err := q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='deletion_epoch'").Scan(&metaDel); err == nil {
+		if uint64(metaDel) > st.DeletionEpoch {
+			st.DeletionEpoch = uint64(metaDel)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return st, err
 	}
 
 	hasDerivedState := false
@@ -1023,9 +869,6 @@ func writeStoreCompatTx(ctx context.Context, tx *sql.Tx, dc DataContract, derive
 		if _, err := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", k, v); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM store_compat WHERE key='owner_work_schema'"); err != nil {
-		return err
 	}
 	if derivedMode == DerivedStateEmpty {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM store_compat WHERE key IN ('derived_schema','derived_layout','vector_capability')"); err != nil {
@@ -1085,107 +928,60 @@ func extractInspectedDataContract(ins DeploymentInspection, target DataContract)
 	return src, nil
 }
 
-func validateSharedStoreContracts(ins DeploymentInspection, target DataContract) error {
+func isCurrentDerivedContractQueryer(ctx context.Context, q queryer) (bool, error) {
+	var ds string
+	if e := q.QueryRowContext(ctx, "SELECT value FROM store_compat WHERE key='derived_schema'").Scan(&ds); e == nil {
+		if strings.TrimSpace(ds) != "" && strings.TrimSpace(ds) != CurrentDerivedSchema {
+			return false, nil
+		}
+	} else if !errors.Is(e, sql.ErrNoRows) {
+		return false, e
+	}
+	var dl string
+	if e := q.QueryRowContext(ctx, "SELECT value FROM store_compat WHERE key='derived_layout'").Scan(&dl); e == nil {
+		if strings.TrimSpace(dl) != "" {
+			parsed, pErr := strconv.Atoi(strings.TrimSpace(dl))
+			if pErr != nil || parsed != CurrentDerivedLayout {
+				return false, nil
+			}
+		}
+	} else if !errors.Is(e, sql.ErrNoRows) {
+		return false, e
+	}
+	return true, nil
+}
+
+// IsCurrentDerivedContract reports whether store_compat matches CurrentDerivedSchema
+// and CurrentDerivedLayout so rebuild knows whether old organizations can be reused.
+func (s *Store) IsCurrentDerivedContract(ctx context.Context) (bool, error) {
+	var compatible bool
+	err := s.view(ctx, func(q queryer) error {
+		var e error
+		compatible, e = isCurrentDerivedContractQueryer(ctx, q)
+		return e
+	})
+	return compatible, err
+}
+
+// ValidateAuthoritativeStoreContract validates sqlite_format == 1 structure,
+// control identity, storage_format, asset_schema, and upper derived_layout bound.
+// Returns (needsDerivedRebuild=true, nil) when authoritative contracts are intact
+// and only derived_schema, derived_layout (< target), or vector_space differ.
+func ValidateAuthoritativeStoreContract(ins DeploymentInspection, target DataContract) (bool, error) {
 	if err := target.Validate(); err != nil {
-		return err
+		return false, err
 	}
 	if !ins.StructureValid {
 		if ins.StructureIssue != "" {
-			return fmt.Errorf("资料库结构校验未通过：%s", ins.StructureIssue)
+			return false, fmt.Errorf("资料库结构校验未通过：%s", ins.StructureIssue)
 		}
-		return errors.New("资料库结构无效，拒绝打开或迁移")
+		return false, errors.New("资料库结构无效，拒绝打开")
 	}
-	if ins.HasLegacyManagedRoot {
-		return errors.New(ins.LegacyManagedReason)
-	}
-	if ins.LegacyRetired || ins.LegacyFrozen {
-		return errors.New("已冻结或已退役的旧库不能原地迁移为可写库；请使用备份配合 `ownward restore --new-system-id` 分叉恢复")
-	}
-	src, err := extractInspectedDataContract(ins, target)
-	if err != nil {
-		return err
-	}
-	if src.StorageFormat != target.StorageFormat || src.AssetSchema != target.AssetSchema {
-		return fmt.Errorf("资料库权威契约与当前程序不兼容（storage=%s, asset=%s）", src.StorageFormat, src.AssetSchema)
-	}
-	switch ins.DerivedStateMode {
-	case DerivedStateEmpty:
-		if ins.OrganizationCount > 0 || ins.VectorCount > 0 || ins.ActiveVectorSpace != "" {
-			return errors.New("资料库标记为空派生状态但仍含派生或向量数据，结构不一致")
-		}
-		if ins.HasStoreCompat {
-			if src.DerivedSchema != target.DerivedSchema {
-				return fmt.Errorf("资料库派生语义契约（%s）与当前程序（%s）不兼容", src.DerivedSchema, target.DerivedSchema)
-			}
-			if src.DerivedLayout > target.DerivedLayout {
-				return fmt.Errorf("资料库派生布局代次（%d）高于当前程序支持上限（%d）", src.DerivedLayout, target.DerivedLayout)
-			}
-		}
-	case DerivedStatePopulated:
-		if target.VectorSpace == "" && (ins.ActiveVectorSpace != "" || ins.VectorCount > 0) {
-			return errors.New("该资料库包含向量检索契约，不能以无向量的 basic 模式打开或迁移")
-		}
-		if src.DerivedSchema != target.DerivedSchema {
-			return fmt.Errorf("资料库派生语义契约（%s）与当前程序（%s）不兼容", src.DerivedSchema, target.DerivedSchema)
-		}
-		if src.DerivedLayout > target.DerivedLayout {
-			return fmt.Errorf("资料库派生布局代次（%d）高于当前程序支持上限（%d）", src.DerivedLayout, target.DerivedLayout)
-		}
-		if target.VectorSpace != "" && ins.ActiveVectorDimensions > 0 && target.VectorDimensions > 0 && ins.ActiveVectorDimensions != target.VectorDimensions {
-			return fmt.Errorf("资料库向量维度（%d）与当前目标维度（%d）不匹配", ins.ActiveVectorDimensions, target.VectorDimensions)
-		}
-	default:
-		return fmt.Errorf("不支持的派生状态标记 %q", ins.DerivedStateMode)
-	}
-	return nil
-}
-
-// ValidateSourceForV2Migration applies the exact authoritative and derived data
-// contract admission checks to a v1 source SQLite store before migration.
-func ValidateSourceForV2Migration(ins DeploymentInspection, target DataContract) error {
-	if ins.SQLiteFormat != 1 {
-		return fmt.Errorf("不支持从格式 v%d 迁移", ins.SQLiteFormat)
-	}
-	if err := validateSharedStoreContracts(ins, target); err != nil {
-		return err
-	}
-	controlSysID := ""
-	if ins.HasControl {
-		known := false
-		for _, cs := range target.ControlSchemas {
-			if ins.ControlState.Schema == cs {
-				known = true
-				break
-			}
-		}
-		if !known {
-			return fmt.Errorf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
-		}
-		if ins.ControlState.InformationControl != nil {
-			controlSysID = strings.TrimSpace(ins.ControlState.InformationControl.SystemID)
-		}
-	}
-	if controlSysID == "" && ins.AccessSystemID == "" && !ins.HasLegacyControlRecord {
-		return errors.New("源资料库缺少权威控制体系身份记录，拒绝迁移")
-	}
-	if controlSysID != "" && ins.AccessSystemID != "" && controlSysID != ins.AccessSystemID {
-		return errors.New("源资料库权威控制头与访问控制头体系身份冲突，拒绝迁移")
-	}
-	return nil
-}
-
-// ValidateV2StoreContract verifies that a migrated or resumed v2 store satisfies
-// all v2 structure, authoritative control-identity, and direct-open data-contract
-// invariants before activation or source deletion.
-func ValidateV2StoreContract(ins DeploymentInspection, target DataContract) error {
 	if ins.SQLiteFormat != CurrentSQLiteFormat {
-		return fmt.Errorf("目标存储格式版本（%d）未达到 v%d", ins.SQLiteFormat, CurrentSQLiteFormat)
-	}
-	if ins.OwnerDraftCount > 0 {
-		return errors.New("v2 存储仍残留未清退草稿记录")
+		return false, fmt.Errorf("不支持的 SQLite 格式版本 %d（要求 sqlite_format=%d）", ins.SQLiteFormat, CurrentSQLiteFormat)
 	}
 	if !ins.HasControl {
-		return errors.New("目标存储缺少唯一的权威控制头记录，拒绝切换或删源")
+		return false, errors.New("资料库缺少唯一的权威控制头记录，拒绝打开")
 	}
 	known := false
 	for _, cs := range target.ControlSchemas {
@@ -1195,37 +991,59 @@ func ValidateV2StoreContract(ins DeploymentInspection, target DataContract) erro
 		}
 	}
 	if !known {
-		return fmt.Errorf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
+		return false, fmt.Errorf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
 	}
 	if err := ins.ControlState.Validate(); err != nil {
-		return err
+		return false, err
 	}
 	if ins.ControlState.InformationControl == nil || strings.TrimSpace(ins.ControlState.InformationControl.SystemID) == "" {
-		return errors.New("目标存储权威控制头缺少体系身份")
+		return false, errors.New("资料库权威控制头缺少体系身份")
 	}
-	targetSysID := strings.TrimSpace(ins.ControlState.InformationControl.SystemID)
-	if !ins.HasAccessHeader || ins.AccessSystemID != targetSysID {
-		return errors.New("目标存储权威控制头与访问控制头体系身份不一致")
+	sysID := strings.TrimSpace(ins.ControlState.InformationControl.SystemID)
+	if !ins.HasAccessHeader || ins.AccessSystemID != sysID {
+		return false, errors.New("资料库权威控制头与访问控制头体系身份不一致")
 	}
-	if err := validateSharedStoreContracts(ins, target); err != nil {
-		return err
-	}
+
 	src, err := extractInspectedDataContract(ins, target)
 	if err != nil {
-		return err
+		return false, err
 	}
+	if src.StorageFormat != target.StorageFormat || src.AssetSchema != target.AssetSchema {
+		return false, fmt.Errorf("资料库权威契约与当前程序不兼容（storage=%s, asset=%s）", src.StorageFormat, src.AssetSchema)
+	}
+	if src.DerivedLayout > target.DerivedLayout {
+		return false, fmt.Errorf("资料库派生布局代次（%d）高于当前程序支持上限（%d）", src.DerivedLayout, target.DerivedLayout)
+	}
+
 	switch ins.DerivedStateMode {
 	case DerivedStateEmpty:
-		if ins.HasStoreCompat && src.DerivedLayout != target.DerivedLayout {
-			return fmt.Errorf("目标存储派生布局代次（%d）未达到当前要求（%d）", src.DerivedLayout, target.DerivedLayout)
+		if ins.OrganizationCount > 0 || ins.VectorCount > 0 || ins.ActiveVectorSpace != "" {
+			return false, errors.New("资料库标记为空派生状态但仍含派生或向量数据，结构不一致")
 		}
+		if ins.HasStoreCompat {
+			if _, hasDS := ins.StoreCompat["derived_schema"]; hasDS && src.DerivedSchema != target.DerivedSchema {
+				return true, nil
+			}
+			if _, hasDL := ins.StoreCompat["derived_layout"]; hasDL && src.DerivedLayout < target.DerivedLayout {
+				return true, nil
+			}
+		}
+		return false, nil
 	case DerivedStatePopulated:
-		if src.DerivedLayout != target.DerivedLayout {
-			return fmt.Errorf("目标存储派生布局代次（%d）未达到当前要求（%d）", src.DerivedLayout, target.DerivedLayout)
+		if target.VectorSpace == "" && (ins.ActiveVectorSpace != "" || ins.VectorCount > 0) {
+			return false, errors.New("该资料库包含向量检索契约，不能以无向量的 basic 模式打开")
 		}
-		if target.VectorSpace != "" && ins.ActiveVectorSpace != target.VectorSpace {
-			return fmt.Errorf("目标存储活动向量空间（%q）与当前运行时（%q）不一致，拒绝删源", ins.ActiveVectorSpace, target.VectorSpace)
+		if src.DerivedSchema != target.DerivedSchema || src.DerivedLayout < target.DerivedLayout {
+			return true, nil
 		}
+		if target.VectorSpace != "" && ins.ActiveVectorDimensions > 0 && target.VectorDimensions > 0 && ins.ActiveVectorDimensions != target.VectorDimensions {
+			return true, nil
+		}
+		if target.VectorSpace != "" && ins.ActiveVectorSpace != "" && ins.ActiveVectorSpace != target.VectorSpace {
+			return true, nil
+		}
+		return false, nil
+	default:
+		return false, fmt.Errorf("不支持的派生状态标记 %q", ins.DerivedStateMode)
 	}
-	return nil
 }

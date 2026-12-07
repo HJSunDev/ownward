@@ -26,11 +26,11 @@ func (s *Store) stageGraph(ctx context.Context, v OrganizationVersion, orgID int
 	}
 	putNames := func(name semanticstream.Text) error { return s.stageNameSource(ctx, orgID, name) }
 
-	meta, e := s.ReadAssetMeta(ctx, v.Asset, v.Revision)
+	meta, e := s.ReadAssetMetaScope(ctx, v.Asset, v.Revision, true)
 	if e != nil {
 		return e
 	}
-	r, e := s.OpenDetails(ctx, meta.ID, meta.Revision)
+	r, e := s.OpenDetailsScope(ctx, meta.ID, meta.Revision, true)
 	if e != nil {
 		return e
 	}
@@ -142,7 +142,7 @@ func (s *Store) NameSearch(ctx context.Context, generation, query string, limit 
 
 func bindGraphEndpoint(ctx context.Context, q queryer, genSeq int64, ep semantics.GraphEndpoint, loc EndpointProjection) (semantics.GraphEndpoint, EndpointProjection, bool, error) {
 	var rev uint64
-	e := q.QueryRowContext(ctx, "SELECT revision FROM live_assets WHERE id=? AND deleted=0", ep.AssetID).Scan(&rev)
+	e := q.QueryRowContext(ctx, "SELECT revision FROM live_assets WHERE id=?", ep.AssetID).Scan(&rev)
 	if errors.Is(e, sql.ErrNoRows) {
 		return ep, loc, false, nil
 	}
@@ -233,7 +233,7 @@ func graphEdge(ctx context.Context, q queryer, genSeq int64, owner string, orgID
 			return Edge{}, false, err
 		}
 		var revision uint64
-		err = q.QueryRowContext(ctx, "SELECT a.revision FROM organizations o JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0 WHERE o.gen_id=? AND o.asset=? AND o.state='active'", genSeq, r.TargetID).Scan(&revision)
+		err = q.QueryRowContext(ctx, "SELECT a.revision FROM organizations o JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision WHERE o.gen_id=? AND o.asset=? AND o.state='active'", genSeq, r.TargetID).Scan(&revision)
 		if errors.Is(err, sql.ErrNoRows) {
 			return Edge{}, false, nil
 		}
@@ -250,7 +250,7 @@ func graphEdge(ctx context.Context, q queryer, genSeq int64, owner string, orgID
 			if err = q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM graph_explicit e
  JOIN organizations o ON o.id=e.organization AND o.state='active'
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE o.gen_id=? AND o.asset=? AND e.target=?
 )`, genSeq, source, target).Scan(&explicit); err != nil {
 				return Edge{}, false, err
@@ -286,46 +286,63 @@ func graphEdge(ctx context.Context, q queryer, genSeq int64, owner string, orgID
 // at a time; the caller supplies the existing navigation budget and cursor.
 func (s *Store) VisitAdjacent(ctx context.Context, generation, id string, offset int, visit func(Edge, bool) error) error {
 	return s.view(ctx, func(q queryer) error {
-		var genSeq int64
-		if err := q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return err
-		}
-		rows, err := q.QueryContext(ctx, `SELECT o.asset,o.id,l.source,l.target,l.type,l.grounded,l.data FROM (
- SELECT organization,ordinal,source,target,type,grounded,data,0 AS direction FROM graph_links WHERE source=? AND grounded=0
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,1 FROM graph_links WHERE target=? AND grounded=0
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE source=? AND grounded=1
- UNION ALL SELECT organization,ordinal,source,target,type,grounded,data,2 FROM graph_links WHERE target=? AND grounded=1 AND source<>?
-) l
-CROSS JOIN organizations o ON o.id=l.organization AND o.gen_id=? AND o.state='active'
-CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
-ORDER BY l.direction,o.pub_seq,l.ordinal LIMIT -1 OFFSET ?`, id, id, id, id, id, genSeq, offset)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var owner, lSrc, lDst, lType string
-			var orgID int64
-			var grounded bool
-			var data []byte
-			if err = rows.Scan(&owner, &orgID, &lSrc, &lDst, &lType, &grounded, &data); err != nil {
+		var genSeq int64 = -1
+		if generation != "" {
+			if err := q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			edge, valid, e := graphEdge(ctx, q, genSeq, owner, orgID, lSrc, lDst, lType, grounded, data)
-			if e != nil {
-				return e
+		}
+		after := adjacencyPosition{Direction: -1, Ordinal: -1}
+		var batch []rawAdjacentRow
+		skipped := 0
+		for {
+			var err error
+			batch, err = queryAdjacentBatch(ctx, q, genSeq, id, after, 32, batch)
+			if err != nil {
+				return err
 			}
-			if e = visit(edge, valid); e != nil {
-				if errors.Is(e, io.EOF) {
-					return nil
+			if len(batch) == 0 {
+				return nil
+			}
+			for _, rawRow := range batch {
+				after = rawRow.next
+				if skipped < offset {
+					skipped++
+					continue
 				}
-				return e
+				var edge Edge
+				var valid bool
+				if rawRow.authoritative {
+					if e := recordDeliveryAssetQueryer(ctx, q, rawRow.lSrc); e != nil {
+						return e
+					}
+					if e := recordDeliveryAssetQueryer(ctx, q, rawRow.lDst); e != nil {
+						return e
+					}
+					edge = Edge{
+						Edge: derived.Edge{
+							SourceID:   rawRow.lSrc,
+							TargetID:   rawRow.lDst,
+							Type:       rawRow.lType,
+							Confidence: 1,
+						},
+					}
+					valid = true
+				} else {
+					var e error
+					edge, valid, e = graphEdge(ctx, q, genSeq, rawRow.owner, rawRow.orgID, rawRow.lSrc, rawRow.lDst, rawRow.lType, rawRow.grounded, rawRow.data)
+					if e != nil {
+						return e
+					}
+				}
+				if e := visit(edge, valid); e != nil {
+					if errors.Is(e, io.EOF) {
+						return nil
+					}
+					return e
+				}
 			}
 		}
-		return rows.Err()
 	})
 }
 

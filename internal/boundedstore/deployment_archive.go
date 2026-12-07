@@ -28,11 +28,8 @@ const archiveFormat = "ownward.sqlite-backup/v1"
 
 type RestoreOptions struct {
 	Options
-	NewSystemID         bool
-	DropDrafts          bool
-	DraftExportManifest string
-	DataContract        *DataContract
-	InitialControl      *contract.ControlState
+	DataContract   *DataContract
+	InitialControl *contract.ControlState
 }
 
 func IsDeploymentArchive(path string) (bool, error) {
@@ -67,7 +64,6 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 	defer func() {
 		s.releaseTemporaryCopy(ctx, copyID, true)
 	}()
-	revision := snapshot.ControlRevision
 	if e = stripArchiveDerived(ctx, snapshot.Path); e != nil {
 		return e
 	}
@@ -82,11 +78,41 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 	if e = os.MkdirAll(filepath.Dir(destination), 0700); e != nil {
 		return e
 	}
-	f, e := os.CreateTemp(filepath.Dir(destination), ".backup-*.tmp")
+	tmpID, e := newID()
 	if e != nil {
 		return e
 	}
-	defer os.Remove(f.Name())
+	tmpCopyID := "tmp_" + tmpID
+	tempPath := filepath.Join(filepath.Dir(destination), ".backup-"+tmpID+".tmp")
+	// Durably register temp_path & destination_path in controlled_copies BEFORE writing any backup bytes.
+	if e = s.write(withBookkeepingSeq(workContext(ctx, controlWork)), func(tx *sql.Tx) error {
+		if err := management(ctx, tx); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO controlled_copies(id,epoch,state,temp_path,destination_path) VALUES(?,?,'building',?,?)",
+			tmpCopyID, snapshot.Stamp.AssetEpoch, tempPath, destination)
+		return err
+	}); e != nil {
+		return e
+	}
+	published := false
+	defer func() {
+		rmErr := os.Remove(tempPath)
+		removed := rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+		cleanCtx := withBookkeepingSeq(workContext(context.WithoutCancel(ctx), controlWork))
+		if published || removed {
+			_ = s.write(cleanCtx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(cleanCtx, "DELETE FROM controlled_copies WHERE id=?", tmpCopyID)
+				return err
+			})
+		} else {
+			s.wakeMaintenance()
+		}
+	}()
+	f, e := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
 	z := zip.NewWriter(f)
 	metadata, e := z.Create("storage.json")
 	if e == nil {
@@ -111,39 +137,49 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 	if _, e = os.Stat(snapshot.Path); e != nil {
 		return e
 	}
-	return s.write(workContext(ctx, controlWork), func(tx *sql.Tx) error {
-		if e := management(ctx, tx); e != nil {
-			return e
+	e = s.write(workContext(ctx, controlWork), func(tx *sql.Tx) error {
+		if err := management(ctx, tx); err != nil {
+			return err
 		}
-		var current uint64
-		if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM access_header WHERE singleton=1),0)").Scan(&current); e != nil {
-			return e
+		var hasCleaning bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning')").Scan(&hasCleaning); err != nil {
+			return err
 		}
-		if current != revision {
-			return errors.New("备份期间控制状态已改变")
+		if hasCleaning {
+			return errors.New("备份期间检测到进行中的擦除清理，快照未发布")
 		}
-		return os.Link(f.Name(), destination)
+		nowStamp, sErr := ReadStoreStamp(ctx, tx)
+		if sErr != nil {
+			return sErr
+		}
+		if nowStamp.SystemID != snapshot.Stamp.SystemID ||
+			nowStamp.ControlRevision != snapshot.Stamp.ControlRevision ||
+			nowStamp.DeletionEpoch != snapshot.Stamp.DeletionEpoch {
+			return errors.New("备份期间控制状态或擦除屏障已改变，快照未发布")
+		}
+		if err := publishNoOverwrite(tempPath, destination); err != nil {
+			return err
+		}
+		published = true
+		_, err := tx.ExecContext(ctx, "DELETE FROM controlled_copies WHERE id=?", tmpCopyID)
+		return err
 	})
+	return e
 }
 
 func RestoreArchive(ctx context.Context, path, destination string, options Options) (contract.ControlState, error) {
 	return RestoreArchiveWithOptions(ctx, path, destination, RestoreOptions{Options: options})
 }
 
-// RestoreArchiveWithOptions installs a verified backup into an empty deployment,
-// enforcing owner_drafts prechecks, frozen/retired --new-system-id fork rules,
-// and unconditional regeneration of (instance_id, confirm_secret).
+// RestoreArchiveWithOptions installs a verified sqlite_format=1 backup into a locked
+// empty deployment directory (or resumes an interrupted restore of the same archive),
+// staging strictly inside <data-dir>/.restore-staging-* and returning immediately.
 func RestoreArchiveWithOptions(ctx context.Context, path, destination string, opts RestoreOptions) (contract.ControlState, error) {
 	var zero contract.ControlState
 	if !filepath.IsAbs(destination) || !filepath.IsAbs(path) {
 		return zero, errors.New("恢复路径必须为绝对路径")
 	}
 	destination = filepath.Clean(destination)
-	if blocked, reason, bErr := checkLegacyBlockingArtifacts(destination); bErr != nil {
-		return zero, bErr
-	} else if blocked {
-		return zero, errors.New(reason)
-	}
 	if opts.Budget == nil {
 		var err error
 		opts.Budget, err = resourcebudget.New(20*resourcebudget.MiB, 4*resourcebudget.MiB)
@@ -151,10 +187,90 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 			return zero, err
 		}
 	}
-	if e := os.MkdirAll(filepath.Dir(destination), 0700); e != nil {
+
+	journalPath := filepath.Join(destination, "restore.json")
+	_, preJournalErr := os.Lstat(journalPath)
+	if errors.Is(preJournalErr, os.ErrNotExist) {
+		blank, bErr := isBlankDeploymentRoot(destination)
+		if bErr != nil {
+			return zero, bErr
+		}
+		if !blank {
+			return zero, errors.New("恢复目标必须为空目录")
+		}
+	} else if preJournalErr != nil {
+		return zero, preJournalErr
+	}
+
+	_, destStatErr := os.Stat(destination)
+	hadDest := destStatErr == nil
+	assetsDir := filepath.Join(destination, "assets")
+	_, assetsStatErr := os.Stat(assetsDir)
+	hadAssets := assetsStatErr == nil
+	lockPath := filepath.Join(assetsDir, ".ownward.lock")
+	_, lockStatErr := os.Stat(lockPath)
+	hadLock := lockStatErr == nil
+
+	if e := os.MkdirAll(assetsDir, 0700); e != nil {
 		return zero, e
 	}
-	stage, e := os.MkdirTemp(filepath.Dir(destination), ".storage-restore-*")
+	lock, e := LockDirectory(lockPath)
+	if e != nil {
+		if !hadAssets {
+			_ = os.Remove(assetsDir)
+		}
+		if !hadDest {
+			_ = os.Remove(destination)
+		}
+		return zero, fmt.Errorf("无法独占锁定恢复目标目录（请确认目标目录无运行中的服务）: %w", e)
+	}
+	committedJournal := false
+	defer func() {
+		lock.Close()
+		if !committedJournal && errors.Is(preJournalErr, os.ErrNotExist) {
+			if !hadLock {
+				_ = os.Remove(lockPath)
+			}
+			if !hadAssets {
+				_ = os.Remove(assetsDir)
+			}
+			if !hadDest {
+				_ = os.Remove(destination)
+			}
+		}
+	}()
+
+	// Re-verify blankness / journal under the exclusive directory lock BEFORE creating staging.
+	type restoreJournal struct {
+		Archive deploymentArchive `json:"archive"`
+	}
+	var existingJournal restoreJournal
+	journalErr := readSmallJSON(journalPath, &existingJournal)
+	hasExistingJournal := journalErr == nil
+	if journalErr != nil && !errors.Is(journalErr, os.ErrNotExist) {
+		return zero, journalErr
+	}
+	if !hasExistingJournal {
+		blank, bErr := isBlankDeploymentRoot(destination)
+		if bErr != nil {
+			return zero, bErr
+		}
+		if !blank {
+			return zero, errors.New("恢复目标必须为空目录")
+		}
+	}
+
+	// Clean any leftover .restore-staging-* directories from an interrupted prior run under the lock.
+	if leftovers, _ := filepath.Glob(filepath.Join(destination, ".restore-staging-*")); len(leftovers) > 0 {
+		for _, oldStage := range leftovers {
+			if err := rejectSymlinkTree(oldStage); err != nil {
+				return zero, err
+			}
+			_ = os.RemoveAll(oldStage)
+		}
+	}
+
+	stage, e := os.MkdirTemp(destination, ".restore-staging-*")
 	if e != nil {
 		return zero, e
 	}
@@ -164,6 +280,9 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	if e != nil {
 		return zero, e
 	}
+	if hasExistingJournal && existingJournal.Archive != meta {
+		return zero, errors.New("恢复中的备份身份不匹配")
+	}
 
 	stageIns, iErr := InspectStoreCopy(ctx, stage, meta.ID)
 	if iErr != nil {
@@ -172,18 +291,11 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	if !stageIns.StructureValid {
 		return zero, fmt.Errorf("备份数据库结构无效: %s", stageIns.StructureIssue)
 	}
-	if stageIns.LegacyFrozen || stageIns.LegacyRetired {
-		if !opts.NewSystemID {
-			return zero, errors.New("该备份源自已冻结或已退役体系，拒绝按原体系身份可写恢复；若需分叉为全新独立体系，请显式传入 --new-system-id")
-		}
+	if stageIns.SQLiteFormat != CurrentSQLiteFormat {
+		return zero, fmt.Errorf("备份数据库格式版本不受支持（sqlite_format=%d，要求 %d）", stageIns.SQLiteFormat, CurrentSQLiteFormat)
 	}
-	if stageIns.OwnerDraftCount > 0 {
-		if !opts.DropDrafts || opts.DraftExportManifest == "" {
-			return zero, fmt.Errorf("备份包含 %d 份未发布草稿；请先运行 `ownward export-drafts --archive %s --output <dir>` 导出草稿，再携带 `--drop-drafts --draft-export <manifest>` 恢复", stageIns.OwnerDraftCount, path)
-		}
-		if err := verifySQLiteDraftExportManifestWithRoot(ctx, destination, dbpath, opts.DraftExportManifest); err != nil {
-			return zero, err
-		}
+	if stageIns.HasPendingPurge {
+		return zero, errors.New("备份快照包含未完成的擦除清理（cleaning），拒绝恢复")
 	}
 
 	initial := contract.ControlState{
@@ -201,15 +313,17 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	} else if stageIns.ActiveVectorSpace != "" {
 		dc = CurrentDataContract("local-embedding", stageIns.ActiveVectorSpace, SupportedVectorDimensions)
 	}
-	if srcDC, cErr := extractInspectedDataContract(stageIns, dc); cErr != nil {
+	srcDC, cErr := extractInspectedDataContract(stageIns, dc)
+	if cErr != nil {
 		return zero, cErr
-	} else if srcDC.StorageFormat != dc.StorageFormat || srcDC.AssetSchema != dc.AssetSchema || srcDC.DerivedSchema != dc.DerivedSchema || srcDC.DerivedLayout > dc.DerivedLayout {
-		return zero, fmt.Errorf("备份数据库数据契约与当前程序不兼容（storage=%s, asset=%s, derived=%s）", srcDC.StorageFormat, srcDC.AssetSchema, srcDC.DerivedSchema)
 	}
-
-	if stageIns.SQLiteFormat == 1 {
-		if err := convertSQLiteV1ToV2(ctx, dbpath, meta.ID, initial, dc, opts.Budget); err != nil {
-			return zero, fmt.Errorf("升级备份 v1 存储结构至 v2 失败: %w", err)
+	if srcDC.StorageFormat != dc.StorageFormat || srcDC.AssetSchema != dc.AssetSchema || srcDC.DerivedLayout > dc.DerivedLayout {
+		return zero, fmt.Errorf("备份数据库权威契约与当前程序不兼容（storage=%s, asset=%s, derived_layout=%d）", srcDC.StorageFormat, srcDC.AssetSchema, srcDC.DerivedLayout)
+	}
+	// Support cross-derived_schema or older derived_layout backup by stripping to empty derived state.
+	if srcDC.DerivedSchema != dc.DerivedSchema || srcDC.DerivedLayout < dc.DerivedLayout || stageIns.DerivedStateMode != DerivedStateEmpty {
+		if err := stripArchiveDerived(ctx, dbpath); err != nil {
+			return zero, fmt.Errorf("剥离备份派生层失败: %w", err)
 		}
 	}
 
@@ -226,7 +340,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		e = s.checkActivated(ctx, meta.ID)
 	}
 	if e == nil {
-		e = sanitizeRestoredStore(ctx, s, initial, opts.DataContract, opts.NewSystemID)
+		e = sanitizeRestoredStore(ctx, s, initial, &dc)
 	}
 	if e == nil {
 		zero, e = (&ControlAuthority{s}).readControlState()
@@ -236,52 +350,16 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 		return contract.ControlState{}, e
 	}
 
-	if _, jStatErr := os.Lstat(filepath.Join(destination, "restore.json")); errors.Is(jStatErr, os.ErrNotExist) {
-		blank, bErr := isBlankDeploymentRoot(destination)
-		if bErr != nil {
-			return zero, bErr
-		}
-		if !blank {
-			return zero, errors.New("恢复目标必须为空")
-		}
-	}
-	if e = os.MkdirAll(filepath.Join(destination, "assets"), 0700); e != nil {
-		return zero, e
-	}
-	lock, e := LockDirectory(filepath.Join(destination, "assets", ".ownward.lock"))
-	if e != nil {
-		return zero, e
-	}
-	defer lock.Close()
-
-	journalPath := filepath.Join(destination, "restore.json")
-	journal := struct {
-		Archive     deploymentArchive `json:"archive"`
-		NewSystemID bool              `json:"new_system_id,omitempty"`
-	}{meta, opts.NewSystemID}
-	previous := journal
-	journalErr := readSmallJSON(journalPath, &previous)
-	if journalErr == nil {
-		if previous != journal {
-			return zero, errors.New("恢复中的备份身份或参数不同")
-		}
+	if hasExistingJournal {
 		if e = rejectSymlinkTree(filepath.Join(destination, "stores", meta.ID)); e != nil {
 			return zero, e
 		}
-	} else if !errors.Is(journalErr, os.ErrNotExist) {
-		return zero, journalErr
 	} else {
-		blank, bErr := isBlankDeploymentRoot(destination)
-		if bErr != nil {
-			return zero, bErr
-		}
-		if !blank {
-			return zero, errors.New("恢复目标必须为空")
-		}
-		if e = writeDurableJSON(journalPath, journal); e != nil {
+		if e = writeDurableJSON(journalPath, restoreJournal{Archive: meta}); e != nil {
 			return zero, e
 		}
 	}
+	committedJournal = true
 
 	if e = writeDurableJSON(filepath.Join(destination, "assets", "manifest.json"), storagePointer{ActiveMarkerFormat, meta.ID}); e != nil {
 		return zero, e
@@ -366,7 +444,7 @@ func extractArchiveToStage(ctx context.Context, archivePath, stage string) (depl
 	return meta, dbpath, nil
 }
 
-func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.ControlState, dc *DataContract, forkNewSystem bool) error {
+func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.ControlState, dc *DataContract) error {
 	instID, err := newInstanceID()
 	if err != nil {
 		return err
@@ -375,22 +453,39 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 	if err != nil {
 		return err
 	}
-	var forkedSysID string
-	if forkNewSystem {
-		forkedSysID, err = newSystemID()
-		if err != nil {
-			return err
-		}
-	}
 	if err := s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
-		if _, e := tx.ExecContext(ctx, "DELETE FROM controlled_copies; DELETE FROM rebuild_state;"); e != nil {
+		if _, e := tx.ExecContext(ctx, "DELETE FROM controlled_copies; DELETE FROM rebuild_state; DELETE FROM scrub_payloads; DELETE FROM reclaim_jobs; DELETE FROM staging_owners; DELETE FROM reclaim_estimates;"); e != nil {
 			return e
 		}
-		// Clear uncommitted/declined proposals so cross-instance old proposals and codes never apply.
-		if _, e := tx.ExecContext(ctx, "DELETE FROM forget_targets WHERE operation IN (SELECT id FROM forget_operations WHERE state IN ('proposed','declined','staging'))"); e != nil {
+		if _, e := tx.ExecContext(ctx, "DELETE FROM purge_targets WHERE operation NOT IN (SELECT id FROM purge_operations WHERE scope='asset' AND state='completed')"); e != nil {
 			return e
 		}
-		if _, e := tx.ExecContext(ctx, "DELETE FROM forget_operations WHERE state IN ('proposed','declined','staging')"); e != nil {
+		if _, e := tx.ExecContext(ctx, "DELETE FROM purge_operations WHERE NOT (scope='asset' AND state='completed')"); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "UPDATE purge_operations SET error=''"); e != nil {
+			return e
+		}
+		const tier2SearchablePayloadsSQL = "SELECT payload FROM searchable_assets"
+		const tier1RetainedPayloadsSQL = "SELECT payload FROM searchable_assets UNION SELECT ao.payload FROM asset_originals ao JOIN searchable_assets sa ON sa.id=ao.asset"
+		for _, stmt := range []string{
+			"DELETE FROM asset_originals WHERE asset NOT IN (SELECT id FROM searchable_assets)",
+			"DELETE FROM postings WHERE payload NOT IN (SELECT id FROM lexical_payload_ids WHERE payload IN (" + tier2SearchablePayloadsSQL + "))",
+			"DELETE FROM lexical_payload_ids WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
+			"DELETE FROM lexical_documents WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
+			"DELETE FROM lexical_contexts WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
+			"DELETE FROM explicit_links WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
+			"DELETE FROM content_chunks WHERE payload NOT IN (" + tier1RetainedPayloadsSQL + ")",
+			"DELETE FROM payloads WHERE id NOT IN (" + tier1RetainedPayloadsSQL + ")",
+		} {
+			if _, e := tx.ExecContext(ctx, stmt); e != nil {
+				return e
+			}
+		}
+		if _, e := tx.ExecContext(ctx, `INSERT INTO lexical_stats(singleton, documents, terms)
+ SELECT 1, count(*), coalesce(sum(d.length), 0)
+ FROM searchable_assets a JOIN lexical_documents d ON d.payload=a.payload
+ ON CONFLICT(singleton) DO UPDATE SET documents=excluded.documents, terms=excluded.terms`); e != nil {
 			return e
 		}
 		if _, e := tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('instance_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", instID); e != nil {
@@ -407,12 +502,12 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 			return hErr
 		}
 		var accSys string
-		if aErr := tx.QueryRowContext(ctx, "SELECT system FROM access_header WHERE singleton=1").Scan(&accSys); aErr != nil && !errors.Is(aErr, sql.ErrNoRows) {
+		var accDelEpoch uint64
+		if aErr := tx.QueryRowContext(ctx, "SELECT system, deletion_epoch FROM access_header WHERE singleton=1").Scan(&accSys, &accDelEpoch); aErr != nil && !errors.Is(aErr, sql.ErrNoRows) {
 			return aErr
 		}
 		accSys = strings.TrimSpace(accSys)
 		cs.Schema = contract.UserControlStateSchema
-		cs.Access = nil
 		cs.Stopping = false
 		cs.ConfirmSecret = confirmSecret
 		if initial.ActiveComposition != "" && initial.ActiveComposition != "restored" {
@@ -428,40 +523,40 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 		if cs.InformationControl == nil {
 			cs.InformationControl = &contract.InformationControlState{}
 		}
-		cs.InformationControl.SystemID = strings.TrimSpace(cs.InformationControl.SystemID)
-		if forkNewSystem {
-			cs.InformationControl.SystemID = forkedSysID
-			cs.InformationControl.DeletionRevision++
-			cs.Revision = 1
-			if _, e := tx.ExecContext(ctx, "DELETE FROM operation_receipts"); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, "UPDATE store_meta SET value=value+1 WHERE key='operation_generation'"); e != nil {
-				return e
-			}
-		} else {
-			if cs.InformationControl.SystemID != "" && accSys != "" && cs.InformationControl.SystemID != accSys {
-				return errors.New("备份权威控制头与访问控制头体系身份冲突")
-			}
-			if cs.InformationControl.SystemID == "" {
-				cs.InformationControl.SystemID = accSys
-			}
-			if cs.InformationControl.SystemID == "" {
-				var hasAnyAssets bool
-				_ = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets)").Scan(&hasAnyAssets)
-				if hasAnyAssets && dc != nil && dc.StorageFormat != "" {
-					return errors.New("备份缺少权威控制体系身份，拒绝按原体系恢复；如需分叉请传入 --new-system-id")
-				}
-				sysID, sErr := newSystemID()
-				if sErr != nil {
-					return sErr
-				}
-				cs.InformationControl.SystemID = sysID
-			}
-			cs.Revision++
+		if accDelEpoch > cs.InformationControl.DeletionRevision {
+			cs.InformationControl.DeletionRevision = accDelEpoch
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping) VALUES(1,?,?,?,0) ON CONFLICT(singleton) DO UPDATE SET system=excluded.system,revision=excluded.revision,deletion_epoch=max(access_header.deletion_epoch,excluded.deletion_epoch),stopping=0",
+		cs.InformationControl.SystemID = strings.TrimSpace(cs.InformationControl.SystemID)
+		if cs.InformationControl.SystemID != "" && accSys != "" && cs.InformationControl.SystemID != accSys {
+			return errors.New("备份权威控制头与访问控制头体系身份冲突")
+		}
+		if cs.InformationControl.SystemID == "" {
+			cs.InformationControl.SystemID = accSys
+		}
+		if cs.InformationControl.SystemID == "" {
+			var hasAnyAssets bool
+			_ = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets)").Scan(&hasAnyAssets)
+			if hasAnyAssets && dc != nil && dc.StorageFormat != "" {
+				return errors.New("备份缺少权威控制体系身份，拒绝恢复")
+			}
+			sysID, sErr := newSystemID()
+			if sErr != nil {
+				return sErr
+			}
+			cs.InformationControl.SystemID = sysID
+		}
+		cs.Revision++
+		if _, e := tx.ExecContext(ctx, `INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping)
+ VALUES(1,?,?,?,0)
+ ON CONFLICT(singleton) DO UPDATE SET
+  system=excluded.system,
+  revision=excluded.revision,
+  deletion_epoch=max(access_header.deletion_epoch,excluded.deletion_epoch),
+  stopping=0`,
 			cs.InformationControl.SystemID, cs.Revision, cs.InformationControl.DeletionRevision); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "INSERT INTO store_meta(key,value) VALUES('deletion_epoch',?) ON CONFLICT(key) DO UPDATE SET value=max(store_meta.value,excluded.value)", cs.InformationControl.DeletionRevision); e != nil {
 			return e
 		}
 		encoded, e := encodePersistedControlHeader(cs)
@@ -494,8 +589,6 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 
 func ReadDeploymentControl(ctx context.Context, root string, options Options) (contract.ControlState, error) {
 	options.PauseMaintenance = true
-	options.DeferForgetCompletion = true
-	options.DeferProbingMutations = true
 	s, e := OpenDeployment(ctx, root, DeploymentOptions{Options: options})
 	if e != nil {
 		return contract.ControlState{}, e

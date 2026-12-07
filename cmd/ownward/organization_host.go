@@ -345,7 +345,7 @@ func (o *organizationHost) run(lease contract.OrganizationLease) bool {
 		o.jobs(release, contract.OrganizationJobRequest{Action: "release", AssetID: lease.AssetID, Lease: lease.Lease})
 	}()
 	o.host.mu.Lock()
-	scope := o.host.system + ":" + contract.LocalPrincipalV2
+	scope := o.host.system + ":" + contract.LocalPrincipal
 	o.host.mu.Unlock()
 	preparation := fmt.Sprintf("prepare:%s:%d:%s:1", lease.AssetID, lease.Revision, lease.Generation)
 	allowed, _, e := o.journal.begin(ctx, scope, preparation, o.policy)

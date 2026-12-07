@@ -10,60 +10,132 @@ import (
 
 type Permission string
 
-// ErrForgetScopeChanged means a target was missing or its revision/content
-// changed before the stop-use barrier committed.
-var ErrForgetScopeChanged = errors.New("遗忘目标已变化，请刷新后重新确认")
+var (
+	// ErrPurgeScopeChanged means a target was missing or its revision changed
+	// before the atomic lifecycle/purge barrier committed.
+	ErrPurgeScopeChanged = errors.New("目标资产不存在或修订版本已变化，请刷新后重试")
 
-// ErrForgetCleanupDeferred means physical forget cleanup or controlled copy
-// purging is still blocked by an active snapshot/migration/workspace barrier
-// and MUST NOT be treated as forget completion.
-var ErrForgetCleanupDeferred = errors.New("存储遗忘清理暂缓，尚未完成全部受控副本清理")
+	// ErrPurgeCleanupDeferred means background physical scrubbing or controlled
+	// copy removal is still in progress and cannot yet be marked completed.
+	ErrPurgeCleanupDeferred = errors.New("物理擦除清理尚未完成全部受控副本与索引清零")
 
-// ErrForgetConflict means the caller reused an operation ID with mismatched
-// targets or attempted to flip an already-decided forget operation.
-var ErrForgetConflict = errors.New("遗忘操作目标与已登记参数不一致，或该操作已有终态决定")
-
-const (
-	MaxForgetTargets              = 64
-	LocalPrincipalV2              = "local-v2"
-	ReadPermission     Permission = "read"
-	MaintainPermission Permission = "maintain"
-	ManagePermission   Permission = "manage"
+	// ErrPurgeConflict means the caller reused a purge operation_id or
+	// client_operation_id with mismatched parameters.
+	ErrPurgeConflict = errors.New("擦除操作标识与已登记参数不一致")
 )
 
-type ForgetRequest struct {
-	ID      string         `json:"id"`
-	Targets []AssetVersion `json:"targets"`
+const (
+	MaxLifecycleTargets            = 64
+	LocalPrincipal                 = "local"
+	ReadPermission      Permission = "read"
+	MaintainPermission  Permission = "maintain"
+	ManagePermission    Permission = "manage"
+
+	LifecycleActive   = "active"
+	LifecycleArchived = "archived"
+
+	TierNormal = "normal"
+	TierQuiet  = "quiet"
+
+	CurateActionQuiet   = "quiet"
+	CurateActionNormal  = "normal"
+	CurateActionRemove  = "remove"
+	CurateActionRestore = "restore"
+
+	PurgeActionExecute = "execute"
+	PurgeActionStatus  = "status"
+
+	PurgeScopeAsset      = "asset"
+	PurgeScopeHistory    = "history"
+	PurgeScopeSpanRedact = "span_redact"
+
+	DeliveryLeaseAcquire  = "acquire"
+	DeliveryLeaseRenew    = "renew"
+	DeliveryLeaseReverify = "reverify"
+	DeliveryLeaseRelease  = "release"
+)
+
+type CurateTarget struct {
+	ID                string `json:"id"`
+	ExpectedRevision  uint64 `json:"expected_revision"`
+	ExpectedArchiveOp string `json:"expected_archive_op,omitempty"`
 }
 
-type ForgetTargetPreview struct {
-	ID            string                 `json:"id"`
-	Revision      uint64                 `json:"revision"`
-	Kind          domain.InformationKind `json:"kind"`
-	ContentSHA256 string                 `json:"content_sha256"`
-	ContentBytes  int64                  `json:"content_bytes"`
-	ContentPrefix string                 `json:"content_prefix"`
-	Source        domain.Source          `json:"source,omitempty"`
-	CreatedAt     string                 `json:"created_at"`
-	UpdatedAt     string                 `json:"updated_at"`
-	HasOriginal   bool                   `json:"has_original"`
+type CurateRequest struct {
+	Action            string         `json:"action"`
+	ArchiveOp         string         `json:"archive_op,omitempty"`
+	Targets           []CurateTarget `json:"targets,omitempty"`
+	Reason            string         `json:"reason,omitempty"`
+	ClientOperationID string         `json:"client_operation_id,omitempty"`
 }
 
-type ForgetReceipt struct {
-	ID          string                `json:"id"`
-	SystemID    string                `json:"system_id,omitempty"`
-	Status      string                `json:"status"`
-	Digest      string                `json:"digest,omitempty"`
-	Targets     []AssetVersion        `json:"targets"`
-	Affected    []AssetVersion        `json:"affected,omitempty"`
-	Preview     []ForgetTargetPreview `json:"preview,omitempty"`
-	Instruction string                `json:"instruction,omitempty"`
-	ProposedAt  string                `json:"proposed_at,omitempty"`
-	Error       string                `json:"error,omitempty"`
+type CurateItemResult struct {
+	ID             string `json:"id"`
+	Revision       uint64 `json:"revision"`
+	LifecycleState string `json:"lifecycle_state"`
+	RetrievalTier  string `json:"retrieval_tier"`
+	ArchivedAt     string `json:"archived_at,omitempty"`
+	ArchiveOp      string `json:"archive_op,omitempty"`
 }
 
-func (r ForgetReceipt) Terminal() bool {
-	return r.Status == "completed" || r.Status == "declined"
+type CurateResult struct {
+	ArchiveOp string             `json:"archive_op,omitempty"`
+	Results   []CurateItemResult `json:"results"`
+}
+
+type PurgeSpan struct {
+	Selector    *domain.TextSelector `json:"selector,omitempty"`
+	StartRune   *int                 `json:"start_rune,omitempty"`
+	EndRune     *int                 `json:"end_rune,omitempty"`
+	Replacement string               `json:"replacement,omitempty"`
+}
+
+type PurgeTarget struct {
+	ID               string      `json:"id"`
+	ExpectedRevision uint64      `json:"expected_revision"`
+	Spans            []PurgeSpan `json:"spans,omitempty"`
+}
+
+type PurgeRequest struct {
+	Action            string        `json:"action"`
+	OperationID       string        `json:"operation_id,omitempty"`
+	Scope             string        `json:"scope,omitempty"`
+	Targets           []PurgeTarget `json:"targets,omitempty"`
+	ClientOperationID string        `json:"client_operation_id,omitempty"`
+}
+
+type PurgeTargetStatus struct {
+	ID       string `json:"id"`
+	Revision uint64 `json:"revision,omitempty"`
+	Status   string `json:"status"`
+}
+
+type PurgeReceipt struct {
+	OperationID          string              `json:"operation_id"`
+	Scope                string              `json:"scope"`
+	State                string              `json:"state"`
+	BarrierDeletionEpoch uint64              `json:"barrier_deletion_epoch"`
+	Targets              []PurgeTargetStatus `json:"targets"`
+}
+
+func (r PurgeReceipt) Terminal() bool {
+	return r.State == "completed"
+}
+
+type DeliveryLeaseRequest struct {
+	Action          string   `json:"action,omitempty"`
+	Token           string   `json:"token,omitempty"`
+	LeaseID         string   `json:"lease_id,omitempty"`
+	TargetAssetIDs  []string `json:"target_asset_ids,omitempty"`
+	GrantedDelEpoch uint64   `json:"granted_deletion_epoch,omitempty"`
+}
+
+type DeliveryLeaseResponse struct {
+	OK              bool     `json:"ok"`
+	LeaseID         string   `json:"lease_id,omitempty"`
+	TargetAssetIDs  []string `json:"target_asset_ids,omitempty"`
+	GrantedDelEpoch uint64   `json:"granted_deletion_epoch,omitempty"`
+	ExpiresAtUnixMs int64    `json:"expires_at_unix_ms,omitempty"`
 }
 
 type InformationControlState struct {
@@ -94,7 +166,7 @@ func Commit(ctx context.Context, write func() error) error {
 	return write()
 }
 
-type ForgetControl interface {
-	ProposeForget(context.Context, ForgetRequest) (ForgetReceipt, error)
-	ForgetStatus(context.Context, string) (ForgetReceipt, error)
+type LifecycleControl interface {
+	Curate(context.Context, CurateRequest) (CurateResult, error)
+	Purge(context.Context, PurgeRequest) (PurgeReceipt, error)
 }

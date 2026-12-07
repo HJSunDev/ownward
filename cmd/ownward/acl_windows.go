@@ -2,11 +2,7 @@
 
 package main
 
-import (
-	"os"
-
-	"golang.org/x/sys/windows"
-)
+import "golang.org/x/sys/windows"
 
 func protectDirectoryACL(path string) error {
 	return applyCurrentUserWindowsDACL(path, true)
@@ -83,12 +79,4 @@ func applyCurrentUserWindowsDACL(path string, isDir bool) error {
 		acl,
 		nil,
 	)
-}
-
-func isInteractiveTerminal(file *os.File) bool {
-	if file == nil {
-		return false
-	}
-	var mode uint32
-	return windows.GetConsoleMode(windows.Handle(file.Fd()), &mode) == nil
 }

@@ -13,7 +13,7 @@ const depletedVectorBlockExistsSQL = `SELECT EXISTS(
   SELECT count(*) FROM vector_members m
   JOIN organizations o ON o.id=m.organization AND o.state='active'
   JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
-  JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+  JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
   WHERE m.block=b.id
  )*4<=b.members*3
 )`
@@ -127,7 +127,7 @@ const packableDeltaCountSQL = `SELECT count(*) FROM vector_delta vd
  JOIN vectors v ON v.organization=vd.organization
  JOIN organizations o ON o.id=vd.organization AND o.state='active'
  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE vd.space=?`
 
 func (s *Store) countPackableDelta(ctx context.Context, space string) (int, error) {
@@ -195,7 +195,7 @@ func (s *Store) PackAllVectors(ctx context.Context) error {
  SELECT v.organization FROM vectors v
  JOIN organizations o ON o.id=v.organization AND o.state='active'
  JOIN generations g ON g.seq=o.gen_id AND g.state<>'retired' AND g.space=?
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0)`, sp, sp)
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision)`, sp, sp)
 			return e
 		}); err != nil {
 			return err

@@ -123,7 +123,7 @@ func withOp(t *testing.T, ctx context.Context, store *boundedstore.Store, id str
 		t.Fatal(err)
 	}
 	return contract.WithOperation(ctx, contract.OperationIdentity{
-		ID: id, System: "test-system", Principal: contract.LocalPrincipalV2, Generation: gen,
+		ID: id, System: "test-system", Principal: contract.LocalPrincipal, Generation: gen,
 	})
 }
 

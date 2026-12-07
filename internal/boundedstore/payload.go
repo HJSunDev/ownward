@@ -20,6 +20,8 @@ import (
 type Staged struct {
 	ID            string
 	Operation     string
+	AssetID       string
+	SourceEpoch   uint64
 	ContentBytes  int64
 	ContentSHA256 string
 }
@@ -32,10 +34,19 @@ func newID() (string, error) {
 
 // Stage 只持有一个正文块；完整发布前任何读取入口均不可见。
 func (s *Store) Stage(ctx context.Context, operation string, content, details contract.ContentSource) (Staged, error) {
-	return s.stage(ctx, operation, content, details, false)
+	return s.stageForAsset(ctx, operation, "", 0, content, details, false)
+}
+
+// StageForAsset binds staged payload ownership to an asset and snapshot source_epoch.
+func (s *Store) StageForAsset(ctx context.Context, operation, assetID string, sourceEpoch uint64, content, details contract.ContentSource) (Staged, error) {
+	return s.stageForAsset(ctx, operation, assetID, sourceEpoch, content, details, false)
 }
 
 func (s *Store) stage(ctx context.Context, operation string, content, details contract.ContentSource, allowBlank bool) (Staged, error) {
+	return s.stageForAsset(ctx, operation, "", 0, content, details, allowBlank)
+}
+
+func (s *Store) stageForAsset(ctx context.Context, operation, assetID string, sourceEpoch uint64, content, details contract.ContentSource, allowBlank bool) (Staged, error) {
 	if operation == "" || content == nil {
 		return Staged{}, errors.New("暂存操作及正文不能为空")
 	}
@@ -49,7 +60,7 @@ func (s *Store) stage(ctx context.Context, operation string, content, details co
 		return Staged{}, err
 	}
 	err = s.write(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "INSERT INTO payloads(id,operation,state) VALUES(?,?,'staging')", id, operation)
+		_, e := tx.ExecContext(ctx, "INSERT INTO payloads(id,operation,state,asset_id,source_epoch) VALUES(?,?,'staging',?,?)", id, operation, assetID, sourceEpoch)
 		return e
 	})
 	if err != nil {
@@ -58,7 +69,7 @@ func (s *Store) stage(ctx context.Context, operation string, content, details co
 	complete := false
 	defer func() {
 		if !complete {
-			_ = s.queueReclaim(context.WithoutCancel(ctx), id, "aborted")
+			_ = s.queueReclaimForAsset(context.WithoutCancel(ctx), id, "aborted", assetID)
 		}
 	}()
 	n, hash, err := s.stagePart(ctx, id, 0, content, true, allowBlank)
@@ -80,7 +91,7 @@ func (s *Store) stage(ctx context.Context, operation string, content, details co
 		return Staged{}, err
 	}
 	complete = true
-	return Staged{ID: id, Operation: operation, ContentBytes: n, ContentSHA256: hash}, nil
+	return Staged{ID: id, Operation: operation, AssetID: assetID, SourceEpoch: sourceEpoch, ContentBytes: n, ContentSHA256: hash}, nil
 }
 
 func (s *Store) stagePart(ctx context.Context, id string, part int, source contract.ContentSource, text, allowBlank bool) (int64, string, error) {
@@ -146,8 +157,13 @@ func (s *Store) stagePart(ctx context.Context, id string, part int, source contr
 }
 
 func (s *Store) queueReclaim(ctx context.Context, id, reason string) error {
+	return s.queueReclaimForAsset(ctx, id, reason, "")
+}
+
+func (s *Store) queueReclaimForAsset(ctx context.Context, id, reason, assetID string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO reclaim_jobs(payload,reason) VALUES(?,?)", id, reason)
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch)
+ VALUES(?,?,coalesce(nullif(?,''),(SELECT asset_id FROM payloads WHERE id=?),''),`+currentDeletionEpochSQL+`)`, id, reason, assetID, id)
 		return err
 	})
 }
@@ -157,7 +173,9 @@ type StringSource string
 // Abandon 只登记未发布且属于本操作的暂存；已提交回执和资产不受影响。
 func (s *Store) Abandon(ctx context.Context, p Staged) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO reclaim_jobs(payload,reason) SELECT id,'abandoned' FROM payloads WHERE id=? AND operation=? AND state<>'published'", p.ID, p.Operation)
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch)
+ SELECT id,'abandoned',asset_id,`+currentDeletionEpochSQL+`
+ FROM payloads WHERE id=? AND operation=? AND state<>'published'`, p.ID, p.Operation)
 		return err
 	})
 }

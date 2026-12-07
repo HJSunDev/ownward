@@ -21,7 +21,11 @@ func writeJSON(w io.Writer, value any) error {
 	_, err = w.Write(b)
 	return err
 }
-func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamjson.Node, id string, content contract.ContentSource, selfAlias bool) (*streamjson.Document, *streamjson.Document, error) {
+func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamjson.Node, id string, content contract.ContentSource, selfAlias bool, carriedTargets ...map[string]bool) (*streamjson.Document, *streamjson.Document, error) {
+	var exemptTargets map[string]bool
+	if len(carriedTargets) > 0 {
+		exemptTargets = carriedTargets[0]
+	}
 	set, err := s.Store.NewWorkSet(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -158,6 +162,7 @@ func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamj
 							return errors.New("关系目标不能为空")
 						}
 						kind, _ := typ.String(128)
+						kind = strings.TrimSpace(kind)
 						selector, selected, err := item.Field("selector")
 						if err != nil {
 							return err
@@ -166,12 +171,12 @@ func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamj
 						if target == id && (kind != "qualifies" || !selected) {
 							return errors.New("信息不能显式关联自身")
 						}
-						if target != id {
+						if target != id && !exemptTargets[target] {
 							if _, err = s.Store.ReadAssetMeta(ctx, target, 0); err != nil {
 								return errors.New("明确关系的目标信息不存在")
 							}
 						}
-						link := boundedstore.ExplicitLink{Ordinal: ordinal, Target: target, Qualifies: kind == "qualifies"}
+						link := boundedstore.ExplicitLink{Ordinal: ordinal, Target: target, Type: kind, Qualifies: kind == "qualifies"}
 						if selected {
 							if kind != "qualifies" {
 								return errors.New("原文定位仅用于明确说明")

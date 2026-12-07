@@ -60,7 +60,7 @@ func TestControlAuthorityAutoInitializesSystemSecretAndInstanceID(t *testing.T) 
 	}
 }
 
-func TestControlForgetProposalAndTargetRevisionGuard(t *testing.T) {
+func TestControlPurgeAndTargetRevisionGuard(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	s, e := OpenDeployment(ctx, root, deploymentOptions())
@@ -84,48 +84,40 @@ func TestControlForgetProposalAndTargetRevisionGuard(t *testing.T) {
 		}
 	}
 
-	// Stale revision 3 must be rejected at proposal time without hiding revision 4.
-	if _, e = s.ProposeForget(ctx, contract.ForgetRequest{
-		ID:      "forget-stale",
-		Targets: []contract.AssetVersion{{ID: "asset", Revision: 3}},
-	}); e == nil {
-		t.Fatal("accepted stale target revision 3")
+	bound, finish, e := c.Begin(ctx, contract.MaintainPermission)
+	if e != nil {
+		t.Fatal(e)
 	}
-	if _, e = s.ReadAssetMeta(ctx, "asset", 0); e != nil {
-		t.Fatal("stale proposal altered live asset:", e)
+	bound, e = s.BeginAccess(bound, "", contract.MaintainPermission)
+	if e != nil {
+		t.Fatal(e)
 	}
 
-	// Current revision 4 proposal + confirm_code approval commits barrier and hides asset.
-	prop, e := s.ProposeForget(ctx, contract.ForgetRequest{
-		ID:      "forget-current",
-		Targets: []contract.AssetVersion{{ID: "asset", Revision: 4}},
+	// Stale revision 3 must be rejected without hiding revision 4.
+	if _, e = s.Purge(bound, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "asset", ExpectedRevision: 3}},
+	}); !errors.Is(e, contract.ErrPurgeScopeChanged) {
+		t.Fatalf("expected ErrPurgeScopeChanged on stale target revision 3, got %v", e)
+	}
+	if _, e = s.ReadAssetMeta(ctx, "asset", 0); e != nil {
+		t.Fatal("stale purge altered live asset:", e)
+	}
+
+	// Current revision 4 direct purge commits barrier immediately and hides asset.
+	rec, e := s.Purge(bound, contract.PurgeRequest{
+		Action:  contract.PurgeActionExecute,
+		Scope:   contract.PurgeScopeAsset,
+		Targets: []contract.PurgeTarget{{ID: "asset", ExpectedRevision: 4}},
 	})
-	if e != nil || prop.Status != "awaiting_owner_confirmation" {
-		t.Fatalf("propose failed: %+v %v", prop, e)
+	if e != nil || (rec.State != "cleaning" && rec.State != "completed") {
+		t.Fatalf("purge execute failed: %+v %v", rec, e)
 	}
-	// Pure proposal MUST NOT hide live asset!
-	if _, e = s.ReadAssetMeta(ctx, "asset", 0); e != nil {
-		t.Fatalf("pure proposal prematurely hid live asset: %v", e)
+	if fErr := finish(); fErr != nil {
+		t.Fatalf("finish after purge failed: %v", fErr)
 	}
-
-	bound, finish, e := c.Begin(ctx, contract.ManagePermission)
-	if e != nil {
-		t.Fatal(e)
-	}
-	bound, e = s.BeginAccess(bound, "", contract.ManagePermission)
-	if e != nil {
-		t.Fatal(e)
-	}
-	detail, e := s.InspectForgetProposal(bound, "forget-current", nil)
-	if e != nil || detail.ConfirmCode == "" {
-		t.Fatalf("inspect proposal failed: %+v %v", detail, e)
-	}
-	decided, e := s.DecideForget(bound, "forget-current", true, detail.ConfirmCode, nil)
-	if e != nil || (decided.Status != "stopping" && decided.Status != "cleaning") {
-		t.Fatalf("decide forget failed: %+v %v", decided, e)
-	}
-	_ = finish()
 	if _, e = s.ReadAssetMeta(ctx, "asset", 0); !errors.Is(e, ErrNotFound) {
-		t.Fatal("approved forget left asset visible:", e)
+		t.Fatal("purge left asset visible:", e)
 	}
 }

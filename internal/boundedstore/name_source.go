@@ -215,7 +215,7 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
  FROM source_names t
  CROSS JOIN graph_names n ON n.term=t.term
  CROSS JOIN organizations o ON o.id=n.organization AND o.gen_id=? AND o.state='active'
- CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision AND a.deleted=0
+ CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
  ORDER BY t.ordinal,o.asset LIMIT ?`, genSeq, limit*16)
 		if e != nil {
 			return e

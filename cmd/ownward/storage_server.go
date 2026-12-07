@@ -6,8 +6,6 @@ import (
 )
 
 func productServer(r *assembly.Runtime) httpMCPServer {
-	if s := r.Streaming(); s != nil {
-		return mcpserver.NewStreamingStorage(s, version, s.Scratch, s.Budget, s.DiskBytes)
-	}
-	return mcpserver.New(r.Product(), version)
+	s := r.Streaming()
+	return mcpserver.NewStreamingStorage(s, version, s.Scratch, s.Budget, s.DiskBytes)
 }

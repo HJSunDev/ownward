@@ -130,6 +130,7 @@ type LexicalRebuildSession struct {
 	store          *Store
 	name           string
 	path           string
+	startRunEpoch  uint64
 	startDelEpoch  uint64
 	hasEpoch       bool
 	db             *sql.DB
@@ -252,16 +253,20 @@ func (s *Store) NewLexicalRebuildSession(ctx context.Context) (*LexicalRebuildSe
 	s.lexSessions[name] = sess
 	s.lexSessionsMu.Unlock()
 
-	var startRunEpoch uint64
+	var startRunEpoch, startDelEpoch uint64
 	if err := s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 		if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&startRunEpoch); e != nil {
+			return e
+		}
+		if e := tx.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&startDelEpoch); e != nil {
 			return e
 		}
 		if _, e := tx.ExecContext(ctx, "INSERT INTO staging_owners(kind,id,epoch) VALUES('lexical_workspace',?,?)", name, startRunEpoch); e != nil {
 			return e
 		}
 		sess.mu.Lock()
-		sess.startDelEpoch = startRunEpoch
+		sess.startRunEpoch = startRunEpoch
+		sess.startDelEpoch = startDelEpoch
 		sess.hasEpoch = true
 		sess.mu.Unlock()
 		return nil
@@ -356,11 +361,11 @@ func (s *Store) NewLexicalRebuildSession(ctx context.Context) (*LexicalRebuildSe
 	sess.db = db
 	sess.mu.Unlock()
 
-	// If a forget barrier committed concurrently during file creation, yield immediately.
-	var curRunEpoch uint64
+	// If a purge barrier committed concurrently during file creation, yield immediately.
+	var curDelEpoch uint64
 	if vErr := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&curRunEpoch)
-	}); vErr == nil && curRunEpoch > startRunEpoch {
+		return q.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&curDelEpoch)
+	}); vErr == nil && curDelEpoch > startDelEpoch {
 		sess.evictForForget(ctx)
 		return nil, fmt.Errorf("%w: 词法重建工作库已让出以完成遗忘清理", ErrRebuildBusyRetryable)
 	}
@@ -455,12 +460,12 @@ func (s *Store) closeAllLexicalSessionsOnShutdown() {
 	}
 }
 
-func (s *Store) evictLexicalSessionsBeforeEpoch(ctx context.Context, minRunEpoch uint64) {
+func (s *Store) evictLexicalSessionsBeforeDelEpoch(ctx context.Context, minDelEpoch uint64) {
 	s.lexSessionsMu.Lock()
 	var targets []*LexicalRebuildSession
 	for _, sess := range s.lexSessions {
 		sess.mu.Lock()
-		preBarrier := sess.hasEpoch && sess.startDelEpoch < minRunEpoch
+		preBarrier := sess.hasEpoch && sess.startDelEpoch < minDelEpoch
 		sess.mu.Unlock()
 		if preBarrier {
 			targets = append(targets, sess)
@@ -506,7 +511,7 @@ func (s *Store) hasPendingScratchCleanup() bool {
 // disk is unowned, belongs to a pre-barrier session (< curRunEpoch), or has an
 // uncleaned transient scratch table write failure. Clean live post-barrier
 // sessions (>= curRunEpoch) gate all scratch writes to authorized live payloads.
-func (s *Store) hasBlockingDiskLexicalWorkspace(curRunEpoch uint64) bool {
+func (s *Store) hasBlockingDiskLexicalWorkspaceForDelEpoch(curRunEpoch, minDelEpoch uint64) bool {
 	if s.hasPendingScratchCleanup() {
 		return true
 	}
@@ -526,7 +531,7 @@ func (s *Store) hasBlockingDiskLexicalWorkspace(curRunEpoch uint64) bool {
 		sess := s.lexSessions[entry.Name()]
 		if sess != nil {
 			sess.mu.Lock()
-			postBarrierClean := !sess.closed && !sess.evicted && !sess.cleanupPending && sess.hasEpoch && sess.startDelEpoch >= curRunEpoch
+			postBarrierClean := !sess.closed && !sess.evicted && !sess.cleanupPending && sess.hasEpoch && sess.startRunEpoch >= curRunEpoch && sess.startDelEpoch >= minDelEpoch
 			sess.mu.Unlock()
 			if postBarrierClean {
 				continue
@@ -589,26 +594,23 @@ func (s *Store) adoptOrphanLexicalWorkspaceFiles(ctx context.Context) error {
 }
 
 func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
-	var hasCleaningForget bool
-	var curRunEpoch uint64
+	var hasCleaningPurge bool
+	var maxCleaningDelEpoch, curRunEpoch uint64
 	if err := s.view(ctx, func(q queryer) error {
-		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_operations WHERE state='cleaning')").Scan(&hasCleaningForget); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning'), coalesce((SELECT max(barrier_del_epoch) FROM purge_operations WHERE state='cleaning'),0)").Scan(&hasCleaningPurge, &maxCleaningDelEpoch); e != nil {
 			return e
 		}
 		return q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&curRunEpoch)
 	}); err != nil {
 		return false, err
 	}
-	if hasCleaningForget {
-		s.evictLexicalSessionsBeforeEpoch(ctx, curRunEpoch)
+	if hasCleaningPurge {
+		s.evictLexicalSessionsBeforeDelEpoch(ctx, maxCleaningDelEpoch)
 	}
 	if err := s.adoptOrphanLexicalWorkspaceFiles(ctx); err != nil {
 		return false, err
 	}
 
-	// 1. Reconcile any staging_owners('lexical_workspace') row whose in-process
-	// session already closed (e.g., transient bookkeeping write failure on Close),
-	// while strictly protecting live/in-creation sessions still in s.lexSessions.
 	type ownerEntry struct {
 		id    string
 		epoch uint64
@@ -636,9 +638,9 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 		activeSess := s.lexSessions[o.id]
 		s.lexSessionsMu.Unlock()
 		if activeSess != nil {
-			if hasCleaningForget {
+			if hasCleaningPurge {
 				activeSess.mu.Lock()
-				preBarrier := activeSess.hasEpoch && activeSess.startDelEpoch < curRunEpoch
+				preBarrier := activeSess.hasEpoch && activeSess.startDelEpoch < maxCleaningDelEpoch
 				activeSess.mu.Unlock()
 				if preBarrier {
 					activeSess.evictForForget(ctx)
@@ -648,11 +650,8 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 			if activeSess.tryRetryScratchCleanup(ctx) {
 				return true, nil
 			}
-			// Genuine active or in-creation post-barrier session: never touch!
 			continue
 		}
-		// Session is no longer in s.lexSessions: either from a previous run or its
-		// Close() already ran and hit a transient bookkeeping error.
 		removed := true
 		if isLexicalWorkspaceFilename(o.id) {
 			rmErr := os.Remove(filepath.Join(s.directory, o.id))
@@ -683,7 +682,6 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	// 2. Drain derived_reclaim('lexical_workspace') once physical unlink succeeds.
 	var reclaimIDs []string
 	if err := s.view(ctx, func(q queryer) error {
 		rows, e := q.QueryContext(ctx, "SELECT id FROM derived_reclaim WHERE kind='lexical_workspace' ORDER BY id LIMIT 16")
@@ -708,9 +706,9 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 			activeSess := s.lexSessions[id]
 			s.lexSessionsMu.Unlock()
 			if activeSess != nil {
-				if hasCleaningForget {
+				if hasCleaningPurge {
 					activeSess.mu.Lock()
-					preBarrier := activeSess.hasEpoch && activeSess.startDelEpoch < curRunEpoch
+					preBarrier := activeSess.hasEpoch && activeSess.startDelEpoch < maxCleaningDelEpoch
 					activeSess.mu.Unlock()
 					if preBarrier {
 						activeSess.evictForForget(ctx)
@@ -723,8 +721,6 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 			}
 			rmErr := os.Remove(filepath.Join(s.directory, id))
 			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				// File handle is still held externally; keep durable derived_reclaim row
-				// so forget stays 'cleaning' and retries on subsequent maintenance passes.
 				continue
 			}
 		}
@@ -743,14 +739,14 @@ func (s *Store) cleanLexicalWorkspaces(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (s *Store) hasBlockingLexicalWorkspaces(ctx context.Context) (bool, error) {
+func (s *Store) hasBlockingLexicalWorkspacesForDelEpoch(ctx context.Context, barrierDelEpoch uint64) (bool, error) {
 	var curRunEpoch uint64
 	if err := s.view(ctx, func(q queryer) error {
 		return q.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&curRunEpoch)
 	}); err != nil {
 		return true, err
 	}
-	s.evictLexicalSessionsBeforeEpoch(ctx, curRunEpoch)
+	s.evictLexicalSessionsBeforeDelEpoch(ctx, barrierDelEpoch)
 	if err := s.adoptOrphanLexicalWorkspaceFiles(ctx); err != nil {
 		return true, err
 	}
@@ -769,7 +765,7 @@ func (s *Store) hasBlockingLexicalWorkspaces(ctx context.Context) (bool, error) 
 	}); err != nil {
 		return true, err
 	}
-	if dbBlocking || s.hasBlockingDiskLexicalWorkspace(curRunEpoch) {
+	if dbBlocking || s.hasBlockingDiskLexicalWorkspaceForDelEpoch(curRunEpoch, barrierDelEpoch) {
 		return true, nil
 	}
 	return false, nil
@@ -1125,15 +1121,8 @@ func (s *Store) repairPayloadLexicalAtomic(ctx context.Context, scratchDB *sql.D
 		if e := checkAccess(ctx, tx); e != nil {
 			return e
 		}
-		var forgotten bool
-		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=? AND f.state IN ('cleaning','complete'))", assetID).Scan(&forgotten); e != nil {
-			return e
-		}
-		if forgotten {
-			return ErrNotFound
-		}
 		var curPayload string
-		if e := tx.QueryRowContext(ctx, "SELECT payload FROM live_assets WHERE id=? AND revision=? AND deleted=0", assetID, revision).Scan(&curPayload); e != nil {
+		if e := tx.QueryRowContext(ctx, "SELECT payload FROM searchable_assets WHERE id=? AND revision=?", assetID, revision).Scan(&curPayload); e != nil {
 			if errors.Is(e, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -1477,11 +1466,9 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 		var batch []liveAssetRow
 		err := s.view(ctx, func(q queryer) error {
 			rows, e := q.QueryContext(ctx, `SELECT a.id, a.revision, a.payload, p.content_bytes, p.details_bytes
-				FROM live_assets a
+				FROM searchable_assets a
 				JOIN payloads p ON p.id = a.payload
-				WHERE a.deleted=0
-				  AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state IN ('cleaning','complete'))
-				  AND a.id>? ORDER BY a.id LIMIT 64`, cursor)
+				WHERE a.id>? ORDER BY a.id LIMIT 64`, cursor)
 			if e != nil {
 				return e
 			}
@@ -2141,10 +2128,8 @@ func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, li
 		}
 		var page []item
 		err := l.store.view(ctx, func(q queryer) error {
-			rows, e := q.QueryContext(ctx, `SELECT id, revision, payload FROM live_assets a
-				WHERE a.deleted=0
-				  AND NOT EXISTS(SELECT 1 FROM forget_targets t JOIN forget_operations f ON f.id=t.operation WHERE t.asset=a.id AND f.state IN ('cleaning','complete'))
-				  AND a.id>? ORDER BY a.id LIMIT 2048`, cursor)
+			rows, e := q.QueryContext(ctx, `SELECT id, revision, payload FROM searchable_assets a
+				WHERE a.id>? ORDER BY a.id LIMIT 2048`, cursor)
 			if e != nil {
 				return e
 			}

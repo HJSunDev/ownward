@@ -140,6 +140,12 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if request.Operation == "ownward_semantic_jobs" {
 		return s.organizationJobsTool(ctx, request)
 	}
+	needCleanMaterials := false
+	defer func() {
+		if needCleanMaterials {
+			go func() { _ = s.cleanDeliveryMaterials(false) }()
+		}
+	}()
 	s.deliveryMu.RLock()
 	defer s.deliveryMu.RUnlock()
 	defer func() {
@@ -161,7 +167,7 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	work, _ := resourcebudget.New(4*resourcebudget.MiB, 0)
 	ctx = resourcebudget.WithContext(ctx, work)
 	permission := contract.MaintainPermission
-	if request.Operation == "ownward_check" || request.Operation == "ownward_status" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_forget_status" {
+	if request.Operation == "ownward_check" || request.Operation == "ownward_status" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_purge" {
 		permission = contract.ReadPermission
 	}
 	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), permission)
@@ -211,11 +217,15 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if request.Operation == "ownward_semantic_submit" || request.Operation == "ownward_semantic_submit_batch" {
 		return s.semanticSubmitTool(ctx, request.Operation, args.Root())
 	}
-	if request.Operation == "ownward_forget_request" {
-		return s.forgetRequestTool(ctx, args.Root())
+	if request.Operation == "ownward_curate" {
+		res, clean, cErr := s.curateTool(ctx, args.Root())
+		needCleanMaterials = clean
+		return res, cErr
 	}
-	if request.Operation == "ownward_forget_status" {
-		return s.forgetStatusTool(ctx, args.Root())
+	if request.Operation == "ownward_purge" {
+		res, clean, pErr := s.purgeTool(ctx, args.Root())
+		needCleanMaterials = clean
+		return res, pErr
 	}
 	if request.Operation == "ownward_read" {
 		id, err := fieldString(args.Root(), "id", 256)
@@ -237,62 +247,10 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if request.Operation != "ownward_create" && request.Operation != "ownward_create_batch" && request.Operation != "ownward_update" {
 		return nil, errors.New("该流式端口不承担此操作")
 	}
-	fieldOpID, hasFieldOpID, err := extractClientOperationID(args.Root())
+	ctx, op, err := s.bindWriteOperation(ctx, request.Operation, args.Root())
 	if err != nil {
 		return nil, err
 	}
-	op, hasOp := contract.Operation(ctx)
-	if hasFieldOpID {
-		if hasOp && op.ID != "" && op.ID != fieldOpID {
-			return nil, errors.New("client_operation_id 与传输操作身份不一致")
-		}
-		op.ID = fieldOpID
-	} else if !hasOp || strings.TrimSpace(op.ID) == "" {
-		var randomOp [24]byte
-		if _, err = rand.Read(randomOp[:]); err != nil {
-			return nil, err
-		}
-		op.ID = hex.EncodeToString(randomOp[:])
-	}
-	if op.System == "" {
-		op.System = contract.InformationSystem(ctx)
-	}
-	if op.Principal == "" {
-		op.Principal = contract.LocalPrincipalV2
-	}
-	if op.Generation == 0 {
-		op.Generation, err = s.Store.OperationGeneration(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	canonicalDigest, err := rpcstream.CanonicalCallDigest(ctx, request.Operation, args.Root())
-	if err != nil {
-		return nil, err
-	}
-	legacyDigests, err := rpcstream.LegacyCanonicalCallDigests(ctx, request.Operation, args.Root())
-	if err != nil {
-		return nil, err
-	}
-	if hasOp && op.Kind != "" && op.Kind != request.Operation {
-		return nil, errors.New("操作身份与真实参数不一致")
-	}
-	if hasOp && op.Digest != "" && op.Digest != canonicalDigest {
-		matchedLegacy := false
-		for _, ld := range legacyDigests {
-			if op.Digest == ld {
-				matchedLegacy = true
-				break
-			}
-		}
-		if !matchedLegacy {
-			return nil, errors.New("操作身份与真实参数不一致")
-		}
-	}
-	op.Kind = request.Operation
-	op.Digest = canonicalDigest
-	op.LegacyDigests = legacyDigests
-	ctx = contract.WithOperation(ctx, op)
 	if s.Embedder != nil {
 		if _, _, gErr := s.Store.Generation(ctx); errors.Is(gErr, sql.ErrNoRows) {
 			if _, err = s.Store.InitializeGeneration(ctx, s.Embedder.Space().ID); err != nil {
@@ -362,6 +320,51 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	return s.deliver(ctx, actual.Results, false, request.Operation == "ownward_create_batch")
 }
 
+func (s *StreamingAssets) bindWriteOperation(ctx context.Context, operation string, root streamjson.Node) (context.Context, contract.OperationIdentity, error) {
+	fieldOpID, hasFieldOpID, err := extractClientOperationID(root)
+	if err != nil {
+		return ctx, contract.OperationIdentity{}, err
+	}
+	op, hasOp := contract.Operation(ctx)
+	if hasFieldOpID {
+		if hasOp && op.ID != "" && op.ID != fieldOpID {
+			return ctx, contract.OperationIdentity{}, errors.New("client_operation_id 与传输操作身份不一致")
+		}
+		op.ID = fieldOpID
+	} else if !hasOp || strings.TrimSpace(op.ID) == "" {
+		var randomOp [24]byte
+		if _, err = rand.Read(randomOp[:]); err != nil {
+			return ctx, contract.OperationIdentity{}, err
+		}
+		op.ID = hex.EncodeToString(randomOp[:])
+	}
+	if op.System == "" {
+		op.System = contract.InformationSystem(ctx)
+	}
+	if op.Principal == "" {
+		op.Principal = contract.LocalPrincipal
+	}
+	if op.Generation == 0 {
+		op.Generation, err = s.Store.OperationGeneration(ctx)
+		if err != nil {
+			return ctx, contract.OperationIdentity{}, err
+		}
+	}
+	canonicalDigest, err := rpcstream.CanonicalCallDigest(ctx, operation, root)
+	if err != nil {
+		return ctx, contract.OperationIdentity{}, err
+	}
+	if hasOp && op.Kind != "" && op.Kind != operation {
+		return ctx, contract.OperationIdentity{}, errors.New("操作身份与真实参数不一致")
+	}
+	if hasOp && op.Digest != "" && op.Digest != canonicalDigest {
+		return ctx, contract.OperationIdentity{}, errors.New("操作身份与真实参数不一致")
+	}
+	op.Kind = operation
+	op.Digest = canonicalDigest
+	return contract.WithOperation(ctx, op), op, nil
+}
+
 func extractClientOperationID(root streamjson.Node) (string, bool, error) {
 	v, ok, err := root.Field("client_operation_id")
 	if err != nil || !ok {
@@ -396,13 +399,9 @@ func (s *StreamingAssets) AuthorizeDeliveryToken(ctx context.Context, token stri
 	if s == nil || s.Store == nil {
 		return errors.New("存储不可用")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
-	if err != nil || len(raw) == 0 || len(raw) > 256*1024 {
-		return errors.New("交付核验凭据无效")
-	}
-	var basis boundedstore.DeliveryBasis
-	if err := json.Unmarshal(raw, &basis); err != nil {
-		return errors.New("交付核验凭据格式无效")
+	basis, err := decodeDeliveryBasisToken(token)
+	if err != nil {
+		return err
 	}
 	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), contract.ReadPermission)
 	if err != nil {
@@ -453,6 +452,8 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	}
 	out.Meta = contract.AssetMeta{ID: id, Revision: 1, CreatedAt: now, UpdatedAt: now, Kind: domain.KindGeneral}
 	var old *streamjson.Document
+	var stagedSourceEpoch uint64
+	carriedTargets := map[string]bool{}
 	if update {
 		id, err = fieldString(input, "id", 256)
 		if err != nil {
@@ -467,6 +468,10 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 			return out, errors.New("预期版本无效")
 		}
 		out.Meta, err = s.Store.ReadAssetMeta(ctx, id, out.ExpectedRevision)
+		if err != nil {
+			return out, err
+		}
+		stagedSourceEpoch, err = s.Store.SourceEpoch(ctx, id)
 		if err != nil {
 			return out, err
 		}
@@ -489,6 +494,23 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 			return out, err
 		}
 		defer old.Close()
+		if oldRel, hasRel, rErr := old.Root().Field("explicit_relations"); rErr != nil {
+			return out, rErr
+		} else if hasRel && oldRel.Kind == '[' {
+			it := oldRel.Children()
+			for {
+				item, iErr := it.Next()
+				if iErr == io.EOF {
+					break
+				}
+				if iErr != nil {
+					return out, iErr
+				}
+				if tgt, tErr := fieldString(item, "target_id", 256); tErr == nil && strings.TrimSpace(tgt) != "" {
+					carriedTargets[strings.TrimSpace(tgt)] = true
+				}
+			}
+		}
 	}
 	changed := false
 	if kind, ok, e := input.Field("kind"); e != nil {
@@ -538,7 +560,7 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	if update && !changed {
 		return out, errors.New("更新内容不能为空")
 	}
-	details, links, err := s.details(ctx, fields, id, content, !update)
+	details, links, err := s.details(ctx, fields, id, content, !update, carriedTargets)
 	if err != nil {
 		return out, err
 	}
@@ -548,7 +570,7 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	if err != nil {
 		return out, err
 	}
-	out.Payload, err = s.Store.Stage(ctx, key, content, streamjson.RawSource{Node: details.Root()})
+	out.Payload, err = s.Store.StageForAsset(ctx, key, id, stagedSourceEpoch, content, streamjson.RawSource{Node: details.Root()})
 	if err != nil {
 		return out, err
 	}
@@ -594,6 +616,9 @@ func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.Mutat
 				}
 			}
 			if outcome.Error != "" {
+				if !batch {
+					return errors.New(outcome.Error)
+				}
 				b, _ := json.Marshal(map[string]string{"error": outcome.Error})
 				if _, err := w.Write(b); err != nil {
 					return err

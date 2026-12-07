@@ -85,18 +85,18 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 	if scope.Disk.Used() < 10000 {
 		t.Fatal("transport copy fixture did not contain long original")
 	}
-	receipt := approveForgetRuntime(t, r, ctx, "forget-while-copying", []contract.AssetVersion{{ID: made.Information.ID, Revision: 1}})
+	receipt := executePurgeRuntime(t, r, ctx, "forget-while-copying", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
 	observeUntil := time.Now().Add(1500 * time.Millisecond)
-	for receipt.Status != "completed" && time.Now().Before(observeUntil) {
+	for receipt.State != "completed" && time.Now().Before(observeUntil) {
 		time.Sleep(10 * time.Millisecond)
-		receipt, e = r.Management().ForgetStatus(ctx, "forget-while-copying")
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-while-copying"})
 		if e != nil {
 			t.Fatal(e)
 		}
 	}
 	charged := scope.Disk.Used()
-	premature := receipt.Status == "completed" && charged > 10000
-	t.Logf("during_copy_forget_status=%s retained_transport_bytes=%d", receipt.Status, charged)
+	premature := receipt.State == "completed" && charged > 10000
+	t.Logf("during_copy_purge_state=%s retained_transport_bytes=%d", receipt.State, charged)
 	release()
 	select {
 	case e = <-done:
@@ -106,13 +106,13 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	for receipt.Status != "completed" {
+	for receipt.State != "completed" {
 		select {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		case <-time.After(10 * time.Millisecond):
 		}
-		receipt, e = r.Management().ForgetStatus(ctx, "forget-while-copying")
+		receipt, e = r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: "forget-while-copying"})
 		if e != nil {
 			t.Fatal(e)
 		}

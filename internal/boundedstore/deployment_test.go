@@ -223,7 +223,6 @@ CREATE TABLE vector_blocks(id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'rea
 CREATE TABLE vector_filter_pages(block TEXT NOT NULL, level INTEGER NOT NULL, page INTEGER NOT NULL, PRIMARY KEY(block,level,page)) WITHOUT ROWID;
 CREATE TABLE graph_links(organization TEXT NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
 CREATE TABLE graph_units(organization TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(organization,id)) WITHOUT ROWID;
-CREATE TABLE navigation_cursors(id TEXT PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID;
 ` + maintenanceSchema + `
 PRAGMA wal_checkpoint(TRUNCATE);`,
 		"future-format-7": `
