@@ -104,6 +104,24 @@ func TestReadBasisPreservesOriginalFingerprintForPageBreak(t *testing.T) {
 	}
 }
 
+func TestBatchInvalidRelationReturnsPerItemAndReplays(t *testing.T) {
+	f := newStreamReplayFixture(t)
+	args := map[string]any{"items": []any{
+		map[string]any{"content": "bad relation", "explicit_relations": []any{map[string]any{"type": "supports", "target_id": "missing"}}},
+		map[string]any{"content": "valid item"},
+	}}
+	var first, retry CreateBatchOutput
+	f.decode(f.call("ownward_create_batch", "mixed-relations", args), &first)
+	f.decode(f.call("ownward_create_batch", "mixed-relations", args), &retry)
+	if len(first.Results) != 2 || first.Results[0].Error == "" || first.Results[1].Result == nil || len(retry.Results) != 2 || retry.Results[0].Error != first.Results[0].Error || retry.Results[1].Result == nil || retry.Results[1].Result.Information.ID != first.Results[1].Result.Information.ID {
+		t.Fatal("batch did not preserve independent outcomes", first, retry)
+	}
+	page, err := f.store.ScanAssets(f.ctx, "", 4096)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("published %d assets: %v", len(page.Items), err)
+	}
+}
+
 func TestBatchReplayKeepsUnaffectedItemAfterOtherItemUpdated(t *testing.T) {
 	f := newStreamReplayFixture(t)
 	args := map[string]any{"items": []any{map[string]any{"content": "first original"}, map[string]any{"content": "second original"}, map[string]any{"content": "  "}}}

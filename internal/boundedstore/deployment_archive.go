@@ -49,7 +49,7 @@ func isValidRestoreStageDirName(name string) bool {
 
 func isKnownSQLiteStageFile(name string) bool {
 	switch name {
-	case "ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", ".ownward.lock":
+	case "ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", "ownward.sqlite.project", "ownward.sqlite.project-wal", "ownward.sqlite.project-shm", "ownward.sqlite.project-journal", ".ownward.lock":
 		return true
 	default:
 		return false
@@ -286,7 +286,7 @@ func removeOwnedStage(stageDir, storeID string) error {
 		return err
 	}
 	storeSubdir := filepath.Join(stageDir, "stores", storeID)
-	for _, name := range []string{"ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", ".ownward.lock"} {
+	for _, name := range []string{"ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", "ownward.sqlite.project", "ownward.sqlite.project-wal", "ownward.sqlite.project-shm", "ownward.sqlite.project-journal", ".ownward.lock"} {
 		if err := os.Remove(filepath.Join(storeSubdir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -312,13 +312,26 @@ func removeOwnedStage(stageDir, storeID string) error {
 }
 
 func validateOwnedRestoreDestination(destination string, j restoreJournal) error {
+	return validateRecoveryDirectory(destination, j.Archive.ID, j.Stage, func(name string) bool {
+		if name == "restore.json" || name == "storage.json" {
+			return true
+		}
+		if !isDurableWriteTempFile(name) {
+			return false
+		}
+		_, _, ok := isVerifiedOwnedRestoreRootTempFile(filepath.Join(destination, name), j.Archive)
+		return ok
+	})
+}
+
+func validateRecoveryDirectory(destination, storeID, stageName string, ownsRootFile func(string) bool) error {
 	if err := rejectSymlinkTree(destination); err != nil {
 		return err
 	}
-	if !validStoreID(j.Archive.ID) {
+	if !validStoreID(storeID) {
 		return errors.New("恢复记录中的备份身份无效")
 	}
-	if j.Stage != "" && !isValidRestoreStageDirName(j.Stage) {
+	if stageName != "" && !isValidRestoreStageDirName(stageName) {
 		return errors.New("恢复记录中的暂存目录名无效")
 	}
 	entries, err := os.ReadDir(destination)
@@ -331,19 +344,14 @@ func validateOwnedRestoreDestination(destination string, j restoreJournal) error
 		}
 		name := entry.Name()
 		if !entry.IsDir() {
-			if entry.Type().IsRegular() && (name == "restore.json" || name == "storage.json") {
+			if entry.Type().IsRegular() && ownsRootFile(name) {
 				continue
-			}
-			if entry.Type().IsRegular() && isDurableWriteTempFile(name) {
-				if _, _, ok := isVerifiedOwnedRestoreRootTempFile(filepath.Join(destination, name), j.Archive); ok {
-					continue
-				}
 			}
 			return errors.New("恢复目标目录包含未知文件")
 		}
 		switch {
-		case j.Stage != "" && name == j.Stage:
-			if err := validateOwnedStageDir(filepath.Join(destination, name), j.Archive.ID); err != nil {
+		case stageName != "" && name == stageName:
+			if err := validateOwnedStageDir(filepath.Join(destination, name), storeID); err != nil {
 				return err
 			}
 		case name == "assets":
@@ -355,10 +363,16 @@ func validateOwnedRestoreDestination(destination string, j restoreJournal) error
 				if item.IsDir() || item.Type()&os.ModeSymlink != 0 || !item.Type().IsRegular() {
 					return errors.New("恢复目标 assets 目录包含未知条目")
 				}
+				if item.Name() == "manifest.json" {
+					m, valid := decodeStrictStoragePointerFile(filepath.Join(destination, "assets", item.Name()), ActiveMarkerFormat)
+					if !valid || m.ID != storeID {
+						return errors.New("存储隔离标记与初始化身份冲突")
+					}
+				}
 				if item.Name() == ".ownward.lock" || item.Name() == "manifest.json" {
 					continue
 				}
-				if isDurableWriteTempFile(item.Name()) && isVerifiedOwnedAssetsTempFile(filepath.Join(destination, "assets", item.Name()), j.Archive.ID) {
+				if isDurableWriteTempFile(item.Name()) && isVerifiedOwnedAssetsTempFile(filepath.Join(destination, "assets", item.Name()), storeID) {
 					continue
 				}
 				return errors.New("恢复目标 assets 目录包含未知文件")
@@ -387,10 +401,10 @@ func validateOwnedRestoreDestination(destination string, j restoreJournal) error
 				return sErr
 			}
 			for _, sd := range sub {
-				if !sd.IsDir() || sd.Type()&os.ModeSymlink != 0 || sd.Name() != j.Archive.ID {
+				if !sd.IsDir() || sd.Type()&os.ModeSymlink != 0 || sd.Name() != storeID {
 					return errors.New("恢复目标 stores 目录包含未归属存储")
 				}
-				files, fErr := os.ReadDir(filepath.Join(destination, "stores", j.Archive.ID))
+				files, fErr := os.ReadDir(filepath.Join(destination, "stores", storeID))
 				if fErr != nil {
 					return fErr
 				}
@@ -475,19 +489,28 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 	if _, e := os.Lstat(destination); !errors.Is(e, os.ErrNotExist) {
 		return errors.New("备份目标已经存在或不可访问")
 	}
-	snapshot, e := s.Snapshot(ctx)
+	var snapshot StorageSnapshot
+	var e error
+	if s.authorityOnly {
+		s.copyMu.Lock()
+		snapshot, e = s.projectPrivate(ctx, "ready")
+	} else {
+		snapshot, e = s.Snapshot(ctx)
+		s.copyMu.Lock()
+	}
+	defer s.copyMu.Unlock()
 	if e != nil {
 		return e
 	}
-	s.copyMu.Lock()
-	defer s.copyMu.Unlock()
 	copyID := filepath.Base(snapshot.Path)
 	copyID = copyID[:len(copyID)-len(".sqlite")]
 	defer func() {
 		s.releaseTemporaryCopy(ctx, copyID, true)
 	}()
-	if e = stripArchiveDerived(ctx, snapshot.Path); e != nil {
-		return e
+	if !s.authorityOnly {
+		if e = stripArchiveDerived(ctx, snapshot.Path, s.budget); e != nil {
+			return e
+		}
 	}
 	snapshot.SHA256, e = sourceDigest(ctx, snapshot.Path)
 	if e != nil {
@@ -519,12 +542,11 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 	}); e != nil {
 		return e
 	}
-	published := false
 	defer func() {
 		rmErr := os.Remove(tempPath)
 		removed := rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
 		cleanCtx := withBookkeepingSeq(workContext(context.WithoutCancel(ctx), controlWork))
-		if published || removed {
+		if removed {
 			_ = s.write(cleanCtx, func(tx *sql.Tx) error {
 				_, err := tx.ExecContext(cleanCtx, "DELETE FROM controlled_copies WHERE id=?", tmpCopyID)
 				return err
@@ -575,7 +597,7 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 		if hasCleaning {
 			return errors.New("备份期间检测到进行中的擦除清理，快照未发布")
 		}
-		nowStamp, sErr := ReadStoreStamp(ctx, tx)
+		nowStamp, sErr := readStoreStampWithTables(ctx, tx, map[string]bool{"access_header": true})
 		if sErr != nil {
 			return sErr
 		}
@@ -587,9 +609,7 @@ func (s *Store) ExportArchive(ctx context.Context, destination string) error {
 		if err := publishNoOverwrite(tempPath, destination); err != nil {
 			return err
 		}
-		published = true
-		_, err := tx.ExecContext(ctx, "DELETE FROM controlled_copies WHERE id=?", tmpCopyID)
-		return err
+		return nil
 	})
 	return e
 }
@@ -789,7 +809,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	}
 	stageCreated = true
 
-	_, dbpath, e := extractArchiveToStage(ctx, path, stage)
+	_, dbpath, e := extractArchiveToStage(ctx, path, stage, meta)
 	if e != nil {
 		return zero, e
 	}
@@ -805,12 +825,6 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	stageIns, iErr := InspectStoreCopy(ctx, stage, meta.ID)
 	if iErr != nil {
 		return zero, fmt.Errorf("校验备份数据库结构失败: %w", iErr)
-	}
-	if !stageIns.StructureValid {
-		return zero, fmt.Errorf("备份数据库结构无效: %s", stageIns.StructureIssue)
-	}
-	if stageIns.SQLiteFormat != CurrentSQLiteFormat {
-		return zero, fmt.Errorf("备份数据库格式版本不受支持（sqlite_format=%d，要求 %d）", stageIns.SQLiteFormat, CurrentSQLiteFormat)
 	}
 	if stageIns.HasPendingPurge {
 		return zero, errors.New("备份快照包含未完成的擦除清理（cleaning），拒绝恢复")
@@ -831,16 +845,13 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	} else if stageIns.ActiveVectorSpace != "" {
 		dc = CurrentDataContract("local-embedding", stageIns.ActiveVectorSpace, SupportedVectorDimensions)
 	}
-	srcDC, cErr := extractInspectedDataContract(stageIns, dc)
+	srcDC, cErr := AuthoritativeContract(stageIns, dc)
 	if cErr != nil {
 		return zero, cErr
 	}
-	if srcDC.StorageFormat != dc.StorageFormat || srcDC.AssetSchema != dc.AssetSchema || srcDC.DerivedLayout > dc.DerivedLayout {
-		return zero, fmt.Errorf("备份数据库权威契约与当前程序不兼容（storage=%s, asset=%s, derived_layout=%d）", srcDC.StorageFormat, srcDC.AssetSchema, srcDC.DerivedLayout)
-	}
 	// Support cross-derived_schema or older derived_layout backup by stripping to empty derived state.
-	if srcDC.DerivedSchema != dc.DerivedSchema || srcDC.DerivedLayout < dc.DerivedLayout || stageIns.DerivedStateMode != DerivedStateEmpty {
-		if err := stripArchiveDerived(ctx, dbpath); err != nil {
+	if stageIns.DerivedShapeIssue != "" || srcDC.DerivedSchema != dc.DerivedSchema || srcDC.DerivedLayout < dc.DerivedLayout || stageIns.DerivedStateMode != DerivedStateEmpty {
+		if err := stripArchiveDerived(ctx, dbpath, opts.Budget); err != nil {
 			return zero, fmt.Errorf("剥离备份派生层失败: %w", err)
 		}
 	}
@@ -902,7 +913,7 @@ func RestoreArchiveWithOptions(ctx context.Context, path, destination string, op
 	return zero, nil
 }
 
-func extractArchiveToStage(ctx context.Context, archivePath, stage string) (deploymentArchive, string, error) {
+func extractArchiveToStage(ctx context.Context, archivePath, stage string, expected deploymentArchive) (deploymentArchive, string, error) {
 	var meta deploymentArchive
 	z, e := zip.OpenReader(archivePath)
 	if e != nil {
@@ -936,7 +947,7 @@ func extractArchiveToStage(ctx context.Context, archivePath, stage string) (depl
 			return meta, "", errors.New("备份含未声明条目")
 		}
 	}
-	if db == nil || meta.Format != archiveFormat || !validStoreID(meta.ID) || len(meta.SHA256) != 64 {
+	if meta != expected || db == nil || meta.Format != archiveFormat || !validStoreID(meta.ID) || len(meta.SHA256) != 64 {
 		return meta, "", errors.New("备份身份无效")
 	}
 	if e = resourcebudget.CheckFree(filepath.Join(stage, "storage.json"), db.UncompressedSize64+64*uint64(resourcebudget.MiB)); e != nil {
@@ -977,7 +988,14 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 		return err
 	}
 	if err := s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
-		if _, e := tx.ExecContext(ctx, "DELETE FROM controlled_copies; DELETE FROM rebuild_state; DELETE FROM scrub_payloads; DELETE FROM reclaim_jobs; DELETE FROM staging_owners; DELETE FROM reclaim_estimates;"); e != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM receipt_assets;
+        INSERT OR IGNORE INTO receipt_assets(asset,system,principal,id)
+        SELECT json_extract(item.value,'$.asset.id'),r.system,r.principal,r.id FROM operation_receipts r
+        JOIN json_each(CAST(r.results AS TEXT)) item
+        WHERE json_type(CAST(r.results AS TEXT))='array' AND coalesce(json_extract(item.value,'$.asset.id'),'')<>''`); err != nil {
+			return err
+		}
+		if _, e := tx.ExecContext(ctx, "DELETE FROM delivery_lease_members; DELETE FROM delivery_leases; DELETE FROM controlled_copies; DELETE FROM rebuild_state; DELETE FROM scrub_payloads; DELETE FROM reclaim_jobs; DELETE FROM staging_owners; DELETE FROM reclaim_estimates;"); e != nil {
 			return e
 		}
 		if _, e := tx.ExecContext(ctx, "DELETE FROM purge_targets WHERE operation NOT IN (SELECT id FROM purge_operations WHERE scope='asset' AND state='completed')"); e != nil {
@@ -1021,15 +1039,9 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 			if cs, dErr = decodePersistedControlHeader(rawHdr); dErr != nil {
 				return fmt.Errorf("备份权威控制头解析失败: %w", dErr)
 			}
-		} else if !errors.Is(hErr, sql.ErrNoRows) {
+		} else {
 			return hErr
 		}
-		var accSys string
-		var accDelEpoch uint64
-		if aErr := tx.QueryRowContext(ctx, "SELECT system, deletion_epoch FROM access_header WHERE singleton=1").Scan(&accSys, &accDelEpoch); aErr != nil && !errors.Is(aErr, sql.ErrNoRows) {
-			return aErr
-		}
-		accSys = strings.TrimSpace(accSys)
 		cs.Schema = contract.UserControlStateSchema
 		cs.Stopping = false
 		cs.ConfirmSecret = confirmSecret
@@ -1042,31 +1054,6 @@ func sanitizeRestoredStore(ctx context.Context, s *Store, initial contract.Contr
 			cs.ActiveKernelGeneration = initial.ActiveKernelGeneration
 		} else if cs.ActiveKernelGeneration == "" {
 			cs.ActiveKernelGeneration = "restored"
-		}
-		if cs.InformationControl == nil {
-			cs.InformationControl = &contract.InformationControlState{}
-		}
-		if accDelEpoch > cs.InformationControl.DeletionRevision {
-			cs.InformationControl.DeletionRevision = accDelEpoch
-		}
-		cs.InformationControl.SystemID = strings.TrimSpace(cs.InformationControl.SystemID)
-		if cs.InformationControl.SystemID != "" && accSys != "" && cs.InformationControl.SystemID != accSys {
-			return errors.New("备份权威控制头与访问控制头体系身份冲突")
-		}
-		if cs.InformationControl.SystemID == "" {
-			cs.InformationControl.SystemID = accSys
-		}
-		if cs.InformationControl.SystemID == "" {
-			var hasAnyAssets bool
-			_ = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM assets)").Scan(&hasAnyAssets)
-			if hasAnyAssets && dc != nil && dc.StorageFormat != "" {
-				return errors.New("备份缺少权威控制体系身份，拒绝恢复")
-			}
-			sysID, sErr := newSystemID()
-			if sErr != nil {
-				return sErr
-			}
-			cs.InformationControl.SystemID = sysID
 		}
 		cs.Revision++
 		if _, e := tx.ExecContext(ctx, `INSERT INTO access_header(singleton,system,revision,deletion_epoch,stopping)

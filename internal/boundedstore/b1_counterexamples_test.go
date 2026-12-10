@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -427,6 +428,23 @@ func TestB1PurgeHistoryEpochCarryForwardGuardsRetiredAndStaleOrgs(t *testing.T) 
 	if err != nil {
 		t.Fatalf("dependent organization on current revision lost across Purge(history): %v", err)
 	}
+	// Rebuild and semantic continuation must consume the same effective dependency as delivery.
+	hdr, err := s.RecordHeader(ctx, orgDep)
+	if err != nil || len(hdr.InputAssets) != 1 || hdr.InputAssets[0].SourceEpoch != epochClean2+1 {
+		t.Fatalf("rebuilt header did not carry current C epoch: %+v %v", hdr.InputAssets, err)
+	}
+	reader, err := s.OpenOrganization(ctx, orgDep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamHeader struct {
+		InputAssets []semantics.CandidateReference `json:"input_assets"`
+	}
+	decodeErr := json.NewDecoder(reader).Decode(&streamHeader)
+	closeErr := reader.Close()
+	if decodeErr != nil || closeErr != nil || len(streamHeader.InputAssets) != 1 || streamHeader.InputAssets[0].SourceEpoch != epochClean2+1 {
+		t.Fatalf("reassembled record differs: %+v %v %v", streamHeader, decodeErr, closeErr)
+	}
 	orgCleanID, _ := strconv.ParseInt(orgClean.ID, 10, 64)
 	orgDepID, _ := strconv.ParseInt(orgDep.ID, 10, 64)
 	if err := s.AuthorizeDeliveryBasis(ctx, DeliveryBasis{
@@ -521,8 +539,8 @@ func TestB1PurgeSpanRedactOriginalNeighborDriftGateAndExactScrub(t *testing.T) {
 				Replacement: "[REDACTED]",
 			}},
 		}},
-	}); err == nil || !strings.Contains(err.Error(), "scope=\"history\"") {
-		t.Fatalf("expected neighbor-drifted original secret to be rejected with scope=\"history\" guidance, got %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "counterpart_matches") {
+		t.Fatalf("expected neighbor-drifted original secret to be rejected with counterpart resolution guidance, got %v", err)
 	}
 	metaAfterReject, err := s.ReadAssetMeta(ctx, "doc-r", 0)
 	if err != nil || metaAfterReject.Revision != 2 {
@@ -601,6 +619,43 @@ func TestB1PurgeSpanRedactOriginalNeighborDriftGateAndExactScrub(t *testing.T) {
 		if bytes.Contains(b, []byte("NEW_REV2_ONLY_5566")) {
 			t.Fatalf("redacted secret NEW_REV2_ONLY_5566 survived physical scrub in %s%s", dbPath, ext)
 		}
+	}
+}
+
+func TestB1ArchivedOwnerCanRebuildStructuredUnits(t *testing.T) {
+	s := retrievalStore(t)
+	ctx := context.Background()
+	if err := s.CreateGeneration(ctx, "g", "space"); err != nil {
+		t.Fatal(err)
+	}
+	asset := domain.Information{ID: "arch-owner", Revision: 1, Kind: domain.KindKnowledge, Content: "local evidence"}
+	putRetrievalAsset(t, s, asset)
+	org := &semantics.Organization{Schema: semantics.OrganizationSchema, Units: []semantics.SemanticUnit{{ID: "u", Statement: "evidence", Selector: domain.TextSelector{Exact: "evidence"}}}}
+	rec := derived.Record{AssetID: asset.ID, AssetRevision: 1, Status: "ready", InputsKnown: true, Analysis: semantics.Analysis{Summary: "summary", Organization: org}}
+	putRecord(t, s, rec)
+	if err := s.ActivateGeneration(ctx, "g", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Curate(ctx, contract.CurateRequest{Action: "remove", Targets: []contract.CurateTarget{{ID: asset.ID, ExpectedRevision: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := s.BeginRebuild(ctx, "space")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.StageOrganization(ctx, generation, StringSource(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertRebuildOrganization(ctx, next, rebuildSourceForTest(t, s, next.Asset)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countTest(t, s, "SELECT count(*) FROM graph_units WHERE organization="+next.ID); n != 1 {
+		t.Fatalf("expected archived unit in candidate, got %d", n)
 	}
 }
 
@@ -775,6 +830,77 @@ func TestB1TwoLayerBackupWhiteBoxAndDestinationPreservation(t *testing.T) {
 	}
 }
 
+type packBudgetWait struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (w *packBudgetWait) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.waiting) })
+	return w.Context.Done()
+}
+
+func TestB1PackingBudgetPrecedesVectorLock(t *testing.T) {
+	s := retrievalStore(t)
+	stopMaintenance(s)
+	parent, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	budget, err := resourcebudget.NewWithBackground(20*resourcebudget.MiB, 4*resourcebudget.MiB, 3840*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := budget.AcquireBackground(parent, 3584*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reserved()
+	wait := &packBudgetWait{Context: parent, waiting: make(chan struct{})}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := s.PackVectors(workContext(resourcebudget.WithContext(wait, budget), maintenanceWork), "space", true)
+		finished <- err
+	}()
+	select {
+	case <-wait.waiting:
+	case <-parent.Done():
+		t.Fatal(parent.Err())
+	}
+	// A candidate that already owns a workspace must still be able to pack.
+	candidate, err := resourcebudget.New(3584*1024, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.PackVectors(resourcebudget.WithContext(parent, candidate), "space", true)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-parent.Done():
+		t.Fatal("packing held vector lock while waiting for budget")
+	}
+	reserved()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func acquireTestDelivery(ctx context.Context, s *Store, ids ...string) (contract.DeliveryLeaseResponse, error) {
+	b := DeliveryBasis{Epochs: map[string]uint64{}}
+	for _, id := range ids {
+		epoch, err := s.SourceEpoch(ctx, id)
+		if err != nil {
+			return contract.DeliveryLeaseResponse{}, err
+		}
+		b.Epochs[id] = epoch
+	}
+	return s.AcquireDelivery(ctx, b)
+}
 func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "lease-window.sqlite")
@@ -791,6 +917,25 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	}
 	publishTestAsset(t, s1, "asset-target", "sensitive target text")
 	publishTestAsset(t, s1, "asset-other", "unrelated other text")
+	original, err := acquireTestDelivery(ctx, s1, "asset-other", "asset-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded, err := s1.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseReverify, LeaseID: original.LeaseID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(expanded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved contract.DeliveryLeaseResponse
+	if err := json.Unmarshal(wire, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire) > 256 || saved.LeaseID != original.LeaseID || saved.GrantedDelEpoch != original.GrantedDelEpoch {
+		t.Fatalf("incomplete restart state: %+v", saved)
+	}
 	if err := s1.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -801,14 +946,10 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s2.Close()
+	s2.DeliveryEndpointReady()
 
 	// Acquire an unrelated lease on asset-other via "acquire".
-	acqOther, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
-		Action:         contract.DeliveryLeaseAcquire,
-		TargetAssetIDs: []string{"asset-other"},
-	}, func(string) (DeliveryBasis, error) {
-		return DeliveryBasis{Epochs: map[string]uint64{"asset-other": 0}}, nil
-	})
+	acqOther, err := acquireTestDelivery(ctx, s2, "asset-other")
 	if err != nil || !acqOther.OK || acqOther.LeaseID == "" {
 		t.Fatalf("acquire lease on asset-other failed: %+v %v", acqOther, err)
 	}
@@ -836,12 +977,10 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	// Connector with pre-restart blocked stdio writer re-registers its lease at t=+10s via "renew"!
 	s2.advanceClockForTest(10 * time.Second)
 	renewResp, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
-		Action:          contract.DeliveryLeaseRenew,
-		LeaseID:         "surviving-connector-lease-1",
-		TargetAssetIDs:  []string{"asset-target"},
-		GrantedDelEpoch: 1, // < purgeRec.BarrierDeletionEpoch (2)
+		Action:  contract.DeliveryLeaseRenew,
+		LeaseID: saved.LeaseID,
 	}, nil)
-	if err != nil || !renewResp.OK {
+	if err != nil || !renewResp.OK || renewResp.LeaseID != saved.LeaseID || renewResp.GrantedDelEpoch != saved.GrantedDelEpoch {
 		t.Fatalf("renew surviving connector lease failed: %+v %v", renewResp, err)
 	}
 
@@ -859,21 +998,28 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 		t.Fatalf("expected renewed pre-barrier lease to block completion past 15s window, got %+v err=%v", stBlocked, err)
 	}
 
-	// Connector unblocks and calls "reverify" before writing next chunk -> MUST reject and release the stale lease!
+	// Connector unblocks and calls "reverify" before first write. Rejection must preserve the lease until the owner releases its material.
 	if _, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseReverify,
-		LeaseID: "surviving-connector-lease-1",
-		Token:   "tok-target",
+		LeaseID: saved.LeaseID,
 	}, func(string) (DeliveryBasis, error) {
 		return DeliveryBasis{Epochs: map[string]uint64{"asset-target": 0}}, nil
 	}); err == nil {
 		t.Fatal("expected reverify on purged asset-target to fail")
 	}
 
+	if err := s2.DrainMaintenance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	between, err := s2.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: purgeRec.OperationID})
+	if err != nil || between.State != "cleaning" {
+		t.Fatalf("reverify released held material: %+v, %v", between, err)
+	}
+
 	// Also explicitly call "release" (idempotent) while unrelated lease on asset-other is still active -> purge MUST now complete!
 	_, _ = s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseRelease,
-		LeaseID: "surviving-connector-lease-1",
+		LeaseID: saved.LeaseID,
 	}, nil)
 	if purgeRec.BarrierDeletionEpoch < 2 {
 		t.Fatalf("expected BarrierDeletionEpoch >= 2, got %d", purgeRec.BarrierDeletionEpoch)
@@ -1214,12 +1360,7 @@ func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLease
 	}
 
 	// Hold a delivery lease ONLY on item-a, then issue Purge(asset, item-a) followed by Purge(asset, item-b)!
-	leaseA, err := s.HandleDeliveryLease(authCtx, contract.DeliveryLeaseRequest{
-		Action:         contract.DeliveryLeaseAcquire,
-		TargetAssetIDs: []string{"item-a"},
-	}, func(string) (DeliveryBasis, error) {
-		return DeliveryBasis{Epochs: map[string]uint64{"item-a": 0}}, nil
-	})
+	leaseA, err := acquireTestDelivery(authCtx, s, "item-a")
 	if err != nil || !leaseA.OK {
 		t.Fatalf("acquire delivery lease on item-a: %+v %v", leaseA, err)
 	}
@@ -1292,11 +1433,35 @@ func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLease
 	}
 	defer srcDep.Close()
 	putRetrievalAsset(t, srcDep, domain.Information{ID: "rest-1", Revision: 1, Content: "restore body"})
+	req := contract.PurgeRequest{Action: contract.PurgeActionExecute, Scope: contract.PurgeScopeHistory, ClientOperationID: "before-backup", Targets: []contract.PurgeTarget{{ID: "rest-1", ExpectedRevision: 1}}}
+	missingAction := req
+	missingAction.Action = ""
+	if _, err := srcDep.Purge(ctx, missingAction); err == nil {
+		t.Fatal("missing action accepted")
+	}
+	prior, err := srcDep.Purge(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainTest(t, srcDep)
 	zipPath := filepath.Join(t.TempDir(), "r2-backup.zip")
 	if err := srcDep.ExportArchive(ctx, zipPath); err != nil {
 		t.Fatal(err)
 	}
 
+	invalid := t.TempDir()
+	_, invalidErr := RestoreArchiveWithOptions(ctx, zipPath, invalid, RestoreOptions{Options: Options{Budget: testCompatBudget(t)}, afterStagePrepared: func(_, dbpath string) error {
+		db, err := sql.Open("sqlite", dbpath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		_, err = db.Exec("DELETE FROM authority_header")
+		return err
+	}})
+	if invalidErr == nil || !strings.Contains(invalidErr.Error(), "权威控制头") {
+		t.Fatalf("missing authority accepted or wrong rejection: %v", invalidErr)
+	}
 	destWithStage := t.TempDir()
 	var interruptedStageDir string
 	_, crashErr := RestoreArchiveWithOptions(ctx, zipPath, destWithStage, RestoreOptions{
@@ -1322,6 +1487,15 @@ func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLease
 		t.Fatalf("leftover .restore-staging-* survived successful RestoreArchive: %v", matches)
 	}
 
+	restored, err := OpenDeployment(ctx, destWithStage, srcOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := restored.Purge(ctx, req)
+	closeErr := restored.Close()
+	if err != nil || closeErr != nil || !again.Terminal() || again.OperationID != prior.OperationID || len(again.Targets) != 1 || again.Targets[0].Status != "completed" {
+		t.Fatalf("restored purge replay: %+v %v %v", again, err, closeErr)
+	}
 	destWithUserFile := t.TempDir()
 	if err := os.WriteFile(filepath.Join(destWithUserFile, "notes.txt"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1593,12 +1767,7 @@ func TestB1R3BoundedStreamingSpanRedactOwnedRestoreAndPaginatedFinishPurge(t *te
 		t.Fatal(err)
 	}
 
-	leaseBlocked, err := sPage.HandleDeliveryLease(authPage, contract.DeliveryLeaseRequest{
-		Action:         contract.DeliveryLeaseAcquire,
-		TargetAssetIDs: []string{"item-blocked"},
-	}, func(string) (DeliveryBasis, error) {
-		return DeliveryBasis{Epochs: map[string]uint64{"item-blocked": 0}}, nil
-	})
+	leaseBlocked, err := acquireTestDelivery(authPage, sPage, "item-blocked")
 	if err != nil || !leaseBlocked.OK {
 		t.Fatalf("acquire delivery lease on item-blocked: %+v %v", leaseBlocked, err)
 	}
@@ -1926,7 +2095,8 @@ func TestB1R4BoundedExplicitLinkStreamLongSelectorAndPaginatedQualifierCascade(t
 		}
 	}
 
-	// 3. Keyset pagination (> 3 x 64 pages = 200 targets) for cascadeOutgoingQualifiersTx and cascadeHistoricalOnlyQualifiersTx!
+	// All 200 current qualifications change on remove/restore; after an update,
+	// discarding the old payload must leave the clean current targets alone.
 	const qualTargets = 200
 	for i := 0; i < qualTargets; i++ {
 		putRetrievalAsset(t, s, domain.Information{ID: "qtgt-" + strconv.Itoa(1000+i), Revision: 1, Content: "qualified target"})
@@ -1961,7 +2131,7 @@ func TestB1R4BoundedExplicitLinkStreamLongSelectorAndPaginatedQualifierCascade(t
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	// Curate(remove) exercises cascadeOutgoingQualifiersTx across all 200 targets (> 3 x 64 pages), then restore + update(keep_original=true) + Purge(history) exercises cascadeHistoricalOnlyQualifiersTx!
+	// Retain the old version before removing only historical qualification edges.
 	remRes, err := s.Curate(ctx, contract.CurateRequest{Action: contract.CurateActionRemove, Targets: []contract.CurateTarget{{ID: "qual-holder", ExpectedRevision: 1}}})
 	if err != nil || len(remRes.Results) != 1 || remRes.Results[0].ArchiveOp == "" {
 		t.Fatalf("Curate(remove) across 200 paginated qualifies targets failed: res=%+v err=%v", remRes, err)
@@ -1988,14 +2158,14 @@ func TestB1R4BoundedExplicitLinkStreamLongSelectorAndPaginatedQualifierCascade(t
 	if _, err := s.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionExecute, Scope: contract.PurgeScopeHistory, Targets: []contract.PurgeTarget{{ID: "qual-holder", ExpectedRevision: 2}}}); err != nil {
 		t.Fatalf("Purge(history) across 200 paginated historical-only qualifies targets failed: %v", err)
 	}
-	var bumpedTargets int
+	var cleanTargets int
 	if err := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT count(*) FROM source_epochs WHERE id LIKE 'qtgt-%' AND revision = 6").Scan(&bumpedTargets)
+		return q.QueryRowContext(ctx, "SELECT count(*) FROM source_epochs WHERE id LIKE 'qtgt-%' AND revision = 5").Scan(&cleanTargets)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if bumpedTargets != qualTargets {
-		t.Fatalf("expected all %d paginated qualifies targets to advance source_epochs == 6, got %d", qualTargets, bumpedTargets)
+	if cleanTargets != qualTargets {
+		t.Fatalf("expected all %d current targets to keep their post-update epoch, got %d", qualTargets, cleanTargets)
 	}
 }
 

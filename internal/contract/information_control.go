@@ -83,17 +83,30 @@ type CurateResult struct {
 	Results   []CurateItemResult `json:"results"`
 }
 
-type PurgeSpan struct {
+type CounterpartMatch struct {
 	Selector    *domain.TextSelector `json:"selector,omitempty"`
 	StartRune   *int                 `json:"start_rune,omitempty"`
 	EndRune     *int                 `json:"end_rune,omitempty"`
-	Replacement string               `json:"replacement,omitempty"`
+	Exact       string               `json:"exact,omitempty"`
+	Disposition string               `json:"disposition"`
+}
+type PurgeSpan struct {
+	AnchorVersion      string               `json:"anchor_version,omitempty"`
+	CounterpartMatches []CounterpartMatch   `json:"counterpart_matches,omitempty"`
+	Selector           *domain.TextSelector `json:"selector,omitempty"`
+	StartRune          *int                 `json:"start_rune,omitempty"`
+	EndRune            *int                 `json:"end_rune,omitempty"`
+	Replacement        string               `json:"replacement,omitempty"`
 }
 
 type PurgeTarget struct {
-	ID               string      `json:"id"`
-	ExpectedRevision uint64      `json:"expected_revision"`
-	Spans            []PurgeSpan `json:"spans,omitempty"`
+	OriginalRef            string      `json:"original_ref,omitempty"`
+	ExpectedArchiveOp      string      `json:"expected_archive_op,omitempty"`
+	ExpectedLifecycleState string      `json:"expected_lifecycle_state,omitempty"`
+	ExpectedRetrievalTier  string      `json:"expected_retrieval_tier,omitempty"`
+	ID                     string      `json:"id"`
+	ExpectedRevision       uint64      `json:"expected_revision"`
+	Spans                  []PurgeSpan `json:"spans,omitempty"`
 }
 
 type PurgeRequest struct {
@@ -105,9 +118,10 @@ type PurgeRequest struct {
 }
 
 type PurgeTargetStatus struct {
-	ID       string `json:"id"`
-	Revision uint64 `json:"revision,omitempty"`
-	Status   string `json:"status"`
+	AffectedVersions []string `json:"affected_versions,omitempty"`
+	ID               string   `json:"id"`
+	Revision         uint64   `json:"revision,omitempty"`
+	Status           string   `json:"status"`
 }
 
 type PurgeReceipt struct {
@@ -123,19 +137,17 @@ func (r PurgeReceipt) Terminal() bool {
 }
 
 type DeliveryLeaseRequest struct {
-	Action          string   `json:"action,omitempty"`
-	Token           string   `json:"token,omitempty"`
-	LeaseID         string   `json:"lease_id,omitempty"`
-	TargetAssetIDs  []string `json:"target_asset_ids,omitempty"`
-	GrantedDelEpoch uint64   `json:"granted_deletion_epoch,omitempty"`
+	Action  string `json:"action,omitempty"`
+	Token   string `json:"token,omitempty"`
+	LeaseID string `json:"lease_id,omitempty"`
 }
 
 type DeliveryLeaseResponse struct {
-	OK              bool     `json:"ok"`
-	LeaseID         string   `json:"lease_id,omitempty"`
-	TargetAssetIDs  []string `json:"target_asset_ids,omitempty"`
-	GrantedDelEpoch uint64   `json:"granted_deletion_epoch,omitempty"`
-	ExpiresAtUnixMs int64    `json:"expires_at_unix_ms,omitempty"`
+	OK      bool   `json:"ok"`
+	LeaseID string `json:"lease_id,omitempty"`
+
+	GrantedDelEpoch uint64 `json:"granted_deletion_epoch,omitempty"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms,omitempty"`
 }
 
 type InformationControlState struct {

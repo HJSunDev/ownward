@@ -640,21 +640,22 @@ func (s *Store) pruneOrphanLexicalDataMode(ctx context.Context, includeRawSkipSc
 	return nil
 }
 
-func reconcileLexicalStatsTx(ctx context.Context, tx *sql.Tx) error {
-	var missing int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM searchable_assets a LEFT JOIN lexical_documents d ON d.payload=a.payload WHERE d.payload IS NULL OR d.asset<>a.id OR d.length<0`).Scan(&missing); err != nil {
+func (s *Store) LexicalRebuildTotals(ctx context.Context) (documents, terms int64, err error) {
+	err = s.view(ctx, func(q queryer) error {
+		var missing int64
+		err := q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(d.length),0),
+          coalesce(sum(CASE WHEN d.payload IS NULL OR d.asset<>a.id OR d.length<0 THEN 1 ELSE 0 END),0)
+          FROM searchable_assets a LEFT JOIN lexical_documents d ON d.payload=a.payload`).Scan(&documents, &terms, &missing)
+		if err == nil && missing != 0 {
+			return ErrRebuildBusyRetryable
+		}
 		return err
-	}
-	if missing > 0 {
-		return fmt.Errorf("%w: 仍有 %d 条可检索资产词法文档尚未就绪", ErrRebuildBusyRetryable, missing)
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO lexical_stats(singleton, documents, terms)
-		SELECT 1, count(*), coalesce(sum(d.length), 0)
-		FROM searchable_assets a
-		JOIN lexical_documents d ON d.payload = a.payload
-		ON CONFLICT(singleton) DO UPDATE SET
-			documents = excluded.documents,
-			terms = excluded.terms`)
+	})
+	return
+}
+func writeLexicalTotals(ctx context.Context, tx *sql.Tx, docs, terms int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO lexical_stats(singleton,documents,terms) VALUES(1,?,?)
+    ON CONFLICT(singleton) DO UPDATE SET documents=excluded.documents,terms=excluded.terms`, docs, terms)
 	return err
 }
 
@@ -684,7 +685,12 @@ func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return lexSession.VerifyAndRepairOnline(ctx)
+		if err = lexSession.VerifyAndRepairOnline(ctx); err != nil {
+			closeErr := lexSession.Close()
+			lexSession = nil
+			return errors.Join(err, closeErr)
+		}
+		return nil
 	}
 
 	barrierRetries := 0
@@ -693,7 +699,7 @@ func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if errors.Is(err, ErrRebuildBusyRetryable) {
+			if errors.Is(err, ErrRebuildBusyRetryable) || errors.Is(err, ErrSnapshotInterrupted) {
 				barrierRetries++
 				if barrierRetries <= 2 {
 					continue
@@ -702,21 +708,32 @@ func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
 			return err
 		}
 
+		var before RetrievalStamp
+		var stamp StoreStamp
+		var err error
 		converged := false
 		evictedDuringCatchUp := false
 		for round := 1; round <= 8; round++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			rem, cErr := lexSession.CatchUpOnline(ctx, 16)
+			before, err = s.RetrievalStamp(ctx)
+			if err != nil {
+				return err
+			}
+			stamp, err = s.StoreStamp(ctx)
+			if err != nil {
+				return err
+			}
+			rem, cErr := lexSession.CatchUpOnline(ctx)
 			if cErr != nil {
-				if lexSession.WasEvicted() && errors.Is(cErr, ErrRebuildBusyRetryable) {
+				if (lexSession.WasEvicted() && errors.Is(cErr, ErrRebuildBusyRetryable)) || (ctx.Err() == nil && errors.Is(cErr, ErrSnapshotInterrupted)) {
 					evictedDuringCatchUp = true
 					break
 				}
 				return cErr
 			}
-			if rem <= 16 {
+			if rem == 0 {
 				converged = true
 				break
 			}
@@ -732,6 +749,10 @@ func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
 			return fmt.Errorf("%w: lexical catchup rounds reached", ErrRebuildBusyRetryable)
 		}
 
+		docs, terms, err := s.LexicalRebuildTotals(ctx)
+		if err != nil {
+			return err
+		}
 		timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		barrierCtx, releaseBarrier, bErr := s.BeginRebuildBarrier(timeoutCtx, "lexical-only")
 		if bErr != nil {
@@ -743,15 +764,16 @@ func (s *Store) RebuildLexicalOnly(ctx context.Context) error {
 		}
 
 		switchErr := func() error {
-			if e := lexSession.VerifyBarrierDelta(barrierCtx); e != nil {
-				return e
-			}
+
 			return contract.Commit(barrierCtx, func() error {
 				return s.write(barrierCtx, func(tx *sql.Tx) error {
 					if e := checkAccess(barrierCtx, tx); e != nil {
 						return e
 					}
-					return reconcileLexicalStatsTx(barrierCtx, tx)
+					if err := checkRebuildBasis(barrierCtx, tx, before, stamp.DeletionEpoch); err != nil {
+						return err
+					}
+					return writeLexicalTotals(barrierCtx, tx, docs, terms)
 				})
 			})
 		}()

@@ -64,10 +64,6 @@ func (d RebuildDeltaSummary) TotalItems() int {
 	return d.TotalUpserts + d.TotalRemovals
 }
 
-func (d RebuildDeltaSummary) WithinBarrierBudget() bool {
-	return !d.HasMore && d.TotalItems() <= 16 && d.ContentBytes <= 256*1024 && d.DependencyFanout <= 64
-}
-
 // BeginRebuild durably owns the candidate so an interrupted process cannot
 // leave an unreachable generation. The current generation remains active.
 func (s *Store) BeginRebuild(ctx context.Context, space string) (string, error) {
@@ -260,16 +256,31 @@ func (s *Store) AbandonRebuild(ctx context.Context, id string) error {
 	})
 }
 
-// InstallRebuildOrganization builds the complete candidate mapping before
-// dependency validation, including cycles. Each transaction owns one record.
-func (s *Store) InstallRebuildOrganization(ctx context.Context, v OrganizationVersion) error {
-	return s.UpsertRebuildOrganization(ctx, v)
+// RebuildSource identifies the publication that supplied this candidate and
+// the deletion barrier under which its material was opened.
+type RebuildSource struct {
+	generation    string
+	publication   int64
+	deletionEpoch uint64
+}
+
+func readRebuildSource(ctx context.Context, q queryer, generation, asset string) (RebuildSource, error) {
+	v := RebuildSource{generation: generation}
+	err := q.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL+`,coalesce((
+        SELECT o.pub_seq FROM organizations o JOIN generations g ON g.seq=o.gen_id
+        WHERE g.id=? AND o.asset=? AND o.state='active'),0)`, generation, asset).Scan(&v.deletionEpoch, &v.publication)
+	return v, err
+}
+
+func (s *Store) ObserveRebuildSource(ctx context.Context, generation, asset string) (v RebuildSource, err error) {
+	err = s.view(ctx, func(q queryer) error { var e error; v, e = readRebuildSource(ctx, q, generation, asset); return e })
+	return
 }
 
 // UpsertRebuildOrganization idempotently installs or supersedes an asset's
 // candidate organization inside a building generation (retiring any earlier
 // candidate organization for the same asset cleanly).
-func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVersion) error {
+func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVersion, observed RebuildSource) error {
 	orgID, err := parseIntID(v.ID)
 	if err != nil {
 		return sql.ErrNoRows
@@ -285,6 +296,13 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 	err = s.write(withSuppressMaintainWake(ctx), func(tx *sql.Tx) error {
 		if e := checkAccess(ctx, tx); e != nil {
 			return e
+		}
+		now, err := readRebuildSource(ctx, tx, observed.generation, v.Asset)
+		if err != nil {
+			return err
+		}
+		if now != observed {
+			return ErrSnapshotInterrupted
 		}
 		var genSeq int64
 		var genSpace string
@@ -407,7 +425,7 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		page, err := s.ScanSearchableAssets(ctx, cursor, 64*1024)
+		page, err := s.ScanRebuildAssets(ctx, cursor, 64*1024)
 		if err != nil {
 			return out, err
 		}
@@ -416,12 +434,12 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 			var fanout int
 			err := s.view(ctx, func(q queryer) error {
 				var candOrgID int64
-				var candSnapshot, candStatus, candWorkID string
+
 				var candRev uint64
 				var candSeq int64
-				cErr := q.QueryRowContext(ctx, `SELECT id,revision,snapshot,status,work_id,pub_seq
+				cErr := q.QueryRowContext(ctx, `SELECT id,revision,pub_seq
  FROM organizations
- WHERE gen_id=? AND asset=? AND state='active'`, candGenSeq, m.ID).Scan(&candOrgID, &candRev, &candSnapshot, &candStatus, &candWorkID, &candSeq)
+ WHERE gen_id=? AND asset=? AND state='active'`, candGenSeq, m.ID).Scan(&candOrgID, &candRev, &candSeq)
 				if errors.Is(cErr, sql.ErrNoRows) {
 					need = true
 				} else if cErr != nil {
@@ -431,15 +449,20 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 				}
 				if !need && oldGenSeq > 0 {
 					var oldOrgID int64
-					var oldSnapshot, oldStatus, oldWorkID string
+
 					var oldRev uint64
 					var oldSeq int64
-					oErr := q.QueryRowContext(ctx, `SELECT id,revision,snapshot,status,work_id,pub_seq
+					oErr := q.QueryRowContext(ctx, `SELECT id,revision,pub_seq
  FROM organizations
- WHERE gen_id=? AND asset=? AND state='active'`, oldGenSeq, m.ID).Scan(&oldOrgID, &oldRev, &oldSnapshot, &oldStatus, &oldWorkID, &oldSeq)
+ WHERE gen_id=? AND asset=? AND state='active'`, oldGenSeq, m.ID).Scan(&oldOrgID, &oldRev, &oldSeq)
 					if oErr == nil && oldRev == m.Revision {
 						oldValid, vErr := organizationInputsCurrentScope(ctx, q, oldOrgID, true)
-						if vErr == nil && oldValid && (oldSeq > candSeq || oldSnapshot != candSnapshot || oldStatus != candStatus || oldWorkID != candWorkID) {
+						if vErr != nil {
+							return vErr
+						}
+						// A rebuilt representation can legitimately become ready while its old
+						// source remains pending. Only a newer source publication needs replay.
+						if oldValid && oldSeq > candSeq {
 							need = true
 						}
 					} else if oErr != nil && !errors.Is(oErr, sql.ErrNoRows) {
@@ -526,7 +549,7 @@ func (s *Store) ScanRebuildDelta(ctx context.Context, oldGen, candGen string) (R
 func (s *Store) FinishRebuild(ctx context.Context, id string, before RetrievalStamp) error {
 	cursor := ""
 	for {
-		page, e := s.ScanSearchableAssets(ctx, cursor, 4096)
+		page, e := s.ScanRebuildAssets(ctx, cursor, 4096)
 		if e != nil {
 			return e
 		}
@@ -584,46 +607,34 @@ func (s *Store) FinishRebuild(ctx context.Context, id string, before RetrievalSt
 	})
 }
 
-// FinishRebuildCatchUp validates all live organizations recursively via
-// CurrentOrganization/organizationInputsCurrent under the Phase 3 rebuild
-// barrier and atomically switches derived_state to candGen while retiring
-// oldGen into derived_reclaim (single active generation).
-func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before RetrievalStamp, beforeDeletion uint64) error {
-	cursor := ""
-	for {
-		page, e := s.ScanSearchableAssets(ctx, cursor, 64*1024)
-		if e != nil {
-			return e
-		}
-		for _, m := range page.Items {
-			if _, e = s.CurrentOrganizationScope(ctx, candGen, m.ID, true); e != nil {
-				return fmt.Errorf("候选世代资产 %s 依赖校验未通过: %w", m.ID, e)
-			}
-		}
-		if page.Next == "" {
-			break
-		}
-		cursor = page.Next
+func checkRebuildBasis(ctx context.Context, tx *sql.Tx, before RetrievalStamp, beforeDeletion uint64) error {
+	var now RetrievalStamp
+	if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&now.Assets); e != nil {
+		return e
 	}
+	dsErr := tx.QueryRowContext(ctx, "SELECT generation,epoch FROM derived_state WHERE singleton=1").Scan(&now.Generation, &now.Derived)
+	if dsErr != nil && !errors.Is(dsErr, sql.ErrNoRows) {
+		return dsErr
+	}
+	var nowDeletion uint64
+	if e := tx.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&nowDeletion); e != nil {
+		return e
+	}
+	if now != before || nowDeletion != beforeDeletion {
+		return fmt.Errorf("%w: 切换栅栏期间资料、组织或遗忘状态已变化", ErrRebuildBusyRetryable)
+	}
+	return nil
+}
+
+// FinishRebuildCatchUp switches the online-verified candidate only if all source stamps still match.
+func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before RetrievalStamp, beforeDeletion uint64, lexicalDocs, lexicalTerms int64) error {
 	return contract.Commit(ctx, func() error {
 		return s.write(ctx, func(tx *sql.Tx) error {
 			if e := checkAccess(ctx, tx); e != nil {
 				return e
 			}
-			var now RetrievalStamp
-			if e := tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&now.Assets); e != nil {
+			if e := checkRebuildBasis(ctx, tx, before, beforeDeletion); e != nil {
 				return e
-			}
-			dsErr := tx.QueryRowContext(ctx, "SELECT generation,epoch FROM derived_state WHERE singleton=1").Scan(&now.Generation, &now.Derived)
-			if dsErr != nil && !errors.Is(dsErr, sql.ErrNoRows) {
-				return dsErr
-			}
-			var nowDeletion uint64
-			if e := tx.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&nowDeletion); e != nil {
-				return e
-			}
-			if now != before || nowDeletion != beforeDeletion {
-				return fmt.Errorf("%w: 切换栅栏期间资料、组织或遗忘状态已变化", ErrRebuildBusyRetryable)
 			}
 			var candGenSeq int64
 			var state string
@@ -632,20 +643,6 @@ func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before
 			}
 			if state != "building" {
 				return errors.New("候选世代不可发布")
-			}
-			var missingOrStale int
-			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM searchable_assets a LEFT JOIN organizations o ON o.gen_id=? AND o.asset=a.id AND o.state='active' WHERE o.id IS NULL OR o.revision<>a.revision`, candGenSeq).Scan(&missingOrStale); e != nil {
-				return e
-			}
-			if missingOrStale > 0 {
-				return fmt.Errorf("候选世代缺少或过期 %d 条可检索资产", missingOrStale)
-			}
-			var orphanCand int
-			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM organizations o LEFT JOIN searchable_assets a ON a.id=o.asset WHERE o.gen_id=? AND o.state='active' AND a.id IS NULL`, candGenSeq).Scan(&orphanCand); e != nil {
-				return e
-			}
-			if orphanCand > 0 {
-				return fmt.Errorf("候选世代残留 %d 条已擦除资产", orphanCand)
 			}
 			if before.Generation != "" {
 				if _, e := tx.ExecContext(ctx, "UPDATE generations SET state='retired' WHERE id=?", before.Generation); e != nil {
@@ -665,21 +662,11 @@ func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before
 			if _, e := tx.ExecContext(ctx, "UPDATE generations SET state='active' WHERE seq=?", candGenSeq); e != nil {
 				return e
 			}
-			if e := reconcileLexicalStatsTx(ctx, tx); e != nil {
+			if e := writeLexicalTotals(ctx, tx, lexicalDocs, lexicalTerms); e != nil {
 				return e
 			}
-			// Strictly JOIN live_assets so archived assets are NEVER queued into semantic_jobs (§4.3.2 #2).
-			if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO semantic_jobs(asset,revision,reason)
- SELECT o.asset,o.revision,'restored'
- FROM organizations o
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
- WHERE o.gen_id=? AND o.state='active' AND o.status='pending'`, candGenSeq); e != nil {
-				return e
-			}
-			// Reset budget counters on generation switch (§4.1.2 #1).
-			if _, e := tx.ExecContext(ctx, `UPDATE organization_execution SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0`); e != nil {
-				return e
-			}
+			// Candidate installation queues pending live assets. Claim and renewal bind
+			// to the active generation and reset old counters on the next claim.
 			if _, e := tx.ExecContext(ctx, "INSERT INTO store_compat(key,value) VALUES('derived_state_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", DerivedStatePopulated); e != nil {
 				return e
 			}

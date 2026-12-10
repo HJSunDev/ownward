@@ -3,94 +3,191 @@ package boundedstore
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
-// stripArchiveDerived strips all derived caches, transient queues, and non-asset
-// purge history from a private backup/restore SQLite copy while preserving:
-//   - Tier 1 (payloads / content_chunks): searchable_assets UNION (asset_originals JOIN searchable_assets)
-//   - Tier 2 (explicit_links / lexical_*): strictly searchable_assets.payload ONLY,
-//     recomputing lexical_stats from searchable_assets JOIN lexical_documents
-//   - Completed whole-asset purge tombstones: purge_operations(scope='asset' AND state='completed') + purge_targets
-func stripArchiveDerived(ctx context.Context, path string) error {
-	c, e := sql.Open("sqlite", path)
-	if e != nil {
-		return e
+func readOnlySQLiteURI(path string) string {
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
 	}
-	defer c.Close()
-	c.SetMaxOpenConns(1)
-	if _, e = c.ExecContext(ctx, "PRAGMA secure_delete=ON; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE; PRAGMA foreign_keys=OFF;"); e != nil {
-		return e
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+	return u.String()
+}
+
+// projectAuthority builds a fresh current-format candidate from explicitly selected
+// rows. A source schema is never installed or executed in the destination.
+func projectAuthority(ctx context.Context, source, dest string, budget *resourcebudget.Budget) (err error) {
+	if err := resourcebudget.CheckFree(dest, 64*uint64(resourcebudget.MiB)); err != nil {
+		return err
 	}
-	for _, name := range []string{
-		"vector_delta", "vector_members", "vector_filter_pages", "vector_blocks", "vectors",
-		"organization_heads", "organization_headers", "organization_chunks", "dependencies",
-		"organization_contexts", "graph_links", "graph_explicit", "graph_units", "graph_names",
-		"organizations", "derived_reclaim", "controlled_copies",
-		"invalidation_jobs", "derived_state", "generations", "organization_execution",
-		"scrub_payloads", "reclaim_jobs", "staging_owners", "reclaim_estimates", "rebuild_state",
-	} {
-		var exists bool
-		if err := c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", name).Scan(&exists); err == nil && exists {
-			if _, e = c.ExecContext(ctx, "DELETE FROM "+name); e != nil {
-				return e
+	fd, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err = fd.Close(); err != nil {
+		return err
+	}
+	src, err := sql.Open("sqlite", readOnlySQLiteURI(source))
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	var integrity string
+	if err = src.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&integrity); err != nil {
+		return err
+	}
+	if integrity != "ok" {
+		return errors.New("备份源数据库未通过完整性核验")
+	}
+	var ins DeploymentInspection
+	if err = inspectSQLiteOnce(ctx, readOnlySQLiteURI(source), &ins); err != nil {
+		return err
+	}
+	if !ins.StructureValid || !ins.HasControl || !ins.HasAccessHeader {
+		return fmt.Errorf("备份源权威结构无效：%s", ins.StructureIssue)
+	}
+	if ins.HasPendingPurge {
+		return errors.New("擦除未完成")
+	}
+	lexical := true
+	for _, spec := range sqliteFormat1Tables {
+		if strings.HasPrefix(spec.name, "lexical_") || spec.name == "postings" {
+			if e := checkTableContractQueryer(ctx, src, spec); e != nil {
+				var shape structureIssueError
+				if !errors.As(e, &shape) {
+					return e
+				}
+				lexical = false
 			}
 		}
 	}
-	for _, opt := range []string{"organization_publications", "organization_current"} {
-		var exists bool
-		if err := c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", opt).Scan(&exists); err == nil && exists {
-			if _, e = c.ExecContext(ctx, "DELETE FROM "+opt); e != nil {
+	// A declared older derived contract may also change lexical meaning with identical columns.
+	if old := ins.StoreCompat["derived_schema"]; old != "" && old != CurrentDerivedSchema {
+		lexical = false
+	}
+	db, err := sql.Open("sqlite", dest)
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	buildErr := func() error {
+		conn, e := db.Conn(ctx)
+		if e != nil {
+			return e
+		}
+		defer conn.Close()
+		if _, e = conn.ExecContext(ctx, "PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA foreign_keys=OFF; PRAGMA secure_delete=ON;"); e != nil {
+			return e
+		}
+		if _, e = conn.ExecContext(ctx, "ATTACH DATABASE ? AS origin", readOnlySQLiteURI(source)); e != nil {
+			return e
+		}
+		tx, e := conn.BeginTx(ctx, nil)
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback()
+		if _, e = tx.ExecContext(ctx, schema+originalsSchema+retrievalSchema+maintenanceSchema+organizationJobsSchema+compatSchema+deliveryLeaseSchema); e != nil {
+			return e
+		}
+		copyRows := func(name, where string) error {
+			for _, spec := range sqliteFormat1Tables {
+				if spec.name == name {
+					cols := strings.Join(spec.cols, ",")
+					_, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO main."+name+"("+cols+") SELECT "+cols+" FROM origin."+name+" AS s "+where)
+					return err
+				}
+			}
+			return fmt.Errorf("未知投影表 %s", name)
+		}
+		for _, r := range [][2]string{
+			{"store_meta", "WHERE key IN ('format','instance_id','write_seq','business_write_seq','deletion_epoch','asset_epoch','operation_generation')"},
+			{"store_compat", "WHERE key IN ('storage_format','asset_schema')"},
+			{"storage_migration", ""}, {"authority_header", ""}, {"access_header", ""}, {"source_epochs", ""},
+			{"purge_operations", "WHERE scope='asset' AND state='completed'"}, {"purge_targets", "WHERE operation IN (SELECT id FROM main.purge_operations)"},
+			{"assets", "WHERE lifecycle_state IN (0,1) AND NOT EXISTS(SELECT 1 FROM main.purge_targets t WHERE t.asset=s.id)"},
+			{"asset_originals", "WHERE asset IN (SELECT id FROM main.assets)"},
+			{"payloads", "WHERE id IN (SELECT payload FROM main.assets UNION SELECT payload FROM main.asset_originals)"},
+			{"content_chunks", "WHERE payload IN (SELECT id FROM main.payloads)"},
+			{"explicit_links", "WHERE payload IN (SELECT payload FROM main.assets)"}, {"operation_receipts", ""},
+		} {
+			if e := copyRows(r[0], r[1]); e != nil {
+				return fmt.Errorf("复制 %s 失败: %w", r[0], e)
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `UPDATE purge_operations SET error='';
+UPDATE operation_receipts AS r SET results=CAST(json_set(CAST(r.results AS TEXT),'$.state','completed','$.targets',
+ (SELECT json_group_array(json_set(t.value,'$.status','completed')) FROM json_each(CAST(r.results AS TEXT),'$.targets') t)) AS BLOB)
+WHERE kind='ownward_purge' AND EXISTS(SELECT 1 FROM origin.purge_operations o WHERE o.id=json_extract(CAST(r.results AS TEXT),'$.operation_id') AND o.scope IN ('history','span_redact') AND o.state='completed');
+DELETE FROM receipt_assets; DELETE FROM staging_owners;
+INSERT OR REPLACE INTO store_compat VALUES('derived_state_mode','empty');
+INSERT INTO semantic_jobs SELECT id,revision,'restored' FROM live_assets;`); e != nil {
+			return e
+		}
+		if lexical {
+			for _, name := range []string{"lexical_documents", "lexical_contexts", "lexical_payload_ids", "postings"} {
+				predicate := "WHERE payload IN (SELECT payload FROM main.assets)"
+				if name == "postings" {
+					predicate = "WHERE payload IN (SELECT id FROM main.lexical_payload_ids)"
+				}
+				if e := copyRows(name, predicate); e != nil {
+					return e
+				}
+			}
+			if _, e := tx.ExecContext(ctx, `INSERT OR REPLACE INTO lexical_stats SELECT 1,count(*),coalesce(sum(length),0) FROM lexical_documents`); e != nil {
 				return e
 			}
 		}
-	}
-	// Preserve ONLY completed whole-asset deletion tombstones (scope='asset' AND state='completed').
-	for _, stmt := range []string{
-		"DELETE FROM purge_targets WHERE operation NOT IN (SELECT id FROM purge_operations WHERE scope='asset' AND state='completed')",
-		"DELETE FROM purge_operations WHERE NOT (scope='asset' AND state='completed')",
-		"UPDATE purge_operations SET error=''",
-	} {
-		if _, e = c.ExecContext(ctx, stmt); e != nil {
+		rows, e := tx.QueryContext(ctx, "PRAGMA main.foreign_key_check")
+		if e != nil {
 			return e
 		}
-	}
-	const tier2SearchablePayloadsSQL = "SELECT payload FROM searchable_assets"
-	const tier1RetainedPayloadsSQL = "SELECT payload FROM searchable_assets UNION SELECT ao.payload FROM asset_originals ao JOIN searchable_assets sa ON sa.id=ao.asset"
-	for _, stmt := range []string{
-		"DELETE FROM asset_originals WHERE asset NOT IN (SELECT id FROM searchable_assets)",
-		"DELETE FROM postings WHERE payload NOT IN (SELECT id FROM lexical_payload_ids WHERE payload IN (" + tier2SearchablePayloadsSQL + "))",
-		"DELETE FROM lexical_payload_ids WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
-		"DELETE FROM lexical_documents WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
-		"DELETE FROM lexical_contexts WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
-		"DELETE FROM explicit_links WHERE payload NOT IN (" + tier2SearchablePayloadsSQL + ")",
-		"DELETE FROM content_chunks WHERE payload NOT IN (" + tier1RetainedPayloadsSQL + ")",
-		"DELETE FROM payloads WHERE id NOT IN (" + tier1RetainedPayloadsSQL + ")",
-	} {
-		if _, e = c.ExecContext(ctx, stmt); e != nil {
+		invalid := rows.Next()
+		e = errors.Join(rows.Err(), rows.Close())
+		if e != nil {
 			return e
 		}
+		if invalid {
+			return errors.New("权威投影包含悬空引用")
+		}
+		return tx.Commit()
+	}()
+	if err = errors.Join(buildErr, db.Close()); err != nil {
+		return err
 	}
-	var seqExists bool
-	if err := c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence')").Scan(&seqExists); err == nil && seqExists {
-		if _, e = c.ExecContext(ctx, "DELETE FROM sqlite_sequence WHERE name IN ('generations','organizations','vector_blocks')"); e != nil {
+	if !lexical {
+		store, e := Open(ctx, dest, Options{Budget: budget, paused: true, lease: borrowedLock{}})
+		if e != nil {
 			return e
 		}
+		err = errors.Join(store.RebuildLexicalOnly(WithRebuildAccess(ctx)), store.Close())
+		if err != nil {
+			return err
+		}
 	}
-	if _, e = c.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS store_compat(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
- INSERT INTO store_compat(key,value) VALUES('derived_state_mode','empty') ON CONFLICT(key) DO UPDATE SET value='empty';
- DELETE FROM store_compat WHERE key IN ('derived_schema','derived_layout','vector_capability');
- UPDATE store_meta SET value=0 WHERE key='pub_seq';`); e != nil {
-		return e
+	return nil
+}
+
+func stripArchiveDerived(ctx context.Context, path string, budget *resourcebudget.Budget) error {
+	next := path + ".project"
+	if _, err := os.Lstat(next); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("投影暂存位置已被占用")
 	}
-	if _, e = c.ExecContext(ctx, `DELETE FROM semantic_jobs; INSERT INTO semantic_jobs SELECT id,revision,'restored' FROM live_assets;`); e != nil {
-		return e
+	defer func() {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			_ = os.Remove(next + suffix)
+		}
+	}()
+	if err := projectAuthority(ctx, path, next, budget); err != nil {
+		return err
 	}
-	if _, e = c.ExecContext(ctx, `INSERT INTO lexical_stats(singleton, documents, terms)
- SELECT 1, count(*), coalesce(sum(d.length), 0)
- FROM searchable_assets a JOIN lexical_documents d ON d.payload=a.payload
- ON CONFLICT(singleton) DO UPDATE SET documents=excluded.documents, terms=excluded.terms`); e != nil {
-		return e
-	}
-	_, e = c.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-	return e
+	return replaceDurable(next, path)
 }

@@ -67,9 +67,6 @@ func (rt *frontierRuntime) Close() error {
 	if rt == nil {
 		return nil
 	}
-	if rt.product != nil {
-		rt.product.Close()
-	}
 	var err error
 	if rt.kernel != nil {
 		err = errors.Join(err, rt.kernel.Close())

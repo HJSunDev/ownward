@@ -62,10 +62,6 @@ func rebuildWriteOwnerOf(ctx context.Context) string {
 	return ""
 }
 
-func (s *Store) InRebuildBarrier(ctx context.Context) bool {
-	return rebuildWriteOwnerOf(ctx) != ""
-}
-
 const maxParallelOrdinaryWork = 4
 
 // BeginForeground orders whole workspaces before their memory reservations.

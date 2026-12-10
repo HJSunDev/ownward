@@ -92,21 +92,21 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				return err
 			}
 			seen := map[string]bool{}
-			position := 0
-			for _, outcome := range receipt.Results {
+			next := 0
+			results := append([]contract.MutationOutcome(nil), receipt.Results...)
+			for index, outcome := range results {
 				if outcome.Error != "" {
 					continue
 				}
-				if position >= len(values) || outcome.Asset.ID != values[position].Meta.ID || outcome.Asset.Revision != values[position].Meta.Revision {
+				if next >= len(values) {
 					return errors.New("回执与提交资产不一致")
 				}
-				position++
-			}
-			if position != len(values) {
-				return errors.New("回执缺失成功结果")
-			}
-			for _, v := range values {
+				v := values[next]
+				next++
 				m := v.Meta
+				if m.ID != outcome.Asset.ID || m.Revision != outcome.Asset.Revision {
+					return errors.New("回执与提交资产不一致")
+				}
 				if m.ID == "" || seen[m.ID] || m.Revision == 0 || m.CreatedAt.IsZero() || m.UpdatedAt.Before(m.CreatedAt) {
 					return errors.New("资产身份或时间无效")
 				}
@@ -160,6 +160,13 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 						return err
 					}
 					if invalid > 0 {
+						if receipt.Operation.Kind == "ownward_create_batch" {
+							results[index] = contract.MutationOutcome{Error: "明确关系的目标已不可用"}
+							if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch) VALUES(?,'rejected',?,?)`, v.Payload.ID, m.ID, curDelEpoch); err != nil {
+								return err
+							}
+							continue
+						}
 						return errors.New("明确关系的目标已不可用")
 					}
 					if _, err = tx.ExecContext(ctx, "UPDATE lexical_stats SET documents=documents+1 WHERE singleton=1"); err != nil {
@@ -248,6 +255,9 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					return err
 				}
 			}
+			if next != len(values) {
+				return errors.New("回执缺失成功结果")
+			}
 			if after != nil {
 				if err = after(tx); err != nil {
 					return err
@@ -256,7 +266,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 			if _, err = tx.ExecContext(ctx, "UPDATE store_meta SET value=value+1 WHERE key='asset_epoch'"); err != nil {
 				return err
 			}
-			encoded, err := json.Marshal(receipt.Results)
+			encoded, err := json.Marshal(results)
 			if err != nil {
 				return err
 			}
@@ -268,7 +278,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 func validOperation(op contract.OperationIdentity) error {
-	if op.ID == "" || op.System == "" || op.Principal == "" || op.Kind == "" || op.Digest == "" || op.Generation == 0 {
+	if op.ID == "" || strings.IndexByte(op.ID, 0) >= 0 || op.System == "" || op.Principal == "" || op.Kind == "" || op.Digest == "" || op.Generation == 0 {
 		return errors.New("操作身份不完整")
 	}
 	return nil
@@ -404,7 +414,7 @@ func (s *Store) ScanAssets(ctx context.Context, after string, pageBudget int) (c
 	return s.scanAssetsFromView(ctx, after, pageBudget, false)
 }
 
-func (s *Store) ScanSearchableAssets(ctx context.Context, after string, pageBudget int) (contract.AssetPage, error) {
+func (s *Store) ScanRebuildAssets(ctx context.Context, after string, pageBudget int) (contract.AssetPage, error) {
 	return s.scanAssetsFromView(ctx, after, pageBudget, true)
 }
 
@@ -428,18 +438,22 @@ func (s *Store) scanAssetsFromView(ctx context.Context, after string, pageBudget
 		return out, err
 	}
 	defer tx.Rollback()
-	var epoch uint64
-	if err = tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&epoch); err != nil {
-		return out, err
-	}
-	cursor := assetCursor{Epoch: epoch, Principal: contract.AuthenticationDigest(ctx)}
-	if after != "" {
-		if len(after) > 1400 {
-			return out, errors.New("列表游标无效")
+	// Rebuild has its own catch-up phase. Its durable key is the last asset ID.
+	cursor := assetCursor{Last: after}
+	if !includeArchived {
+		var epoch uint64
+		if err = tx.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='asset_epoch'").Scan(&epoch); err != nil {
+			return out, err
 		}
-		encoded, e := base64.RawURLEncoding.DecodeString(after)
-		if e != nil || len(encoded) > 1024 || json.Unmarshal(encoded, &cursor) != nil || cursor.Epoch != epoch || cursor.Principal != contract.AuthenticationDigest(ctx) {
-			return out, errors.New("列表游标已失效，请重新读取")
+		cursor = assetCursor{Epoch: epoch, Principal: contract.AuthenticationDigest(ctx)}
+		if after != "" {
+			if len(after) > 1400 {
+				return out, errors.New("列表游标无效")
+			}
+			encoded, e := base64.RawURLEncoding.DecodeString(after)
+			if e != nil || len(encoded) > 1024 || json.Unmarshal(encoded, &cursor) != nil || cursor.Epoch != epoch || cursor.Principal != contract.AuthenticationDigest(ctx) {
+				return out, errors.New("列表游标已失效，请重新读取")
+			}
 		}
 	}
 	viewName := "live_assets"
@@ -463,8 +477,11 @@ func (s *Store) scanAssetsFromView(ctx context.Context, after string, pageBudget
 				return out, errors.New("单项元数据超过页面预算")
 			}
 			cursor.Last = out.Items[len(out.Items)-1].ID
-			encoded, _ := json.Marshal(cursor)
-			out.Next = base64.RawURLEncoding.EncodeToString(encoded)
+			out.Next = cursor.Last
+			if !includeArchived {
+				encoded, _ := json.Marshal(cursor)
+				out.Next = base64.RawURLEncoding.EncodeToString(encoded)
+			}
 			break
 		}
 		out.Items = append(out.Items, m)
@@ -615,6 +632,33 @@ func (s *Store) openPart(ctx context.Context, id string, revision uint64, part i
 		expectedDigest:  digest,
 		hasher:          h,
 	}, nil
+}
+
+// OpenContentForUpdate verifies the immutable payload on each short read. Writers
+// can stage its replacement without holding a read transaction across WAL checkpoints.
+func (s *Store) OpenContentForUpdate(ctx context.Context, id string, revision uint64, includeArchived bool) (io.ReadCloser, error) {
+	return s.openSelectedPart(ctx, id, revision, "", 0, includeArchived)
+}
+
+func (s *Store) openSelectedPart(ctx context.Context, id string, revision uint64, pinned string, part int, includeArchived bool) (io.ReadCloser, error) {
+	view := "live_assets"
+	if includeArchived {
+		view = "searchable_assets"
+	}
+	var digest string
+	var size int64
+	resolve := func(q queryer) (string, error) {
+		var payload string
+		err := q.QueryRowContext(ctx, "SELECT a.payload,CASE WHEN ?=0 THEN p.content_bytes ELSE p.details_bytes END,CASE WHEN ?=0 THEN p.digest ELSE '' END FROM "+view+" a JOIN payloads p ON a.payload=p.id WHERE a.id=? AND a.revision=?", part, part, id, revision).Scan(&payload, &size, &digest)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && pinned != "" && pinned != payload) {
+			return "", ErrNotFound
+		}
+		return payload, err
+	}
+	if err := s.view(ctx, func(q queryer) error { var e error; pinned, e = resolve(q); return e }); err != nil {
+		return nil, err
+	}
+	return s.openOriginalPart(ctx, part, size, digest, resolve)
 }
 
 func (s *Store) OpenContent(ctx context.Context, id string, revision uint64) (io.ReadCloser, error) {

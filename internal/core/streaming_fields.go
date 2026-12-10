@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"strings"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -21,11 +20,7 @@ func writeJSON(w io.Writer, value any) error {
 	_, err = w.Write(b)
 	return err
 }
-func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamjson.Node, id string, content contract.ContentSource, selfAlias bool, carriedTargets ...map[string]bool) (*streamjson.Document, *streamjson.Document, error) {
-	var exemptTargets map[string]bool
-	if len(carriedTargets) > 0 {
-		exemptTargets = carriedTargets[0]
-	}
+func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamjson.Node, id string, content contract.ContentSource, selfAlias bool) (*streamjson.Document, *streamjson.Document, error) {
 	set, err := s.Store.NewWorkSet(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -143,51 +138,18 @@ func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamj
 						if err != nil {
 							return err
 						}
-						typ, ok, err := item.Field("type")
-						if err != nil || !ok {
-							return errors.New("关系缺少类型")
-						}
-						trimmed, err := typ.Trimmed(ctx)
-						if err != nil || trimmed.Length == 0 {
-							return errors.New("关系类型不能为空")
-						}
-						target, err := fieldString(item, "target_id", 256)
+						link, selector, err := boundedstore.ParseExplicitLink(ctx, item, id, selfAlias, ordinal)
 						if err != nil {
 							return err
 						}
-						if selfAlias && target == "$self" {
-							target = id
-						}
-						if strings.TrimSpace(target) == "" {
-							return errors.New("关系目标不能为空")
-						}
-						kind, _ := typ.String(128)
-						kind = strings.TrimSpace(kind)
-						selector, selected, err := item.Field("selector")
-						if err != nil {
-							return err
-						}
-						selected = selected && selector.Kind != 'n'
-						if target == id && (kind != "qualifies" || !selected) {
-							return errors.New("信息不能显式关联自身")
-						}
-						if target != id && !exemptTargets[target] {
-							if _, err = s.Store.ReadAssetMeta(ctx, target, 0); err != nil {
-								return errors.New("明确关系的目标信息不存在")
-							}
-						}
-						link := boundedstore.ExplicitLink{Ordinal: ordinal, Target: target, Type: kind, Qualifies: kind == "qualifies"}
+						selected := selector.Kind != 0
 						if selected {
-							if kind != "qualifies" {
+							if !link.Qualifies {
 								return errors.New("原文定位仅用于明确说明")
 							}
-							exact, ok, err := selector.Field("exact")
-							if err != nil || !ok {
-								return errors.New("说明定位缺少原文")
-							}
-							trim, err := exact.Trimmed(ctx)
-							if err != nil || trim.Length == 0 {
-								return errors.New("说明定位的原文不能为空")
+							exact, _, err := selector.Field("exact")
+							if err != nil {
+								return err
 							}
 							var prefix, suffix contract.ContentSource = boundedstore.StringSource(""), boundedstore.StringSource("")
 							if p, ok, e := selector.Field("prefix"); e != nil {
@@ -213,13 +175,13 @@ func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamj
 						if _, err = io.WriteString(w, `{"type":`); err != nil {
 							return err
 						}
-						if err = typ.Canonical(ctx, w); err != nil {
+						if err = writeJSON(w, link.Type); err != nil {
 							return err
 						}
 						if _, err = io.WriteString(w, `,"target_id":`); err != nil {
 							return err
 						}
-						if err = writeJSON(w, target); err != nil {
+						if err = writeJSON(w, link.Target); err != nil {
 							return err
 						}
 						if selected {

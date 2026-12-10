@@ -487,6 +487,82 @@ func (x *reassembledOrgReader) Close() error {
 	return nil
 }
 
+func readOrganizationHeader(ctx context.Context, q queryer, orgID int64, snapshotOverride string) (derived.Record, bool, error) {
+	var blob []byte
+	var asset, snapshot, status, genSpace string
+	var revision, sourceEpoch uint64
+	err := q.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.source_epoch,o.snapshot,o.status,g.space
+ FROM organization_headers h
+ JOIN organizations o ON o.id=h.organization
+ JOIN generations g ON g.seq=o.gen_id
+ WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &sourceEpoch, &snapshot, &status, &genSpace)
+	if err != nil {
+		return derived.Record{}, false, err
+	}
+	ch, err := decodeCompactHeaderBlob(blob)
+	if err != nil {
+		return derived.Record{}, false, err
+	}
+	if snapshotOverride != "" {
+		snapshot = snapshotOverride
+	}
+	rec := reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace)
+	rec.SourceEpoch = sourceEpoch
+	if ref := rec.SemanticWorkReference; ref != nil {
+		ref.SourceEpoch = sourceEpoch
+	}
+	// Candidate metadata describes the original selection. Its effective epochs come from
+	// the dependency rows that authorize this organization, including history-only carry-forward.
+	if len(rec.InputAssets) > 0 || (rec.SemanticWorkReference != nil && len(rec.SemanticWorkReference.Candidates) > 0) {
+		type key struct {
+			id       string
+			revision uint64
+			snapshot string
+		}
+		epochs := map[key]uint64{}
+		rows, err := q.QueryContext(ctx, "SELECT asset,revision,snapshot,source_epoch FROM dependencies WHERE organization=?", orgID)
+		if err != nil {
+			return derived.Record{}, false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k key
+			var epoch uint64
+			if err := rows.Scan(&k.id, &k.revision, &k.snapshot, &epoch); err != nil {
+				return derived.Record{}, false, err
+			}
+			epochs[k] = epoch
+		}
+		if err := rows.Err(); err != nil {
+			return derived.Record{}, false, err
+		}
+		hydrate := func(refs []semantics.CandidateReference) error {
+			for i := range refs {
+				r := &refs[i]
+				if r.ID == asset {
+					r.SourceEpoch = sourceEpoch
+					continue
+				}
+				e, ok := epochs[key{r.ID, r.Revision, r.OrganizationSnapshot}]
+				if !ok {
+					return errors.New("组织引用缺少依赖记录")
+				}
+				r.SourceEpoch = e
+			}
+			return nil
+		}
+		if err := hydrate(rec.InputAssets); err != nil {
+			return derived.Record{}, false, err
+		}
+		if ref := rec.SemanticWorkReference; ref != nil {
+			if err := hydrate(ref.Candidates); err != nil {
+				return derived.Record{}, false, err
+			}
+		}
+	}
+	return rec, ch.HasOrg, nil
+}
+
 func (s *Store) openReassembledOrganization(ctx context.Context, version OrganizationVersion) (io.ReadCloser, error) {
 	orgID, err := parseIntID(version.ID)
 	if err != nil {
@@ -496,31 +572,17 @@ func (s *Store) openReassembledOrganization(ctx context.Context, version Organiz
 	if err != nil {
 		return nil, err
 	}
-	var blob []byte
-	var asset, snapshot, status, genSpace string
-	var revision, sourceEpoch uint64
-	err = c.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.source_epoch,o.snapshot,o.status,g.space
- FROM organization_headers h
- JOIN organizations o ON o.id=h.organization
- JOIN generations g ON g.seq=o.gen_id
- WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &sourceEpoch, &snapshot, &status, &genSpace)
+	rec, hasOrg, err := readOrganizationHeader(ctx, c, orgID, version.Snapshot)
 	if err != nil {
 		done()
 		return nil, err
 	}
-	ch, err := decodeCompactHeaderBlob(blob)
-	if err != nil {
-		done()
-		return nil, err
-	}
-	rec := reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace)
-	rec.SourceEpoch = sourceEpoch
 	prefix, err := buildOrganizationPrefixJSON(rec)
 	if err != nil {
 		done()
 		return nil, err
 	}
-	if !ch.HasOrg {
+	if !hasOrg {
 		done()
 		full := append(prefix, "null}}"...)
 		return io.NopCloser(bytes.NewReader(full)), nil

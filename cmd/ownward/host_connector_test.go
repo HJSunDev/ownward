@@ -109,7 +109,6 @@ func newHostFixture(t *testing.T) hostFixture {
 	c := informationcontrol.New(a)
 	p := informationcontrol.NewProduct(kernel, c)
 	t.Cleanup(func() {
-		p.Close()
 		_ = kernel.Close()
 		_ = store.Close()
 	})
@@ -526,7 +525,6 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 	c := informationcontrol.New(a)
 	p := informationcontrol.NewProduct(kernel, c)
 	t.Cleanup(func() {
-		p.Close()
 		_ = kernel.Close()
 		_ = store.Close()
 	})
@@ -755,10 +753,11 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	}
 	sid := shutdownTarget.Result.Information.ID
 
-	lease, err := f.store.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
-		Action:         contract.DeliveryLeaseAcquire,
-		TargetAssetIDs: []string{sid},
-	}, nil)
+	epoch, err := f.store.SourceEpoch(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := f.store.AcquireDelivery(ctx, boundedstore.DeliveryBasis{Epochs: map[string]uint64{sid: epoch}})
 	if err != nil || !lease.OK {
 		t.Fatalf("acquire delivery lease: %+v %v", lease, err)
 	}
@@ -1108,5 +1107,44 @@ func TestHostB1R5PreserveAndReextractLongContextSelectorAcrossStandardMCP(t *tes
 	}
 	if len(read2.Relations) != 1 || read2.Relations[0].Selector == nil || !strings.Contains(read2.Relations[0].Selector.Prefix, "A[P]") {
 		t.Fatalf("expected exponential re-extraction of >400-rune prefix containing A[P], got %+v", read2.Relations)
+	}
+}
+
+func TestMetadataUpdateAfterBlankRedaction(t *testing.T) {
+	for _, tc := range []struct{ name, body, exact, want string }{
+		{"empty", "sample-full", "sample-full", ""},
+		{"whitespace", " \tX\n", "X", " \t\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHostFixture(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			created, err := f.product.Create(ctx, contract.CreateInput{Content: tc.body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			erased, err := f.product.Purge(ctx, contract.PurgeRequest{Action: "execute", Scope: "span_redact", Targets: []contract.PurgeTarget{{ID: created.Information.ID, ExpectedRevision: 1, Spans: []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: tc.exact}}}}}})
+			if err != nil || len(erased.Targets) != 1 || erased.Targets[0].Revision != 2 {
+				t.Fatalf("blank redaction not accepted: %+v %v", erased, err)
+			}
+			before, err := f.product.Read(ctx, created.Information.ID)
+			if err != nil || before.Content != tc.want {
+				t.Fatalf("blank fixture mismatch: %q %v", before.Content, err)
+			}
+			contexts := []domain.Context{{Key: "project", Value: "sample-item-01"}}
+			updated, err := f.product.Update(ctx, contract.UpdateInput{ID: created.Information.ID, ExpectedRevision: 2, Contexts: &contexts})
+			if err != nil {
+				t.Errorf("metadata-only update rejected an already accepted blank body: %v", err)
+			} else if updated.Information.Revision != 3 || updated.Information.Content != tc.want {
+				t.Errorf("metadata update changed body/revision: %+v", updated)
+			}
+			newBody := tc.want
+			if _, err := f.product.Update(ctx, contract.UpdateInput{ID: created.Information.ID, ExpectedRevision: 3, Content: &newBody}); err == nil {
+				t.Error("explicit blank replacement accepted")
+			}
+			if _, err := f.product.Create(ctx, contract.CreateInput{Content: tc.want}); err == nil {
+				t.Error("ordinary empty creation accepted")
+			}
+		})
 	}
 }

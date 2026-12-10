@@ -117,6 +117,13 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 					return nil
 				}
 			}
+			if lexSession != nil {
+				closeErr := lexSession.Close()
+				lexSession = nil
+				if closeErr != nil {
+					return errors.Join(sErr, closeErr)
+				}
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -175,7 +182,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 					return err
 				}
 			}
-			page, err := s.Store.ScanSearchableAssets(ctx, cursor, 64*1024)
+			page, err := s.Store.ScanRebuildAssets(ctx, cursor, 64*1024)
 			if err != nil {
 				if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil {
 					continue
@@ -230,6 +237,9 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 		if err := ensureLexSession(); err != nil {
 			return err
 		}
+		var before boundedstore.RetrievalStamp
+		var deletionEpoch uint64
+		var lexicalDocs, lexicalTerms int64
 		prevTotal := -1
 		stagnant := 0
 		converged := false
@@ -241,6 +251,15 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			if err := s.Store.CheckRuntimeDiskFloor(); err != nil {
 				return err
 			}
+			before, err = s.Store.RetrievalStamp(ctx)
+			if err != nil {
+				return err
+			}
+			observed, err := s.Store.StoreStamp(ctx)
+			if err != nil {
+				return err
+			}
+			deletionEpoch = observed.DeletionEpoch
 			delta, err := s.Store.ScanRebuildDelta(ctx, reuseOldGen, candGen)
 			if err != nil {
 				if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil {
@@ -249,7 +268,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 				}
 				return err
 			}
-			lexRem, err := lexSession.CatchUpOnline(ctx, 16)
+			lexRem, err := lexSession.CatchUpOnline(ctx)
 			if err != nil {
 				if (lexSession.WasEvicted() && errors.Is(err, boundedstore.ErrRebuildBusyRetryable)) || (errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil) {
 					evictedDuringCatchUp = true
@@ -257,7 +276,13 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 				}
 				return err
 			}
-			if delta.WithinBarrierBudget() && lexRem <= 16 {
+			if delta.TotalItems() == 0 && lexRem == 0 {
+				// Verification and corpus totals are computed online. The short switch
+				// accepts this evidence only for the exact asset, derived and purge epochs.
+				lexicalDocs, lexicalTerms, err = s.Store.LexicalRebuildTotals(ctx)
+				if err != nil {
+					return err
+				}
 				converged = true
 				break
 			}
@@ -329,7 +354,7 @@ func (s *StreamingAssets) rebuildStreaming(ctx context.Context) error {
 			return fmt.Errorf("%w: barrier acquire: %v", boundedstore.ErrRebuildBusyRetryable, err)
 		}
 
-		switchErr := s.executeRebuildBarrierSwitch(barrierCtx, lexSession, reuseOldGen, candGen)
+		switchErr := s.Store.FinishRebuildCatchUp(barrierCtx, candGen, before, deletionEpoch, lexicalDocs, lexicalTerms)
 		releaseBarrier()
 		cancelTimeout()
 
@@ -381,42 +406,10 @@ func (s *StreamingAssets) applyRebuildDelta(ctx context.Context, oldGen, candGen
 	return nil
 }
 
-func (s *StreamingAssets) executeRebuildBarrierSwitch(barrierCtx context.Context, lexSession *boundedstore.LexicalRebuildSession, oldGen, candGen string) error {
-	delta, err := s.Store.ScanRebuildDelta(barrierCtx, oldGen, candGen)
-	if err != nil {
-		return err
-	}
-	if !delta.WithinBarrierBudget() {
-		return boundedstore.ErrRebuildBusyRetryable
-	}
-	if err := s.applyRebuildDelta(barrierCtx, oldGen, candGen, delta); err != nil {
-		return err
-	}
-	if err := lexSession.VerifyBarrierDelta(barrierCtx); err != nil {
-		return err
-	}
-	beforeStamp, err := s.Store.RetrievalStamp(barrierCtx)
-	if err != nil {
-		return err
-	}
-	storeStamp, err := s.Store.StoreStamp(barrierCtx)
-	if err != nil {
-		return err
-	}
-	return s.Store.FinishRebuildCatchUp(barrierCtx, candGen, beforeStamp, storeStamp.DeletionEpoch)
-}
-
 func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next string, m contract.AssetMeta) error {
 	s.deliveryMu.RLock()
 	defer s.deliveryMu.RUnlock()
-	inBarrier := s.Store.InRebuildBarrier(ctx)
-	var release func()
-	var e error
-	if inBarrier {
-		release, e = s.Budget.Acquire(ctx, rebuildAssetWorkspaceSize, false)
-	} else {
-		release, e = s.Budget.AcquireBackground(ctx, rebuildAssetWorkspaceSize)
-	}
+	release, e := s.Budget.AcquireBackground(ctx, rebuildAssetWorkspaceSize)
 	if e != nil {
 		return e
 	}
@@ -424,6 +417,10 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 	work, _ := resourcebudget.New(rebuildAssetWorkspaceSize, 0)
 	ctx = resourcebudget.WithContext(ctx, work)
 
+	source, err := s.Store.ObserveRebuildSource(ctx, old, m.ID)
+	if err != nil {
+		return err
+	}
 	targetSpace := s.Embedder.Space().ID
 	r := derived.Record{AssetID: m.ID, AssetRevision: m.Revision, GeneratedAt: time.Now().UTC(), Provider: s.Embedder.Name(), Status: "pending", InputsKnown: true}
 	var doc *streamjson.Document
@@ -480,10 +477,7 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 				rawShort = string(data)
 			}
 		}
-		embedCap := s.Embedder
-		if !inBarrier {
-			embedCap = backgroundEmbedderAdapter{VectorCapability: s.Embedder, owner: s}
-		}
+		embedCap := backgroundEmbedderAdapter{VectorCapability: s.Embedder, owner: s}
 		vec, ok, e := EmbedCanonicalRepresentation(ctx, embedCap, r.HasSemanticResult(), r.Analysis, rawShort, m.ContentBytes)
 		if e != nil {
 			return e
@@ -541,5 +535,8 @@ func (s *StreamingAssets) rebuildStreamingAsset(ctx context.Context, old, next s
 	if e != nil {
 		return e
 	}
-	return s.Store.UpsertRebuildOrganization(ctx, stagedOrg)
+	if err := s.Store.UpsertRebuildOrganization(ctx, stagedOrg, source); err != nil {
+		return errors.Join(err, s.Store.AbandonStagedOrganization(ctx, stagedOrg))
+	}
+	return nil
 }

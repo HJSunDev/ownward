@@ -369,7 +369,7 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 		t.Fatal(err)
 	}
 	candV := stageSimpleVecOnly(t, s, ctx, rbState.Generation, "space-2", "asset-secret", 1, deterministicTestVec(19))
-	if err := s.UpsertRebuildOrganization(ctx, candV); err != nil {
+	if err := s.UpsertRebuildOrganization(ctx, candV, rebuildSourceForTest(t, s, candV.Asset)); err != nil {
 		t.Fatal(err)
 	}
 

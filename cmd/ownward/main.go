@@ -193,6 +193,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	if command == "backup" || command == "rebuild" {
+		mode := "run"
+		if command == "rebuild" {
+			if rebuildStatus != nil && *rebuildStatus {
+				mode = "status"
+			}
+			if rebuildCancel != nil && *rebuildCancel {
+				mode = "cancel"
+			}
+		}
+		dest := ""
+		if command == "backup" {
+			var err error
+			dest, err = filepath.Abs(*output)
+			if err != nil {
+				return err
+			}
+		}
+		handled, result, err := assembly.OfflineMaintenance(ctx, loaded.DataDir, vectorBundleDir, command, mode, dest)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return writeJSON(stdout, result)
+		}
+	}
 	runtime, err := assembly.Open(assembly.Request{
 		DataDir:             loaded.DataDir,
 		AllowDerivedRebuild: command == "rebuild" || command == "backup",
@@ -221,6 +247,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if resolvedBearer == "" {
 			resolvedBearer = strings.TrimSpace(os.Getenv(sharedMCPTokenEnvironment))
 		}
+		if resolvedBearer == "" {
+			resolvedBearer, err = randomHexToken32()
+			if err != nil {
+				return err
+			}
+		}
 		resolvedControl := strings.TrimSpace(os.Getenv(sharedMCPControlTokenEnvironment))
 		if resolvedControl == "" {
 			resolvedControl, err = randomHexToken32()
@@ -229,7 +261,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		serviceDescPath := strings.TrimSpace(os.Getenv(sharedMCPDescriptorEnvironment))
-		if serviceDescPath == "" && resolvedBearer != "" {
+		if serviceDescPath == "" {
 			serviceDescPath = filepath.Join(loaded.DataDir, "runtime", "mcp-service.json")
 		}
 		controlDescPath := strings.TrimSpace(os.Getenv(sharedMCPControlDescriptorEnvironment))
@@ -375,13 +407,14 @@ func runStopCLI(ctx context.Context, dataDir string, stdout io.Writer) error {
 		return err
 	}
 	waitDaemonProcessDeadWithTimeout(ctx, ctrl.PID, 10*time.Second)
-	if checkProcessLiveness(ctrl.PID) == processLivenessDead {
-		if cur, rErr := readSharedMCPControlDescriptor(ctrlPath); rErr == nil && cur.PID == ctrl.PID {
-			_ = os.Remove(ctrlPath)
-		}
-		if svcDesc, sErr := readSharedMCPDescriptor(svcPath); sErr == nil && svcDesc.PID == ctrl.PID {
-			_ = os.Remove(svcPath)
-		}
+	if checkProcessLiveness(ctrl.PID) != processLivenessDead {
+		return errors.New("停服请求已受理，但尚未确认服务进程退出")
+	}
+	if cur, rErr := readSharedMCPControlDescriptor(ctrlPath); rErr == nil && cur.PID == ctrl.PID {
+		_ = os.Remove(ctrlPath)
+	}
+	if svcDesc, sErr := readSharedMCPDescriptor(svcPath); sErr == nil && svcDesc.PID == ctrl.PID {
+		_ = os.Remove(svcPath)
 	}
 	return writeJSON(stdout, map[string]any{"stopped": true, "pid": ctrl.PID})
 }
@@ -797,10 +830,10 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 		}
 	})
 
-	serviceAuthed := http.Handler(muxHandler)
-	if strings.TrimSpace(token) != "" {
-		serviceAuthed = bearerTokenHandler(serviceAuthed, strings.TrimSpace(token))
+	if strings.TrimSpace(token) == "" {
+		return errors.New("共享服务缺少常规访问凭据")
 	}
+	serviceAuthed := bearerTokenHandler(muxHandler, strings.TrimSpace(token))
 
 	expectedControl := []byte(resolvedCtrlToken)
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -874,6 +907,9 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 	}
 	result := make(chan error, 1)
 	go func() { result <- httpServer.Serve(listener) }()
+	if ready, ok := server.(interface{ DeliveryEndpointReady() }); ok {
+		ready.DeliveryEndpointReady()
+	}
 	select {
 	case <-ctx.Done():
 	case <-shutdownRequested:

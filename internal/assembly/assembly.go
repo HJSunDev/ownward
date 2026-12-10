@@ -125,9 +125,6 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	r.closeOnce.Do(func() {
-		if r.product != nil {
-			r.product.Close()
-		}
 		if r.streaming != nil {
 			r.closeErr = errors.Join(r.closeErr, r.streaming.Close())
 		}

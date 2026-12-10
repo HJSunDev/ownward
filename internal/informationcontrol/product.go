@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
@@ -15,16 +12,8 @@ import (
 
 // Product is the shared single-system authorization and purge-cleanup boundary.
 type Product struct {
-	kernel         contract.ProductCapability
-	control        *Control
-	workMu         sync.Mutex
-	wake           chan struct{}
-	stop           chan struct{}
-	done           chan struct{}
-	closeOnce      sync.Once
-	cleanupMu      sync.RWMutex
-	relatedCleanup func() error
-	cleanupPaused  atomic.Bool
+	kernel  contract.ProductCapability
+	control *Control
 }
 
 var _ contract.ProductCapability = (*Product)(nil)
@@ -32,25 +21,7 @@ var _ contract.SearchPageCapability = (*Product)(nil)
 var _ contract.LifecycleControl = (*Product)(nil)
 
 func NewProduct(kernel contract.ProductCapability, control *Control) *Product {
-	p := &Product{kernel: kernel, control: control, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
-	go p.cleanLoop()
-	p.signal()
-	return p
-}
-
-func NewProductPaused(kernel contract.ProductCapability, control *Control) *Product {
-	p := &Product{kernel: kernel, control: control, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
-	p.cleanupPaused.Store(true)
-	go p.cleanLoop()
-	return p
-}
-
-func (p *Product) ResumeCleanup() {
-	if p == nil {
-		return
-	}
-	p.cleanupPaused.Store(false)
-	p.signal()
+	return &Product{kernel: kernel, control: control}
 }
 
 func authorized[T any](ctx context.Context, c *Control, permission contract.Permission, run func(context.Context) (T, error)) (T, error) {
@@ -67,23 +38,6 @@ func authorized[T any](ctx context.Context, c *Control, permission contract.Perm
 }
 
 func (p *Product) Rules(ctx context.Context) string { return p.kernel.Rules(ctx) }
-
-func (p *Product) SetRelatedCleanup(clean func() error) {
-	p.cleanupMu.Lock()
-	p.relatedCleanup = clean
-	p.cleanupMu.Unlock()
-	p.signal()
-}
-
-func (p *Product) cleanRelated() error {
-	p.cleanupMu.RLock()
-	fn := p.relatedCleanup
-	p.cleanupMu.RUnlock()
-	if fn != nil {
-		return fn()
-	}
-	return nil
-}
 
 func (p *Product) Create(ctx context.Context, input contract.CreateInput) (contract.MutationResult, error) {
 	return authorized(ctx, p.control, contract.MaintainPermission, func(bound context.Context) (contract.MutationResult, error) {
@@ -213,21 +167,10 @@ func (p *Product) ManagementAuthorization(ctx context.Context) (func() error, er
 	return finish, e
 }
 
-type purgeCleanupBackend interface {
-	CleanPurge() error
-}
-
 func (p *Product) Curate(ctx context.Context, req contract.CurateRequest) (contract.CurateResult, error) {
-	res, err := authorized(ctx, p.control, contract.MaintainPermission, func(bound context.Context) (contract.CurateResult, error) {
+	return authorized(ctx, p.control, contract.MaintainPermission, func(bound context.Context) (contract.CurateResult, error) {
 		return p.kernel.Curate(bound, req)
 	})
-	if err == nil {
-		act := strings.TrimSpace(req.Action)
-		if act == contract.CurateActionRemove || act == contract.CurateActionRestore {
-			p.signal()
-		}
-	}
-	return res, err
 }
 
 func (p *Product) Purge(ctx context.Context, req contract.PurgeRequest) (contract.PurgeReceipt, error) {
@@ -240,54 +183,6 @@ func (p *Product) Purge(ctx context.Context, req contract.PurgeRequest) (contrac
 	})
 	if err == nil && perm == contract.MaintainPermission {
 		p.control.NotifyChanged()
-		p.signal()
 	}
 	return rec, err
 }
-
-func (p *Product) signal() {
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (p *Product) cleanLoop() {
-	defer close(p.done)
-	delay := 250 * time.Millisecond
-	for {
-		select {
-		case <-p.stop:
-			return
-		case <-p.wake:
-		}
-		if p.cleanupPaused.Load() {
-			continue
-		}
-		p.workMu.Lock()
-		backend, ok := p.kernel.(purgeCleanupBackend)
-		var err error
-		if ok {
-			err = backend.CleanPurge()
-		}
-		if err == nil {
-			err = p.cleanRelated()
-		}
-		p.workMu.Unlock()
-		if err != nil {
-			timer := time.NewTimer(delay)
-			select {
-			case <-p.stop:
-				timer.Stop()
-				return
-			case <-timer.C:
-				p.signal()
-			}
-			delay = min(delay*2, 5*time.Second)
-		} else {
-			delay = 250 * time.Millisecond
-		}
-	}
-}
-
-func (p *Product) Close() { p.closeOnce.Do(func() { close(p.stop); <-p.done }) }

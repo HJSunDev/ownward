@@ -158,6 +158,7 @@ type GenerationInspect struct {
 }
 
 type DeploymentInspection struct {
+	DerivedShapeIssue      string                         `json:"derived_shape_issue,omitempty"`
 	Root                   string                         `json:"root"`
 	Kind                   DeploymentKind                 `json:"kind"`
 	StoreID                string                         `json:"store_id,omitempty"`
@@ -562,7 +563,7 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		return nil
 	}
 
-	if shapeErr := verifySQLiteShape(ctx, q); shapeErr != nil {
+	if shapeErr := verifySQLiteDomain(ctx, q, true); shapeErr != nil {
 		var si structureIssueError
 		if errors.As(shapeErr, &si) {
 			out.StructureIssue = si.msg
@@ -651,6 +652,21 @@ func populateInspectionFromQueryer(ctx context.Context, q queryer, out *Deployme
 		}
 	}
 
+	if e := verifySQLiteShape(ctx, q); e != nil {
+		var si structureIssueError
+		if !errors.As(e, &si) {
+			return e
+		}
+		out.DerivedShapeIssue = si.msg
+		out.DerivedStateMode = out.StoreCompat["derived_state_mode"]
+		if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM purge_operations WHERE state='cleaning')").Scan(&out.HasPendingPurge); e != nil {
+			return e
+		}
+		var err error
+		out.Stamp, err = readStoreStampWithTables(ctx, q, map[string]bool{"access_header": true})
+		out.StructureValid = err == nil
+		return err
+	}
 	if tables["rebuild_state"] {
 		var rebuildGen string
 		err := q.QueryRowContext(ctx, "SELECT generation FROM rebuild_state WHERE singleton=1").Scan(&rebuildGen)
@@ -976,25 +992,22 @@ func (s *Store) IsCurrentDerivedContract(ctx context.Context) (bool, error) {
 	return compatible, err
 }
 
-// ValidateAuthoritativeStoreContract validates sqlite_format == 1 structure,
-// control identity, storage_format, asset_schema, and upper derived_layout bound.
-// Returns (needsDerivedRebuild=true, nil) when authoritative contracts are intact
-// and only derived_schema, derived_layout (< target), or vector_space differ.
-func ValidateAuthoritativeStoreContract(ins DeploymentInspection, target DataContract) (bool, error) {
+// AuthoritativeContract verifies the durable state before opening or restoring an existing store.
+func AuthoritativeContract(ins DeploymentInspection, target DataContract) (DataContract, error) {
 	if err := target.Validate(); err != nil {
-		return false, err
+		return DataContract{}, err
 	}
 	if !ins.StructureValid {
 		if ins.StructureIssue != "" {
-			return false, fmt.Errorf("资料库结构校验未通过：%s", ins.StructureIssue)
+			return DataContract{}, fmt.Errorf("资料库结构校验未通过：%s", ins.StructureIssue)
 		}
-		return false, errors.New("资料库结构无效，拒绝打开")
+		return DataContract{}, errors.New("资料库结构无效，拒绝打开")
 	}
 	if ins.SQLiteFormat != CurrentSQLiteFormat {
-		return false, fmt.Errorf("不支持的 SQLite 格式版本 %d（要求 sqlite_format=%d）", ins.SQLiteFormat, CurrentSQLiteFormat)
+		return DataContract{}, fmt.Errorf("不支持的 SQLite 格式版本 %d（要求 sqlite_format=%d）", ins.SQLiteFormat, CurrentSQLiteFormat)
 	}
 	if !ins.HasControl {
-		return false, errors.New("资料库缺少唯一的权威控制头记录，拒绝打开")
+		return DataContract{}, errors.New("资料库缺少唯一的权威控制头记录，拒绝打开")
 	}
 	known := false
 	for _, cs := range target.ControlSchemas {
@@ -1004,59 +1017,29 @@ func ValidateAuthoritativeStoreContract(ins DeploymentInspection, target DataCon
 		}
 	}
 	if !known {
-		return false, fmt.Errorf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
+		return DataContract{}, fmt.Errorf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
 	}
 	if err := ins.ControlState.Validate(); err != nil {
-		return false, err
+		return DataContract{}, err
 	}
 	if ins.ControlState.InformationControl == nil || strings.TrimSpace(ins.ControlState.InformationControl.SystemID) == "" {
-		return false, errors.New("资料库权威控制头缺少体系身份")
+		return DataContract{}, errors.New("资料库权威控制头缺少体系身份")
 	}
 	sysID := strings.TrimSpace(ins.ControlState.InformationControl.SystemID)
 	if !ins.HasAccessHeader || ins.AccessSystemID != sysID {
-		return false, errors.New("资料库权威控制头与访问控制头体系身份不一致")
+		return DataContract{}, errors.New("资料库权威控制头与访问控制头体系身份不一致")
 	}
 
 	src, err := extractInspectedDataContract(ins, target)
 	if err != nil {
-		return false, err
+		return DataContract{}, err
 	}
 	if src.StorageFormat != target.StorageFormat || src.AssetSchema != target.AssetSchema {
-		return false, fmt.Errorf("资料库权威契约与当前程序不兼容（storage=%s, asset=%s）", src.StorageFormat, src.AssetSchema)
+		return DataContract{}, fmt.Errorf("资料库权威契约与当前程序不兼容（storage=%s, asset=%s）", src.StorageFormat, src.AssetSchema)
 	}
 	if src.DerivedLayout > target.DerivedLayout {
-		return false, fmt.Errorf("资料库派生布局代次（%d）高于当前程序支持上限（%d）", src.DerivedLayout, target.DerivedLayout)
+		return DataContract{}, fmt.Errorf("资料库派生布局代次（%d）高于当前程序支持上限（%d）", src.DerivedLayout, target.DerivedLayout)
 	}
 
-	switch ins.DerivedStateMode {
-	case DerivedStateEmpty:
-		if ins.OrganizationCount > 0 || ins.VectorCount > 0 || ins.ActiveVectorSpace != "" {
-			return false, errors.New("资料库标记为空派生状态但仍含派生或向量数据，结构不一致")
-		}
-		if ins.HasStoreCompat {
-			if _, hasDS := ins.StoreCompat["derived_schema"]; hasDS && src.DerivedSchema != target.DerivedSchema {
-				return true, nil
-			}
-			if _, hasDL := ins.StoreCompat["derived_layout"]; hasDL && src.DerivedLayout < target.DerivedLayout {
-				return true, nil
-			}
-		}
-		return false, nil
-	case DerivedStatePopulated:
-		if target.VectorSpace == "" && (ins.ActiveVectorSpace != "" || ins.VectorCount > 0) {
-			return false, errors.New("该资料库包含向量检索契约，不能以无向量的 basic 模式打开")
-		}
-		if src.DerivedSchema != target.DerivedSchema || src.DerivedLayout < target.DerivedLayout {
-			return true, nil
-		}
-		if target.VectorSpace != "" && ins.ActiveVectorDimensions > 0 && target.VectorDimensions > 0 && ins.ActiveVectorDimensions != target.VectorDimensions {
-			return true, nil
-		}
-		if target.VectorSpace != "" && ins.ActiveVectorSpace != "" && ins.ActiveVectorSpace != target.VectorSpace {
-			return true, nil
-		}
-		return false, nil
-	default:
-		return false, fmt.Errorf("不支持的派生状态标记 %q", ins.DerivedStateMode)
-	}
+	return src, nil
 }

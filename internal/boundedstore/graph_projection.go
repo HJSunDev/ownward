@@ -122,11 +122,11 @@ func (s *Store) projectionSpan(ctx context.Context, source contract.ContentSourc
 }
 
 func (s *Store) projectUnits(ctx context.Context, v OrganizationVersion, orgID int64, org streamjson.Node, putNames func(semanticstream.Text) error) error {
-	m, e := s.ReadAssetMeta(ctx, v.Asset, v.Revision)
+	m, e := s.ReadAssetMetaScope(ctx, v.Asset, v.Revision, true)
 	if e != nil {
 		return e
 	}
-	body, e := s.spoolContent(ctx, m)
+	body, e := s.spoolContentScope(ctx, m, true)
 	if e != nil {
 		return e
 	}
@@ -239,11 +239,12 @@ func (s *Store) projectLink(ctx context.Context, v OrganizationVersion, n stream
 			k := assetRevKey{id: ep.AssetID, rev: ep.Revision}
 			body, cached := spooled[k]
 			if !cached {
-				m, e := s.ReadAssetMeta(ctx, ep.AssetID, ep.Revision)
+				owner := ep.AssetID == v.Asset
+				m, e := s.ReadAssetMetaScope(ctx, ep.AssetID, ep.Revision, owner)
 				if e != nil {
 					return p, e
 				}
-				body, e = s.spoolContent(ctx, m)
+				body, e = s.spoolContentScope(ctx, m, owner)
 				if e != nil {
 					return p, e
 				}

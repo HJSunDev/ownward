@@ -10,7 +10,7 @@ import (
 func TestInformationBasisReflectsCurateAndPurgeBarriers(t *testing.T) {
 	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
+
 	created, err := p.Create(ctx, contract.CreateInput{Content: "可核对的信息"})
 	if err != nil {
 		t.Fatal(err)

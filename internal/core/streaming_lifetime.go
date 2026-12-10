@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 )
 
@@ -90,7 +91,7 @@ func (s *StreamingAssets) cleanDeliveryMaterials(all bool) error {
 	var result error
 	for _, d := range list {
 		d.mu.Lock()
-		if all || d.check(context.Background()) != nil {
+		if all || d.check(boundedstore.WithControlWork(context.Background())) != nil {
 			d.invalid = true
 			for c := range d.copies {
 				result = errors.Join(result, c.release())

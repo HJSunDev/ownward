@@ -146,6 +146,11 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 			go func() { _ = s.cleanDeliveryMaterials(false) }()
 		}
 	}()
+	ctx, leave, err := s.Store.BeginForeground(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	s.deliveryMu.RLock()
 	defer s.deliveryMu.RUnlock()
 	defer func() {
@@ -153,11 +158,6 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 			s.trackResult(result)
 		}
 	}()
-	ctx, leave, err := s.Store.BeginForeground(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer leave()
 	// 一次任务先取得完整工作区，内部阶段再使用子预算，避免多个任务各占一部分后互相等待。
 	done, err := s.Budget.Acquire(ctx, 4*resourcebudget.MiB, false)
 	if err != nil {
@@ -453,7 +453,7 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	out.Meta = contract.AssetMeta{ID: id, Revision: 1, CreatedAt: now, UpdatedAt: now, Kind: domain.KindGeneral}
 	var old *streamjson.Document
 	var stagedSourceEpoch uint64
-	carriedTargets := map[string]bool{}
+
 	if update {
 		id, err = fieldString(input, "id", 256)
 		if err != nil {
@@ -494,23 +494,7 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 			return out, err
 		}
 		defer old.Close()
-		if oldRel, hasRel, rErr := old.Root().Field("explicit_relations"); rErr != nil {
-			return out, rErr
-		} else if hasRel && oldRel.Kind == '[' {
-			it := oldRel.Children()
-			for {
-				item, iErr := it.Next()
-				if iErr == io.EOF {
-					break
-				}
-				if iErr != nil {
-					return out, iErr
-				}
-				if tgt, tErr := fieldString(item, "target_id", 256); tErr == nil && strings.TrimSpace(tgt) != "" {
-					carriedTargets[strings.TrimSpace(tgt)] = true
-				}
-			}
-		}
+
 	}
 	changed := false
 	if kind, ok, e := input.Field("kind"); e != nil {
@@ -538,7 +522,7 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 		content = n
 		changed = true
 	} else if update {
-		content = currentPart{s.Store, id, out.ExpectedRevision, false}
+		content = s.Store.RetainedContent(id, out.ExpectedRevision)
 	} else {
 		return out, errors.New("缺少正文")
 	}
@@ -560,7 +544,7 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	if update && !changed {
 		return out, errors.New("更新内容不能为空")
 	}
-	details, links, err := s.details(ctx, fields, id, content, !update, carriedTargets)
+	details, links, err := s.details(ctx, fields, id, content, !update)
 	if err != nil {
 		return out, err
 	}

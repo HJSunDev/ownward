@@ -49,7 +49,7 @@ func TestRebuildPreservesRelationsAndRejectsChangedSources(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e = s.InstallRebuildOrganization(ctx, v); e != nil {
+			if e = s.UpsertRebuildOrganization(ctx, v, rebuildSourceForTest(t, s, v.Asset)); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -88,4 +88,13 @@ func TestRebuildPreservesRelationsAndRejectsChangedSources(t *testing.T) {
 	if e = s.writer.QueryRowContext(ctx, "SELECT count(*) FROM generations WHERE id=?", failed).Scan(&count); e != nil || count != 0 {
 		t.Fatal("abandoned candidate remains", count, e)
 	}
+}
+
+func rebuildSourceForTest(t *testing.T, s *Store, asset string) RebuildSource {
+	t.Helper()
+	stamp, err := s.ObserveRebuildSource(context.Background(), "", asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stamp
 }

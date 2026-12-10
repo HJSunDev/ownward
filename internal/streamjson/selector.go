@@ -56,68 +56,185 @@ func ResolveSelector(ctx context.Context, dir string, content contract.ContentSo
 		return 0, 0, err
 	}
 	defer func() { s.Close() }()
-	size := plen + elen + slen
-	if elen == 0 || size > bodySize {
+	if elen == 0 {
 		return 0, 0, ErrSelectorMismatch
 	}
-	if bodyMem, okB := body.InMemoryBytes(); okB {
-		pMem, okP := p.InMemoryBytes()
-		eMem, okE := e.InMemoryBytes()
-		sMem, okS := s.InMemoryBytes()
-		if okP && okE && okS {
-			pat := make([]byte, 0, int(size))
-			pat = append(pat, pMem...)
-			pat = append(pat, eMem...)
-			pat = append(pat, sMem...)
-			idx := bytes.Index(bodyMem, pat)
-			if idx < 0 {
-				return 0, 0, ErrSelectorMismatch
-			}
-			if idx+1 < len(bodyMem) && bytes.Index(bodyMem[idx+1:], pat) >= 0 {
-				return 0, 0, ErrSelectorAmbiguous
-			}
-			found := idx + len(pMem)
-			rStart := int64(utf8.RuneCount(bodyMem[:found]))
-			rLen := int64(utf8.RuneCount(eMem))
-			return rStart, rStart + rLen, nil
+	m, err := MatchBufferedSelector(ctx, body, bodySize,
+		func() io.Reader { return io.NewSectionReader(p, 0, plen) }, plen,
+		func() io.Reader { return io.NewSectionReader(e, 0, elen) }, elen,
+		func() io.Reader { return io.NewSectionReader(s, 0, slen) }, slen, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	switch m.Count {
+	case 0:
+		return 0, 0, ErrSelectorMismatch
+	case 1:
+		return m.StartRune, m.EndRune, nil
+	default:
+		return 0, 0, ErrSelectorAmbiguous
+	}
+}
+
+type SelectorMatch struct {
+	Count     int
+	StartByte int64
+	EndByte   int64
+	StartRune int64
+	EndRune   int64
+}
+
+func MatchBufferedSelector(
+	ctx context.Context,
+	haystack *resourcebudget.File,
+	haystackSize int64,
+	openPref func() io.Reader,
+	prefLen int64,
+	openExact func() io.Reader,
+	exactLen int64,
+	openSuff func() io.Reader,
+	suffLen int64,
+	needRunes bool,
+) (SelectorMatch, error) {
+	return matchBuffered(ctx, haystack, haystackSize, openPref, prefLen, openExact, exactLen, openSuff, suffLen, needRunes, nil)
+}
+
+// VisitBufferedOccurrences visits overlapping byte matches without retaining match lists.
+func VisitBufferedOccurrences(ctx context.Context, body *resourcebudget.File, bodyLen int64, exact func() io.Reader, size int64, visit func(int64) error) error {
+	empty := func() io.Reader { return bytes.NewReader(nil) }
+	_, err := matchBuffered(ctx, body, bodyLen, empty, 0, exact, size, empty, 0, false, visit)
+	return err
+}
+
+type bufferedSlice struct {
+	*io.SectionReader
+	memory []byte
+}
+
+func (s bufferedSlice) InMemoryBytes() ([]byte, bool) { return s.memory, s.memory != nil }
+
+// VisitBufferedRange reports absolute positions and checks matches across I/O blocks.
+func VisitBufferedRange(ctx context.Context, f *resourcebudget.File, start, end int64, exact func() io.Reader, size int64, visit func(int64) error) error {
+	part := bufferedSlice{SectionReader: io.NewSectionReader(f, start, end-start)}
+	if b, ok := f.InMemoryBytes(); ok {
+		part.memory = b[start:end]
+	}
+	empty := func() io.Reader { return bytes.NewReader(nil) }
+	_, err := matchBuffered(ctx, part, end-start, empty, 0, exact, size, empty, 0, false, func(at int64) error { return visit(at + start) })
+	return err
+}
+
+func matchBuffered(
+	ctx context.Context,
+	haystack interface {
+		io.ReaderAt
+		InMemoryBytes() ([]byte, bool)
+	},
+	haystackSize int64,
+	openPref func() io.Reader,
+	prefLen int64,
+	openExact func() io.Reader,
+	exactLen int64,
+	openSuff func() io.Reader,
+	suffLen int64,
+	needRunes bool, visit func(int64) error,
+) (SelectorMatch, error) {
+	var res SelectorMatch
+	if exactLen <= 0 {
+		return res, errors.New("定位原文不能为空")
+	}
+	size := prefLen + exactLen + suffLen
+	if size > haystackSize {
+		return res, nil
+	}
+	openPattern := func() io.Reader {
+		return io.MultiReader(openPref(), openExact(), openSuff())
+	}
+	if bodyMem, ok := haystack.InMemoryBytes(); ok && size <= int64(BufferBytes) {
+		patBuf, rel, err := acquireWorkBuffer(ctx, int(size))
+		if err != nil {
+			return res, err
 		}
+		defer rel()
+		if _, err := io.ReadFull(openPattern(), patBuf); err != nil {
+			return res, err
+		}
+		searchFrom := 0
+		for searchFrom <= len(bodyMem)-len(patBuf) {
+			idx := bytes.Index(bodyMem[searchFrom:], patBuf)
+			if idx < 0 {
+				break
+			}
+			pos := searchFrom + idx
+			if visit != nil {
+				if err := visit(int64(pos) + prefLen); err != nil {
+					return res, err
+				}
+			}
+			res.Count++
+			if res.Count == 1 {
+				exactOff := pos + int(prefLen)
+				res.StartByte = int64(exactOff)
+				res.EndByte = res.StartByte + exactLen
+				if needRunes {
+					res.StartRune = int64(utf8.RuneCount(bodyMem[:exactOff]))
+					res.EndRune = res.StartRune + int64(utf8.RuneCount(patBuf[int(prefLen):int(prefLen+exactLen)]))
+				}
+			}
+			if visit == nil && res.Count >= 2 {
+				return res, nil
+			}
+			searchFrom = pos + 1
+		}
+		return res, nil
 	}
-	pattern := func() io.Reader {
-		return io.MultiReader(io.NewSectionReader(p, 0, plen), io.NewSectionReader(e, 0, elen), io.NewSectionReader(s, 0, slen))
+
+	workBuf, rel, err := acquireWorkBuffer(ctx, 4*BufferBytes)
+	if err != nil {
+		return res, err
 	}
+	defer rel()
+	left := workBuf[:BufferBytes]
+	right := workBuf[BufferBytes : 2*BufferBytes]
+
 	const base uint64 = 16777619
 	var wanted, power uint64
 	power = 1
-	b := bufio.NewReaderSize(pattern(), BufferBytes)
+	patReader := bufio.NewReaderSize(openPattern(), BufferBytes)
 	for i := int64(0); i < size; i++ {
-		v, er := b.ReadByte()
-		if er != nil {
-			return 0, 0, er
+		if i%int64(BufferBytes) == 0 {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+		}
+		v, rErr := patReader.ReadByte()
+		if rErr != nil {
+			return res, rErr
 		}
 		wanted = wanted*base + uint64(v) + 1
 		if i < size-1 {
 			power *= base
 		}
 	}
-	incoming := bufio.NewReaderSize(io.NewSectionReader(body, 0, bodySize), BufferBytes)
-	outgoing := bufio.NewReaderSize(io.NewSectionReader(body, 0, bodySize), BufferBytes)
+
+	incoming := bufio.NewReaderSize(io.NewSectionReader(haystack, 0, haystackSize), BufferBytes)
+	outgoing := bufio.NewReaderSize(io.NewSectionReader(haystack, 0, haystackSize), BufferBytes)
 	var hash uint64
-	found := int64(-1)
-	left, right := make([]byte, BufferBytes), make([]byte, BufferBytes)
-	for pos := int64(0); pos < bodySize; pos++ {
-		if pos%BufferBytes == 0 {
-			if er := ctx.Err(); er != nil {
-				return 0, 0, er
+	var firstExactOff int64
+	for pos := int64(0); pos < haystackSize; pos++ {
+		if pos%int64(BufferBytes) == 0 {
+			if err := ctx.Err(); err != nil {
+				return res, err
 			}
 		}
-		v, er := incoming.ReadByte()
-		if er != nil {
-			return 0, 0, er
+		v, rErr := incoming.ReadByte()
+		if rErr != nil {
+			return res, rErr
 		}
 		if pos >= size {
-			old, er := outgoing.ReadByte()
-			if er != nil {
-				return 0, 0, er
+			old, oErr := outgoing.ReadByte()
+			if oErr != nil {
+				return res, oErr
 			}
 			hash -= (uint64(old) + 1) * power
 		}
@@ -126,37 +243,87 @@ func ResolveSelector(ctx context.Context, dir string, content contract.ContentSo
 			continue
 		}
 		offset := pos + 1 - size
-		actual := io.NewSectionReader(body, offset, size)
-		expected := pattern()
+		actual := io.NewSectionReader(haystack, offset, size)
+		expected := openPattern()
 		equal := true
 		for remain := size; remain > 0; {
-			n := int(min(remain, int64(BufferBytes)))
-			if _, er = io.ReadFull(actual, left[:n]); er != nil {
-				return 0, 0, er
+			step := int(min(remain, int64(BufferBytes)))
+			if _, rErr = io.ReadFull(actual, left[:step]); rErr != nil {
+				return res, rErr
 			}
-			if _, er = io.ReadFull(expected, right[:n]); er != nil {
-				return 0, 0, er
+			if _, rErr = io.ReadFull(expected, right[:step]); rErr != nil {
+				return res, rErr
 			}
-			if !bytes.Equal(left[:n], right[:n]) {
+			if !bytes.Equal(left[:step], right[:step]) {
 				equal = false
 				break
 			}
-			remain -= int64(n)
+			remain -= int64(step)
 		}
 		if equal {
-			if found >= 0 {
-				return 0, 0, ErrSelectorAmbiguous
+			if visit != nil {
+				if err := visit(offset + prefLen); err != nil {
+					return res, err
+				}
 			}
-			found = offset + plen
+			res.Count++
+			if res.Count == 1 {
+				firstExactOff = offset + prefLen
+			}
+			if visit == nil && res.Count >= 2 {
+				return res, nil
+			}
 		}
 	}
-	if found < 0 {
-		return 0, 0, ErrSelectorMismatch
+	if res.Count == 1 {
+		res.StartByte = firstExactOff
+		res.EndByte = firstExactOff + exactLen
+		if needRunes {
+			startR, cErr := countRunesReader(ctx, io.NewSectionReader(haystack, 0, firstExactOff))
+			if cErr != nil {
+				return res, cErr
+			}
+			exactR, eErr := countRunesReader(ctx, openExact())
+			if eErr != nil {
+				return res, eErr
+			}
+			res.StartRune = startR
+			res.EndRune = startR + exactR
+		}
 	}
-	start, err = countRunes(io.NewSectionReader(body, 0, found))
-	if err != nil {
-		return 0, 0, err
+	return res, nil
+}
+
+func countRunesReader(ctx context.Context, r io.Reader) (int64, error) {
+	br := bufio.NewReaderSize(r, 8192)
+	var count int64
+	for {
+		if count%8192 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		_, _, err := br.ReadRune()
+		if err == io.EOF {
+			return count, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		count++
 	}
-	length, err := countRunes(io.NewSectionReader(e, 0, elen))
-	return start, start + length, err
+}
+
+func acquireWorkBuffer(ctx context.Context, size int) ([]byte, func(), error) {
+	if size <= 0 {
+		return nil, func() {}, nil
+	}
+	if b := resourcebudget.FromContext(ctx, nil); b != nil {
+		rel, err := b.Acquire(ctx, int64(size), false)
+		if err != nil {
+			return nil, nil, err
+		}
+		return make([]byte, size), rel, nil
+	}
+	return make([]byte, size), func() {}, nil
 }

@@ -186,7 +186,7 @@ func TestStreamingRebuildInterruptResumeAndCancel(t *testing.T) {
 	vec := &hookedVector{base: embedding.HashForTesting{Dimensions: 512}, spaceID: "emb_resume_v1"}
 	s, db, ctx := openTestStreamingCore(t, vec)
 
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 25; i++ {
 		if _, err := s.Create(ctx, contract.CreateInput{
 			Kind:    domain.KindGeneral,
 			Content: fmt.Sprintf("resumable corpus item %02d", i),
@@ -196,13 +196,13 @@ func TestStreamingRebuildInterruptResumeAndCancel(t *testing.T) {
 		}
 	}
 
-	// Interrupt mid-bulk after embedding 4 items.
+	// Interrupt mid-bulk after embedding 20 items.
 	runCtx, cancelRun := context.WithCancel(ctx)
 	vec2 := &hookedVector{
 		base:    embedding.HashForTesting{Dimensions: 512},
 		spaceID: "emb_resume_v2",
 		onEmbed: func(n int) error {
-			if n >= 4 {
+			if n >= 20 {
 				cancelRun()
 				return context.Canceled
 			}
@@ -216,7 +216,7 @@ func TestStreamingRebuildInterruptResumeAndCancel(t *testing.T) {
 		t.Fatalf("expected context.Canceled on interrupted rebuild, got %v", err)
 	}
 	checkpoint, err := s.RebuildStatus(ctx)
-	if err != nil || checkpoint == nil || checkpoint.Generation == "" {
+	if err != nil || checkpoint == nil || checkpoint.Generation == "" || checkpoint.Cursor == "" {
 		t.Fatalf("expected durable rebuild_state checkpoint after cancel, got %+v err=%v", checkpoint, err)
 	}
 	firstCandGen := checkpoint.Generation

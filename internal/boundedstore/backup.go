@@ -77,7 +77,7 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 			return errors.New("擦除清理尚未完成")
 		}
 		var sErr error
-		snapStamp, sErr = ReadStoreStamp(ctx, tx)
+		snapStamp, sErr = readStoreStampWithTables(ctx, tx, map[string]bool{"access_header": true})
 		if sErr != nil {
 			return sErr
 		}
@@ -140,7 +140,7 @@ func (s *Store) Snapshot(ctx context.Context) (StorageSnapshot, error) {
 		if e := management(ctx, tx); e != nil {
 			return e
 		}
-		nowStamp, sErr := ReadStoreStamp(ctx, tx)
+		nowStamp, sErr := readStoreStampWithTables(ctx, tx, map[string]bool{"access_header": true})
 		if sErr != nil {
 			return sErr
 		}
@@ -171,7 +171,7 @@ func (s *Store) removeCopyFiles(id string) error {
 	if e != nil {
 		return e
 	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".project", ".project-wal", ".project-shm", ".project-journal"} {
 		if e = os.Remove(path + suffix); e != nil && !errors.Is(e, os.ErrNotExist) {
 			return e
 		}

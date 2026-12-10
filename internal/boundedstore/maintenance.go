@@ -137,6 +137,21 @@ func (s *Store) startMaintenance() {
 func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	s.maintainRunCount.Add(1)
 	foregroundOwned := ctx.Value(foregroundKey{}) == s
+	// An execution helping with reclaim may itself own delivery material.
+	// Only an independent drain can confirm all copies predating a barrier.
+	var cleanedThrough uint64
+	if !foregroundOwned {
+		if err := s.view(workContext(ctx, maintenanceWork), func(q queryer) error {
+			return q.QueryRowContext(ctx, "SELECT coalesce(max(barrier_del_epoch),0) FROM purge_operations WHERE state='cleaning'").Scan(&cleanedThrough)
+		}); err != nil {
+			return false, err
+		}
+		if cleanedThrough > 0 {
+			if err := s.runRelatedCleanup(); err != nil {
+				return false, err
+			}
+		}
+	}
 	budget := resourcebudget.FromContext(ctx, s.budget)
 	var release func()
 	var e error
@@ -192,7 +207,7 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	// Pure physical cleanup steps do not mutate logical business state.
 	e = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 		var e error
-		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.scrubPayloadBatch, s.recoverStage, s.reclaimPayload, s.reclaimDerived} {
+		for _, step := range []func(context.Context, *sql.Tx) (bool, error){s.reclaimDeliveryLease, s.scrubPayloadBatch, s.recoverStage, s.reclaimPayload, s.reclaimDerived} {
 			more, e = step(ctx, tx)
 			if e != nil || more {
 				return e
@@ -217,7 +232,7 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	if more, e = s.cleanLexicalWorkspaces(ctx); e != nil || more {
 		return more, e
 	}
-	if more, e = s.finishPurge(ctx); e != nil || more {
+	if more, e = s.finishPurge(ctx, cleanedThrough); e != nil || more {
 		return more, e
 	}
 	if more, e = s.cleanCopies(ctx, false); e != nil || more {

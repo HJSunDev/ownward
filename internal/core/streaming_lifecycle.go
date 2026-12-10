@@ -23,13 +23,6 @@ func (s *StreamingAssets) BindRelatedCleanup() {
 	})
 }
 
-func (s *StreamingAssets) CleanPurge() error {
-	if s == nil || s.Store == nil {
-		return nil
-	}
-	return errors.Join(s.cleanDeliveryMaterials(false), s.Store.DrainMaintenance(context.Background()))
-}
-
 func decodeDeliveryBasisToken(token string) (boundedstore.DeliveryBasis, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
 	if err != nil || len(raw) == 0 || len(raw) > 256*1024 {

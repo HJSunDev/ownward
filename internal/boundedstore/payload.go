@@ -37,9 +37,18 @@ func (s *Store) Stage(ctx context.Context, operation string, content, details co
 	return s.stageForAsset(ctx, operation, "", 0, content, details, false)
 }
 
+// RetainedContent reads the exact current version when an update omits its body.
+func (s *Store) RetainedContent(assetID string, revision uint64) contract.ContentSource {
+	return storePartSource{store: s, id: assetID, revision: revision}
+}
+
 // StageForAsset binds staged payload ownership to an asset and snapshot source_epoch.
 func (s *Store) StageForAsset(ctx context.Context, operation, assetID string, sourceEpoch uint64, content, details contract.ContentSource) (Staged, error) {
-	return s.stageForAsset(ctx, operation, assetID, sourceEpoch, content, details, false)
+	// A metadata edit may retain an empty, previously redacted body. Fresh
+	// input still passes ordinary nonblank validation.
+	prior, retained := content.(storePartSource)
+	retained = retained && prior.store == s && prior.id == assetID && prior.revision != 0 && !prior.original && !prior.includeArchived
+	return s.stageForAsset(ctx, operation, assetID, sourceEpoch, content, details, retained)
 }
 
 func (s *Store) stage(ctx context.Context, operation string, content, details contract.ContentSource, allowBlank bool) (Staged, error) {

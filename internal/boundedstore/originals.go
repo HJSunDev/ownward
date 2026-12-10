@@ -39,18 +39,30 @@ func (s *Store) OriginalRevision(ctx context.Context, id string) (uint64, error)
 }
 
 func (s *Store) OriginalRevisionScope(ctx context.Context, id string, includeArchived bool) (uint64, error) {
+	revision, _, err := s.OriginalIdentity(ctx, id, includeArchived)
+	return revision, err
+}
+
+func originalReference(instance, id string, revision uint64, payload string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s%c%s%c%d%c%s", instance, 0, id, 0, revision, 0, payload)
+	return "orig1-" + hex.EncodeToString(h.Sum(nil))
+}
+
+func (s *Store) OriginalIdentity(ctx context.Context, id string, includeArchived bool) (uint64, string, error) {
 	viewName := "live_assets"
 	if includeArchived {
 		viewName = "searchable_assets"
 	}
 	var revision uint64
+	var payload, instance string
 	err := s.view(ctx, func(q queryer) error {
 		if e := checkAccess(ctx, q); e != nil {
 			return e
 		}
 		var lifecycleInt int
-		e := q.QueryRowContext(ctx, `SELECT COALESCE(o.revision,0), a.lifecycle_state FROM `+viewName+` a
- LEFT JOIN asset_originals o ON o.asset=a.id WHERE a.id=?`, id).Scan(&revision, &lifecycleInt)
+		e := q.QueryRowContext(ctx, `SELECT COALESCE(o.revision,0), a.lifecycle_state, coalesce(o.payload,''),(SELECT value FROM store_meta WHERE key='instance_id') FROM `+viewName+` a
+ LEFT JOIN asset_originals o ON o.asset=a.id WHERE a.id=?`, id).Scan(&revision, &lifecycleInt, &payload, &instance)
 		if errors.Is(e, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -59,7 +71,10 @@ func (s *Store) OriginalRevisionScope(ctx context.Context, id string, includeArc
 		}
 		return e
 	})
-	return revision, err
+	if err != nil || revision == 0 {
+		return revision, "", err
+	}
+	return revision, originalReference(instance, id, revision, payload), nil
 }
 
 // OpenOriginal streams separately retained source evidence under live-asset visibility and purge barriers.

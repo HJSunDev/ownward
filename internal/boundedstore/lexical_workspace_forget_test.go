@@ -236,6 +236,41 @@ func TestLexicalWorkspaceForgetRetiresPostCloseLockedFileAndHoldsWhileBusy(t *te
 	}
 }
 
+func TestLexicalCatchUpAfterSelectedPayloadReplaced(t *testing.T) {
+	store := retrievalStore(t)
+	stopMaintenance(store)
+	ctx := context.Background()
+	old := publishTestAsset(t, store, "a-selected", "first version")
+	session, err := store.NewLexicalRebuildSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	for i := 0; i < 32; i++ {
+		publishTestAsset(t, store, fmt.Sprintf("z%02d", i), "fixture")
+	}
+	selected, total, err := session.scanUnverifiedLiveAssets(ctx, 16)
+	if err != nil || total != 33 || len(selected) != 16 || selected[0].id != old.ID {
+		t.Fatalf("selected=%d total=%d err=%v", len(selected), total, err)
+	}
+	op := operation("concurrent-update")
+	write := stageTest(t, store, op, old.ID, "replacement", 2)
+	write.Meta.CreatedAt = old.CreatedAt
+	if err := store.Publish(ctx, receipt(op, write), []AssetWrite{write}); err != nil {
+		t.Fatal(err)
+	}
+	drainTest(t, store)
+	if err := session.verifySelectedVersion(ctx, selected[0]); err != nil {
+		t.Fatal(err)
+	}
+	if remaining, err := session.CatchUpOnline(ctx); err != nil || remaining != 0 {
+		t.Fatalf("remaining=%d err=%v", remaining, err)
+	}
+	var rev uint64
+	if err := session.db.QueryRowContext(ctx, "SELECT revision FROM verified_assets WHERE asset=?", old.ID).Scan(&rev); err != nil || rev != 2 {
+		t.Fatalf("verified revision=%d err=%v", rev, err)
+	}
+}
 func TestLexicalWorkspaceCrashContinuationAndZeroNormalResidue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()

@@ -13,7 +13,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/informationcontrol"
+
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -44,16 +44,9 @@ func TestStreamingStorageExposesUnifiedCatalogAndLifecycleTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := store.OpenControlAuthority(ctx, initState)
-	if err != nil {
-		_ = store.Close()
-		t.Fatal(err)
-	}
-	c := informationcontrol.New(a)
 	kernel := &core.StreamingAssets{Store: store, Budget: budget, Scratch: scratch, DiskBytes: 256 * resourcebudget.MiB, Embedder: embedder}
-	product := informationcontrol.NewProduct(kernel, c)
+	kernel.BindRelatedCleanup()
 	t.Cleanup(func() {
-		product.Close()
 		_ = kernel.Close()
 		_ = store.Close()
 	})
@@ -102,7 +95,7 @@ func TestStreamingStorageExposesUnifiedCatalogAndLifecycleTools(t *testing.T) {
 			t.Fatalf("tool %s must be non-read-only and non-destructive: %#v", additive, tool)
 		}
 	}
-	if tool := toolsByName["ownward_purge"]; tool == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
+	if tool := toolsByName["ownward_purge"]; tool == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint || tool.Annotations.IdempotentHint {
 		t.Fatalf("ownward_purge must be declared destructive and idempotent: %#v", tool)
 	}
 

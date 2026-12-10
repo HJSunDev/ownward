@@ -13,6 +13,7 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
 type ExplicitLink struct {
@@ -21,6 +22,69 @@ type ExplicitLink struct {
 	Type               string
 	Qualifies          bool
 	StartRune, EndRune int64
+}
+
+// ParseExplicitLink derives canonical metadata and the index entry from the same fields.
+func ParseExplicitLink(ctx context.Context, item streamjson.Node, selfID string, selfAlias bool, ordinal int64) (ExplicitLink, streamjson.Node, error) {
+	var link ExplicitLink
+	var selector streamjson.Node
+	field := func(name string, limit int64) (string, error) {
+		n, ok, err := item.Field(name)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", errors.New("明确关系缺少字段 " + name)
+		}
+		v, err := n.String(limit)
+		if err != nil {
+			return "", err
+		}
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return "", errors.New("明确关系字段不能为空 " + name)
+		}
+		return v, nil
+	}
+	kind, err := field("type", explicitLinkMaxTypeBytes)
+	if err != nil {
+		return link, selector, err
+	}
+	target, err := field("target_id", 256)
+	if err != nil {
+		return link, selector, err
+	}
+	if selfAlias && target == "$self" {
+		target = selfID
+	}
+	selector, selected, err := item.Field("selector")
+	if err != nil {
+		return link, selector, err
+	}
+	if !selected || selector.Kind == 'n' {
+		selector = streamjson.Node{}
+	}
+	if target == selfID && (kind != "qualifies" || selector.Kind == 0) {
+		return link, selector, errors.New("信息不能显式关联自身")
+	}
+	if selector.Kind != 0 {
+		if selector.Kind != '{' {
+			return link, selector, errors.New("原文定位必须是对象")
+		}
+		n, ok, e := selector.Field("exact")
+		if e != nil {
+			return link, selector, e
+		}
+		if !ok {
+			return link, selector, errors.New("说明定位缺少原文")
+		}
+		trim, e := n.Trimmed(ctx)
+		if e != nil || trim.Length == 0 {
+			return link, selector, errors.New("说明定位的原文不能为空")
+		}
+	}
+	link = ExplicitLink{Ordinal: ordinal, Target: target, Type: kind, Qualifies: kind == "qualifies"}
+	return link, selector, nil
 }
 
 func normalizeExplicitLink(link ExplicitLink) (ExplicitLink, error) {

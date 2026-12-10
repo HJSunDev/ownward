@@ -134,8 +134,6 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 			return 0, err
 		}
 	}
-	s.vectorMu.Lock()
-	defer s.vectorMu.Unlock()
 	budget := resourcebudget.FromContext(ctx, s.budget)
 	var release func()
 	var err error
@@ -148,6 +146,10 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		return 0, err
 	}
 	defer release()
+	// A caller publishing a candidate may already own its rebuild workspace.
+	// Reserve packing memory before the shared lock on every route.
+	s.vectorMu.Lock()
+	defer s.vectorMu.Unlock()
 	var members []vectorMember
 	var runEpoch int64
 	var startDelEpoch uint64

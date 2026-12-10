@@ -45,9 +45,10 @@ type ReadOptions struct {
 // OriginalEvidence identifies the first retained source, not edit history.
 // Content and Source are present only when explicitly requested.
 type OriginalEvidence struct {
-	Revision uint64         `json:"revision"`
-	Content  *string        `json:"content,omitempty"`
-	Source   *domain.Source `json:"source,omitempty"`
+	OriginalRef string         `json:"original_ref,omitempty"`
+	Revision    uint64         `json:"revision"`
+	Content     *string        `json:"content,omitempty"`
+	Source      *domain.Source `json:"source,omitempty"`
 }
 type EvidenceRead struct {
 	Evidence       domain.Evidence   `json:"evidence"`

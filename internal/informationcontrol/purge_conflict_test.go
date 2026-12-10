@@ -12,7 +12,6 @@ import (
 func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
 
 	a, err := p.Create(ctx, contract.CreateInput{Content: "first purge target"})
 	if err != nil {

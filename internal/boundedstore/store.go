@@ -29,6 +29,7 @@ const schemaVersion = 1
 var ErrStoreShuttingDown = errors.New("服务正在停止，拒绝新的写入或擦除操作")
 
 type Options struct {
+	authorityOnly    bool
 	Budget           *resourcebudget.Budget
 	LockPath         string
 	PauseMaintenance bool      // Disables automatic background maintenance goroutine.
@@ -37,6 +38,7 @@ type Options struct {
 }
 
 type Store struct {
+	authorityOnly           bool
 	db                      *sql.DB
 	writer                  *sql.Conn
 	readers                 chan struct{}
@@ -101,8 +103,8 @@ type Store struct {
 	clockMu                 sync.RWMutex
 	clockOffset             time.Duration
 	leaseObservationReadyAt time.Time
-	deliveryLeasesMu        sync.Mutex
-	deliveryLeases          map[string]*deliveryLeaseEntry
+	deliveryServiceReady    bool
+	reopened                bool
 	purgeGateMu             sync.Mutex
 	activePurgeExecutes     int
 	shuttingDown            bool
@@ -272,13 +274,16 @@ var sqliteFormat1Tables = []sqliteTableContract{
 	{name: "explicit_links", cols: []string{"payload", "ordinal", "target", "rel_type", "qualifies", "start_rune", "end_rune"}, pk: []string{"payload", "ordinal"}},
 	{name: "source_epochs", cols: []string{"id", "revision"}, pk: []string{"id"}},
 	{name: "operation_receipts", cols: []string{"system", "principal", "id", "generation", "kind", "digest", "results"}, pk: []string{"system", "principal", "id"}},
+	{name: "receipt_assets", cols: []string{"asset", "system", "principal", "id"}, pk: []string{"asset", "system", "principal", "id"}},
+	{name: "delivery_leases", cols: []string{"seq", "id", "phase", "grant_epoch", "run_epoch", "expires_ms", "generation", "has_stamp"}, pk: []string{"seq"}, intPK: true},
+	{name: "delivery_lease_members", cols: []string{"lease_seq", "kind", "id", "observed"}, pk: []string{"lease_seq", "kind", "id"}},
 	{name: "semantic_jobs", cols: []string{"asset", "revision", "reason"}, pk: []string{"asset"}},
 	{name: "reclaim_jobs", cols: []string{"payload", "reason", "asset_id", "created_del_epoch"}, pk: []string{"payload"}},
 	{name: "staging_owners", cols: []string{"kind", "id", "epoch"}, pk: []string{"kind", "id"}},
 	{name: "reclaim_estimates", cols: []string{"kind", "id", "bytes"}, pk: []string{"kind", "id"}},
 	{name: "invalidation_jobs", cols: []string{"asset", "revision", "snapshot", "forget", "cursor"}, pk: []string{"asset", "revision", "snapshot", "forget"}},
 	{name: "purge_operations", cols: []string{"id", "principal", "scope", "state", "barrier_del_epoch", "started_at", "completed_at", "error"}, pk: []string{"id"}},
-	{name: "purge_targets", cols: []string{"operation", "asset", "revision", "barrier_source_epoch"}, pk: []string{"operation", "asset"}},
+	{name: "purge_targets", cols: []string{"operation", "asset", "revision", "barrier_source_epoch", "affected_versions"}, pk: []string{"operation", "asset"}},
 	{name: "scrub_payloads", cols: []string{"operation", "payload", "reason"}, pk: []string{"operation", "payload"}},
 	{name: "controlled_copies", cols: []string{"id", "epoch", "state", "temp_path", "destination_path"}, pk: []string{"id"}},
 	{name: "organization_heads", cols: []string{"gen_id", "asset", "organization"}, pk: []string{"gen_id", "asset"}},
@@ -384,11 +389,26 @@ func checkViewColumnsQueryer(ctx context.Context, q queryer, view string, requir
 	return nil
 }
 
+func authorityTable(name string) bool {
+	switch name {
+	case "store_meta", "store_compat", "storage_migration", "authority_header", "access_header", "payloads", "content_chunks", "assets", "asset_originals", "explicit_links", "source_epochs", "operation_receipts", "purge_operations", "purge_targets", "scrub_payloads", "controlled_copies":
+		return true
+	}
+	return false
+}
+
 func verifySQLiteShape(ctx context.Context, q queryer) error {
+	return verifySQLiteDomain(ctx, q, false)
+}
+
+func verifySQLiteDomain(ctx context.Context, q queryer, authorityOnly bool) error {
 	if hook := testInspectShapeQueryerHook; hook != nil {
 		q = hook(q)
 	}
 	for _, spec := range sqliteFormat1Tables {
+		if authorityOnly && !authorityTable(spec.name) {
+			continue
+		}
 		ok, err := tableExistsQueryer(ctx, q, spec.name)
 		if err != nil {
 			return err
@@ -429,9 +449,15 @@ func verifySQLiteShape(ctx context.Context, q queryer) error {
 		}
 	}
 	for _, spec := range sqliteFormat1Tables {
+		if authorityOnly && !authorityTable(spec.name) {
+			continue
+		}
 		if err := checkTableContractQueryer(ctx, q, spec); err != nil {
 			return err
 		}
+	}
+	if authorityOnly {
+		return nil
 	}
 	assetCols := []string{"id", "revision", "created", "updated", "kind", "payload", "lifecycle_state", "retrieval_tier", "archived_at", "archive_op"}
 	for _, vw := range []string{"live_assets", "searchable_assets"} {
@@ -449,7 +475,7 @@ func verifySQLiteShape(ctx context.Context, q queryer) error {
 	return nil
 }
 
-func checkExistingSQLiteQueryer(ctx context.Context, q queryer) error {
+func checkExistingSQLiteQueryer(ctx context.Context, q queryer, authorityOnly bool) error {
 	var tableCount int
 	if err := q.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tableCount); err != nil {
 		return err
@@ -475,7 +501,7 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer) error {
 		if pageSize != 16384 || vacuum != 2 {
 			return errors.New("数据库物理格式不匹配")
 		}
-		if err := verifySQLiteShape(ctx, q); err != nil {
+		if err := verifySQLiteDomain(ctx, q, authorityOnly); err != nil {
 			var si structureIssueError
 			if errors.As(err, &si) {
 				return fmt.Errorf("不支持的数据库格式: %w", err)
@@ -486,7 +512,7 @@ func checkExistingSQLiteQueryer(ctx context.Context, q queryer) error {
 	return nil
 }
 
-func preverifyExistingSQLiteFile(ctx context.Context, path string, _ Options) error {
+func preverifyExistingSQLiteFile(ctx context.Context, path string, options Options) error {
 	mainInfo, mainErr := os.Stat(path)
 	if mainErr != nil && !errors.Is(mainErr, os.ErrNotExist) {
 		return mainErr
@@ -541,7 +567,7 @@ func preverifyExistingSQLiteFile(ctx context.Context, path string, _ Options) er
 	if pragmaErr != nil {
 		checkErr = pragmaErr
 	} else {
-		checkErr = checkExistingSQLiteQueryer(ctx, conn)
+		checkErr = checkExistingSQLiteQueryer(ctx, conn, options.authorityOnly)
 	}
 	_ = conn.Close()
 	_ = db.Close()
@@ -586,6 +612,18 @@ CREATE TABLE IF NOT EXISTS operation_receipts(
  kind TEXT NOT NULL, digest TEXT NOT NULL, results BLOB NOT NULL,
  PRIMARY KEY(system,principal,id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS receipt_generation ON operation_receipts(generation);
+CREATE UNIQUE INDEX IF NOT EXISTS purge_receipt_operation ON operation_receipts(json_extract(CAST(results AS TEXT),'$.operation_id')) WHERE kind='ownward_purge';
+CREATE TABLE IF NOT EXISTS receipt_assets(
+ asset TEXT NOT NULL, system TEXT NOT NULL, principal TEXT NOT NULL, id TEXT NOT NULL,
+ PRIMARY KEY(asset,system,principal,id),
+ FOREIGN KEY(system,principal,id) REFERENCES operation_receipts(system,principal,id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS index_receipt_assets AFTER INSERT ON operation_receipts
+ WHEN json_type(CAST(NEW.results AS TEXT))='array' BEGIN
+ INSERT OR IGNORE INTO receipt_assets(asset,system,principal,id)
+ SELECT json_extract(item.value,'$.asset.id'),NEW.system,NEW.principal,NEW.id
+ FROM json_each(CAST(NEW.results AS TEXT)) AS item WHERE coalesce(json_extract(item.value,'$.asset.id'),'')<>'';
+END;
+
 CREATE TABLE IF NOT EXISTS semantic_jobs(
  asset TEXT PRIMARY KEY REFERENCES assets(id), revision INTEGER NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reclaim_jobs(
@@ -672,6 +710,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(3)
 	s := &Store{
+		authorityOnly:   options.authorityOnly,
 		jobsChanged:     make(chan struct{}),
 		db:              db,
 		readers:         make(chan struct{}, 2),
@@ -688,7 +727,6 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		vecCheckedSeq:   map[string]uint64{},
 		maintenanceWake: make(chan struct{}, 1),
 		lexSessions:     map[string]*LexicalRebuildSession{},
-		deliveryLeases:  map[string]*deliveryLeaseEntry{},
 	}
 	s.vecDepleteSeq.Store(1)
 	fail := func(err error) (*Store, error) { s.Close(); return nil, err }
@@ -708,7 +746,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		if version != schemaVersion {
 			return fail(fmt.Errorf("不支持的数据库格式版本 %d（要求 sqlite_format=%d）", version, schemaVersion))
 		}
-		if err = verifySQLiteShape(ctx, s.writer); err != nil {
+		if err = verifySQLiteDomain(ctx, s.writer, options.authorityOnly); err != nil {
 			var si structureIssueError
 			if errors.As(err, &si) {
 				return fail(fmt.Errorf("不支持的数据库格式: %w", err))
@@ -717,6 +755,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		}
 		// Unconditionally establish the 15s delivery lease observation window on every
 		// non-empty existing store open regardless of whether HasPendingPurge is currently true.
+		s.reopened = true
 		s.leaseObservationReadyAt = s.now().Add(DefaultDeliveryLeaseTTL)
 	}
 	// 页大小与增量回收必须在新库写入表结构前确定。
@@ -745,7 +784,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		if err != nil {
 			return fail(err)
 		}
-		if _, err = tx.ExecContext(ctx, schema+originalsSchema+retrievalSchema+maintenanceSchema+organizationJobsSchema+compatSchema); err != nil {
+		if _, err = tx.ExecContext(ctx, schema+originalsSchema+retrievalSchema+maintenanceSchema+organizationJobsSchema+compatSchema+deliveryLeaseSchema); err != nil {
 			tx.Rollback()
 			return fail(err)
 		}
@@ -767,7 +806,12 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 			return fail(err)
 		}
 	}
-	if err = s.initializeMaintenance(ctx); err != nil {
+	if options.authorityOnly {
+		err = s.writer.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&s.runEpoch)
+	} else {
+		err = s.initializeMaintenance(ctx)
+	}
+	if err != nil {
 		return fail(err)
 	}
 	if validStoreID(filepath.Base(s.directory)) {
@@ -883,7 +927,7 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	if s.closed {
 		return errors.New("存储已关闭")
 	}
-	if classOf(ctx) == controlWork && rebuildWriteOwnerOf(ctx) == "" {
+	if classOf(ctx) == controlWork && seqClassOf(ctx) != seqBookkeeping && rebuildWriteOwnerOf(ctx) == "" {
 		s.cancelRebuildBarrier()
 	}
 	if err := s.admitWrite(ctx); err != nil {

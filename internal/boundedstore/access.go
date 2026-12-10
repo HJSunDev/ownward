@@ -8,7 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"sort"
+
 	"strings"
 	"sync"
 	"time"
@@ -19,13 +19,6 @@ import (
 const DefaultDeliveryLeaseTTL = 15 * time.Second
 
 const currentDeletionEpochSQL = "max(coalesce((SELECT deletion_epoch FROM access_header WHERE singleton=1),0), coalesce((SELECT value FROM store_meta WHERE key='deletion_epoch'),0))"
-
-type deliveryLeaseEntry struct {
-	id              string
-	targetAssetIDs  map[string]struct{}
-	grantedDelEpoch uint64
-	expiresAt       time.Time
-}
 
 // AccessHeader holds single-system local authority epochs and stop barriers.
 type AccessHeader struct {
@@ -321,36 +314,37 @@ func (s *Store) AuthorizeDeliveryBasis(ctx context.Context, basis DeliveryBasis)
 	defer done()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, _, err = s.verifyDeliveryBasisLocked(ctx, c, basis)
+	_, err = s.verifyDeliveryBasis(ctx, c, basis, nil)
 	return err
 }
 
-func (s *Store) verifyDeliveryBasisLocked(ctx context.Context, c *readConnection, basis DeliveryBasis) (uint64, map[string]struct{}, error) {
+func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis DeliveryBasis, emit func(leaseMember) error) (uint64, error) {
 	if err := checkAccess(ctx, c); err != nil {
-		return 0, nil, err
+		return 0, err
 	}
 	var curDelEpoch uint64
 	if err := c.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&curDelEpoch); err != nil {
-		return 0, nil, err
+		return 0, err
 	}
 	var curGen string
 	var curDerived uint64
 	e := c.QueryRowContext(ctx, "SELECT generation,epoch FROM derived_state WHERE singleton=1").Scan(&curGen, &curDerived)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
-		return 0, nil, e
+		return 0, e
 	}
 	if basis.HasStamp && curGen != basis.Generation {
-		return 0, nil, errors.New("检索资料已变化，请重新获取")
+		return 0, errors.New("检索资料已变化，请重新获取")
 	}
 
-	targets := make(map[string]struct{}, len(basis.Epochs))
 	const sqlInBatchMax = 256
 	if len(basis.Epochs) > 0 {
 		epochKeys := make([]string, 0, len(basis.Epochs))
 		for id := range basis.Epochs {
 			epochKeys = append(epochKeys, id)
-			if id != "" {
-				targets[id] = struct{}{}
+			if emit != nil && id != "" {
+				if err := emit(leaseMember{memberAsset, id, basis.Epochs[id]}); err != nil {
+					return 0, err
+				}
 			}
 		}
 		actualEpochs := make(map[string]uint64, len(epochKeys))
@@ -371,26 +365,26 @@ func (s *Store) verifyDeliveryBasisLocked(ctx context.Context, c *readConnection
 			qb.WriteByte(')')
 			rows, err := c.QueryContext(ctx, qb.String(), args...)
 			if err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			for rows.Next() {
 				var id string
 				var rev uint64
 				if err := rows.Scan(&id, &rev); err != nil {
 					rows.Close()
-					return 0, nil, err
+					return 0, err
 				}
 				actualEpochs[id] = rev
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
-				return 0, nil, err
+				return 0, err
 			}
 			rows.Close()
 		}
 		for _, id := range epochKeys {
 			if actualEpochs[id] != basis.Epochs[id] {
-				return 0, nil, errors.New("材料生成后资料已变化，请按原操作接续")
+				return 0, errors.New("材料生成后资料已变化，请按原操作接续")
 			}
 		}
 	}
@@ -423,7 +417,7 @@ func (s *Store) verifyDeliveryBasisLocked(ctx context.Context, c *readConnection
 			inStr := inClause.String()
 			rows, err := c.QueryContext(ctx, "SELECT o.id,o.asset,o.state,g.id FROM organizations o JOIN generations g ON g.seq=o.gen_id WHERE o.id IN ("+inStr+")", args...)
 			if err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			orgStates := make(map[int64][2]string, len(sub))
 			for rows.Next() {
@@ -431,25 +425,23 @@ func (s *Store) verifyDeliveryBasisLocked(ctx context.Context, c *readConnection
 				var assetID, st, gid string
 				if err := rows.Scan(&oid, &assetID, &st, &gid); err != nil {
 					rows.Close()
-					return 0, nil, err
+					return 0, err
 				}
-				if assetID != "" {
-					targets[assetID] = struct{}{}
-				}
+
 				orgStates[oid] = [2]string{st, gid}
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
-				return 0, nil, err
+				return 0, err
 			}
 			rows.Close()
 			for _, orgID := range sub {
 				st, ok := orgStates[orgID]
 				if !ok {
-					return 0, nil, errors.New("派生组织已退役，请重新获取")
+					return 0, errors.New("派生组织已退役，请重新获取")
 				}
 				if st[0] != "active" || (curGen != "" && st[1] != curGen) {
-					return 0, nil, errors.New("派生组织状态已变化，请重新获取")
+					return 0, errors.New("派生组织状态已变化，请重新获取")
 				}
 			}
 			// Root UsedOrgIDs may reference searchable_assets ONLY when basis.AllowArchived is true;
@@ -484,284 +476,46 @@ SELECT EXISTS(
     OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision))
 )`
 			if err := c.QueryRowContext(ctx, cteSQL, args...).Scan(&invalid); err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			if invalid != 0 {
-				return 0, nil, errors.New("派生组织的依赖输入已失效，请重新获取")
+				return 0, errors.New("派生组织的依赖输入已失效，请重新获取")
 			}
-			depRows, err := c.QueryContext(ctx, `WITH RECURSIVE closure(id) AS (
- SELECT id FROM organizations WHERE id IN (`+inStr+`)
- UNION
- SELECT target.id FROM closure x
-  JOIN dependencies d ON d.organization=x.id
-  JOIN organizations o ON o.id=x.id
-  JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active'
- WHERE d.snapshot<>''
-) SELECT DISTINCT d.asset FROM closure x JOIN dependencies d ON d.organization=x.id`, args...)
+			if emit == nil {
+				continue
+			}
+			depRows, err := c.QueryContext(ctx, `WITH RECURSIVE closure(id,root) AS (
+ SELECT id,1 FROM organizations WHERE id IN (`+inStr+`)
+ UNION SELECT target.id,0 FROM closure x JOIN dependencies d ON d.organization=x.id JOIN organizations o ON o.id=x.id
+ JOIN organizations target ON target.gen_id=o.gen_id AND target.asset=d.asset AND target.state='active' WHERE d.snapshot<>''
+) SELECT 0,o.asset,o.source_epoch FROM closure x JOIN organizations o ON o.id=x.id
+ UNION SELECT 0,d.asset,d.source_epoch FROM closure x JOIN dependencies d ON d.organization=x.id
+ UNION SELECT CASE WHEN x.root=1 AND ? THEN 2 ELSE 1 END,json_array(o.asset,o.snapshot),o.id FROM closure x JOIN organizations o ON o.id=x.id`, append(args, basis.AllowArchived)...)
 			if err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			for depRows.Next() {
-				var depAsset string
-				if err := depRows.Scan(&depAsset); err != nil {
+				var m leaseMember
+				if err := depRows.Scan(&m.Kind, &m.ID, &m.Observed); err != nil {
 					depRows.Close()
-					return 0, nil, err
+					return 0, err
 				}
-				if depAsset != "" {
-					targets[depAsset] = struct{}{}
+				if err := emit(m); err != nil {
+					depRows.Close()
+					return 0, err
 				}
 			}
 			if err := depRows.Err(); err != nil {
 				depRows.Close()
-				return 0, nil, err
+				return 0, err
 			}
 			depRows.Close()
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, nil, err
+		return 0, err
 	}
-	return curDelEpoch, targets, nil
-}
-
-// HandleDeliveryLease implements the 4-action continuous delivery lease contract
-// (acquire | renew | reverify | release) under a single writeMu critical section,
-// while maintaining compatibility with empty-action one-shot verification.
-func (s *Store) HandleDeliveryLease(ctx context.Context, req contract.DeliveryLeaseRequest, decodeToken func(string) (DeliveryBasis, error)) (contract.DeliveryLeaseResponse, error) {
-	action := strings.TrimSpace(req.Action)
-	switch action {
-	case "":
-		if decodeToken == nil || strings.TrimSpace(req.Token) == "" {
-			return contract.DeliveryLeaseResponse{}, errors.New("缺少交付凭据")
-		}
-		basis, err := decodeToken(req.Token)
-		if err != nil {
-			return contract.DeliveryLeaseResponse{}, err
-		}
-		if err := s.AuthorizeDeliveryBasis(ctx, basis); err != nil {
-			return contract.DeliveryLeaseResponse{}, err
-		}
-		return contract.DeliveryLeaseResponse{OK: true}, nil
-
-	case contract.DeliveryLeaseAcquire:
-		var basis DeliveryBasis
-		if strings.TrimSpace(req.Token) != "" {
-			if decodeToken == nil {
-				return contract.DeliveryLeaseResponse{}, errors.New("不支持解析交付凭据")
-			}
-			var err error
-			basis, err = decodeToken(req.Token)
-			if err != nil {
-				return contract.DeliveryLeaseResponse{}, err
-			}
-		}
-		ctx = context.WithValue(ctx, skipDeliveryCollectorKey{}, true)
-		c, done, err := s.reader(ctx)
-		if err != nil {
-			return contract.DeliveryLeaseResponse{}, err
-		}
-		defer done()
-		leaseID, err := newID()
-		if err != nil {
-			return contract.DeliveryLeaseResponse{}, err
-		}
-		s.writeMu.Lock()
-		delEpoch, targets, vErr := s.verifyDeliveryBasisLocked(ctx, c, basis)
-		if vErr != nil {
-			s.writeMu.Unlock()
-			return contract.DeliveryLeaseResponse{}, vErr
-		}
-		for _, id := range req.TargetAssetIDs {
-			if trimmed := strings.TrimSpace(id); trimmed != "" {
-				targets[trimmed] = struct{}{}
-			}
-		}
-		now := s.now()
-		exp := now.Add(DefaultDeliveryLeaseTTL)
-		sorted := make([]string, 0, len(targets))
-		for id := range targets {
-			sorted = append(sorted, id)
-		}
-		sort.Strings(sorted)
-		s.deliveryLeasesMu.Lock()
-		s.pruneExpiredDeliveryLeasesLocked(now)
-		s.deliveryLeases[leaseID] = &deliveryLeaseEntry{
-			id:              leaseID,
-			targetAssetIDs:  targets,
-			grantedDelEpoch: delEpoch,
-			expiresAt:       exp,
-		}
-		s.deliveryLeasesMu.Unlock()
-		s.writeMu.Unlock()
-		return contract.DeliveryLeaseResponse{
-			OK:              true,
-			LeaseID:         leaseID,
-			TargetAssetIDs:  sorted,
-			GrantedDelEpoch: delEpoch,
-			ExpiresAtUnixMs: exp.UnixMilli(),
-		}, nil
-
-	case contract.DeliveryLeaseRenew:
-		leaseID := strings.TrimSpace(req.LeaseID)
-		if leaseID == "" {
-			return contract.DeliveryLeaseResponse{}, errors.New("缺少交付租约标识")
-		}
-		now := s.now()
-		exp := now.Add(DefaultDeliveryLeaseTTL)
-		s.deliveryLeasesMu.Lock()
-		s.pruneExpiredDeliveryLeasesLocked(now)
-		entry, ok := s.deliveryLeases[leaseID]
-		if !ok {
-			// Re-register surviving blocked-writer connector across daemon restart!
-			targets := make(map[string]struct{}, len(req.TargetAssetIDs))
-			for _, id := range req.TargetAssetIDs {
-				if trimmed := strings.TrimSpace(id); trimmed != "" {
-					targets[trimmed] = struct{}{}
-				}
-			}
-			entry = &deliveryLeaseEntry{
-				id:              leaseID,
-				targetAssetIDs:  targets,
-				grantedDelEpoch: req.GrantedDelEpoch,
-				expiresAt:       exp,
-			}
-			s.deliveryLeases[leaseID] = entry
-		} else {
-			entry.expiresAt = exp
-			for _, id := range req.TargetAssetIDs {
-				if trimmed := strings.TrimSpace(id); trimmed != "" {
-					entry.targetAssetIDs[trimmed] = struct{}{}
-				}
-			}
-		}
-		delEpoch := entry.grantedDelEpoch
-		s.deliveryLeasesMu.Unlock()
-		return contract.DeliveryLeaseResponse{
-			OK:              true,
-			LeaseID:         leaseID,
-			GrantedDelEpoch: delEpoch,
-			ExpiresAtUnixMs: exp.UnixMilli(),
-		}, nil
-
-	case contract.DeliveryLeaseReverify:
-		leaseID := strings.TrimSpace(req.LeaseID)
-		var basis DeliveryBasis
-		if strings.TrimSpace(req.Token) != "" {
-			if decodeToken == nil {
-				return contract.DeliveryLeaseResponse{}, errors.New("不支持解析交付凭据")
-			}
-			var err error
-			basis, err = decodeToken(req.Token)
-			if err != nil {
-				if leaseID != "" {
-					s.releaseDeliveryLease(leaseID)
-				}
-				return contract.DeliveryLeaseResponse{}, err
-			}
-		}
-		ctx = context.WithValue(ctx, skipDeliveryCollectorKey{}, true)
-		c, done, err := s.reader(ctx)
-		if err != nil {
-			return contract.DeliveryLeaseResponse{}, err
-		}
-		defer done()
-		s.writeMu.Lock()
-		delEpoch, targets, vErr := s.verifyDeliveryBasisLocked(ctx, c, basis)
-		if vErr != nil {
-			if leaseID != "" {
-				s.deliveryLeasesMu.Lock()
-				delete(s.deliveryLeases, leaseID)
-				s.deliveryLeasesMu.Unlock()
-			}
-			s.writeMu.Unlock()
-			s.wakeMaintenance()
-			return contract.DeliveryLeaseResponse{}, vErr
-		}
-		now := s.now()
-		exp := now.Add(DefaultDeliveryLeaseTTL)
-		if leaseID != "" {
-			s.deliveryLeasesMu.Lock()
-			s.pruneExpiredDeliveryLeasesLocked(now)
-			entry, ok := s.deliveryLeases[leaseID]
-			if !ok {
-				entry = &deliveryLeaseEntry{
-					id:             leaseID,
-					targetAssetIDs: targets,
-				}
-				s.deliveryLeases[leaseID] = entry
-			} else {
-				for id := range targets {
-					entry.targetAssetIDs[id] = struct{}{}
-				}
-			}
-			for _, id := range req.TargetAssetIDs {
-				if trimmed := strings.TrimSpace(id); trimmed != "" {
-					entry.targetAssetIDs[trimmed] = struct{}{}
-				}
-			}
-			entry.grantedDelEpoch = delEpoch
-			entry.expiresAt = exp
-			s.deliveryLeasesMu.Unlock()
-		}
-		s.writeMu.Unlock()
-		return contract.DeliveryLeaseResponse{
-			OK:              true,
-			LeaseID:         leaseID,
-			GrantedDelEpoch: delEpoch,
-			ExpiresAtUnixMs: exp.UnixMilli(),
-		}, nil
-
-	case contract.DeliveryLeaseRelease:
-		leaseID := strings.TrimSpace(req.LeaseID)
-		if leaseID != "" {
-			s.releaseDeliveryLease(leaseID)
-		}
-		return contract.DeliveryLeaseResponse{OK: true}, nil
-
-	default:
-		return contract.DeliveryLeaseResponse{}, errors.New("不支持的交付租约动作")
-	}
-}
-
-func (s *Store) releaseDeliveryLease(leaseID string) {
-	s.deliveryLeasesMu.Lock()
-	_, existed := s.deliveryLeases[leaseID]
-	delete(s.deliveryLeases, leaseID)
-	s.deliveryLeasesMu.Unlock()
-	if existed {
-		s.wakeMaintenance()
-	}
-}
-
-func (s *Store) pruneExpiredDeliveryLeasesLocked(now time.Time) {
-	for id, entry := range s.deliveryLeases {
-		if !now.Before(entry.expiresAt) {
-			delete(s.deliveryLeases, id)
-		}
-	}
-}
-
-func (s *Store) hasBlockingDeliveryLease(now time.Time, barrierDelEpoch uint64, targetAssets []string) bool {
-	if !s.leaseObservationReadyAt.IsZero() && now.Before(s.leaseObservationReadyAt) {
-		return true
-	}
-	s.deliveryLeasesMu.Lock()
-	defer s.deliveryLeasesMu.Unlock()
-	s.pruneExpiredDeliveryLeasesLocked(now)
-	if len(s.deliveryLeases) == 0 || len(targetAssets) == 0 {
-		return false
-	}
-	for _, entry := range s.deliveryLeases {
-		if entry.grantedDelEpoch >= barrierDelEpoch {
-			continue
-		}
-		for _, t := range targetAssets {
-			if _, hit := entry.targetAssetIDs[t]; hit {
-				return true
-			}
-		}
-	}
-	return false
+	return curDelEpoch, nil
 }
 
 type SearchCursorStamp struct {

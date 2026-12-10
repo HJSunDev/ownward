@@ -264,7 +264,7 @@ func TestOrganizationPublicationRechecksLeaseAndGeneration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = s.InstallRebuildOrganization(ctx, replacement); e != nil {
+	if e = s.UpsertRebuildOrganization(ctx, replacement, rebuildSourceForTest(t, s, replacement.Asset)); e != nil {
 		t.Fatal(e)
 	}
 	if e = s.ActivateGeneration(ctx, "replacement", c.Generation); e != nil {

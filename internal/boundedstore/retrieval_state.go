@@ -67,29 +67,12 @@ func (s *Store) RecordHeader(ctx context.Context, v OrganizationVersion) (derive
 	if err != nil {
 		return out, sql.ErrNoRows
 	}
-	var blob []byte
-	var asset, snapshot, status, genSpace string
-	var revision, sourceEpoch uint64
-	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, `SELECT h.data,o.asset,o.revision,o.source_epoch,o.snapshot,o.status,g.space
- FROM organization_headers h
- JOIN organizations o ON o.id=h.organization
- JOIN generations g ON g.seq=o.gen_id
- WHERE h.organization=?`, orgID).Scan(&blob, &asset, &revision, &sourceEpoch, &snapshot, &status, &genSpace)
+	err = s.view(ctx, func(q queryer) error {
+		var readErr error
+		out, _, readErr = readOrganizationHeader(ctx, q, orgID, v.Snapshot)
+		return readErr
 	})
-	if e != nil {
-		return out, e
-	}
-	ch, e := decodeCompactHeaderBlob(blob)
-	if e != nil {
-		return out, e
-	}
-	if v.Snapshot != "" {
-		snapshot = v.Snapshot
-	}
-	out = reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace)
-	out.SourceEpoch = sourceEpoch
-	return out, nil
+	return out, err
 }
 
 func (s *Store) PendingAssets(ctx context.Context, limit int) ([]string, error) {

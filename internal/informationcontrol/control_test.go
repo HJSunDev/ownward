@@ -99,7 +99,7 @@ func executePurgeAssetForTest(t *testing.T, p *informationcontrol.Product, ctx c
 func TestControlRevisionBlocksInflightWhilePurgeIsolatesUnrelatedWrites(t *testing.T) {
 	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
+
 	asset, err := p.Create(ctx, contract.CreateInput{Content: "epoch guard target"})
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestControlRevisionBlocksInflightWhilePurgeIsolatesUnrelatedWrites(t *testi
 func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T) {
 	env, c, owner, root := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
+
 	secret := "private-marker-f4b3a980"
 	first, err := p.Create(owner, contract.CreateInput{Content: secret})
 	if err != nil {
@@ -234,7 +234,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	if err != nil || len(secondHits) != 1 || strings.Contains(secondHits[0].Summary, secret) {
 		t.Fatalf("受污染派生摘要未清除: %#v %v", secondHits, err)
 	}
-	p.Close()
+
 	_ = env.kernel.Close()
 	if err := env.store.Close(); err != nil {
 		t.Fatal(err)
@@ -262,7 +262,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t *testing.T) {
 	env, c, ctx, root := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
+
 	created, err := p.Create(ctx, contract.CreateInput{Content: "shared backup record"})
 	if err != nil {
 		t.Fatal(err)
@@ -306,9 +306,8 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t 
 	env1, c1 := openControlEnv(t, target1, false)
 	env2, c2 := openControlEnv(t, target2, false)
 	p1 := informationcontrol.NewProduct(env1.kernel, c1)
-	defer p1.Close()
+
 	p2 := informationcontrol.NewProduct(env2.kernel, c2)
-	defer p2.Close()
 
 	inst1, _ := env1.store.InstanceID(ctx)
 	inst2, _ := env2.store.InstanceID(ctx)
@@ -340,7 +339,7 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t 
 func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
 	env, c, ctx, _ := setup(t)
 	p := informationcontrol.NewProduct(env.kernel, c)
-	defer p.Close()
+
 	first, err := p.Create(ctx, contract.CreateInput{Content: "Lumen uses Beacon."})
 	if err != nil {
 		t.Fatal(err)

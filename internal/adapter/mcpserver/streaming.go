@@ -45,7 +45,7 @@ func NewStreamingStorage(service contract.StreamingProduct, version, dir string,
 	registerStream[SemanticSubmitBatchInput, SemanticSubmitBatchOutput](server, service, "ownward_semantic_submit_batch", DescSemanticSubmitBatch, false, false, true)
 	registerStream[UpdateInput, UpdateOutput](server, service, "ownward_update", DescUpdate, false, false, false)
 	registerStream[CurateInput, CurateOutput](server, service, "ownward_curate", DescCurate, false, false, false)
-	registerStream[PurgeInput, PurgeOutput](server, service, "ownward_purge", DescPurge, false, true, true)
+	registerStream[PurgeInput, PurgeOutput](server, service, "ownward_purge", DescPurge, false, true, false)
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
 	s.bridge = rpcstream.HTTP(h, dir, budget, diskBytes)
 	server.AddReceivingMiddleware(s.bridge.Middleware)

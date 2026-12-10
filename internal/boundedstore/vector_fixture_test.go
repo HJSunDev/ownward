@@ -56,7 +56,7 @@ func TestFrozenVectorFixture(t *testing.T) {
 			if _, e := tx.ExecContext(ctx, "INSERT INTO payloads(id,operation,state) VALUES(?,'fixture','published')", id); e != nil {
 				return e
 			}
-			if _, e := tx.ExecContext(ctx, "INSERT INTO assets VALUES(?,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','information',?,0)", id, id); e != nil {
+			if _, e := tx.ExecContext(ctx, "INSERT INTO assets(id,revision,created,updated,kind,payload) VALUES(?,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','information',?)", id, id); e != nil {
 				return e
 			}
 			res, e := tx.ExecContext(ctx, "INSERT INTO organizations(gen_id,asset,revision,snapshot,state,status,work_id,expected,pub_seq) VALUES(?,?,1,'','active','ready','',0,?)", genSeq, id, i+1)

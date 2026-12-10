@@ -57,6 +57,12 @@ func (s controlHTTPServer) StoreID() string {
 	return ""
 }
 
+func (s controlHTTPServer) DeliveryEndpointReady() {
+	if st := s.store(); st != nil {
+		st.DeliveryEndpointReady()
+	}
+}
+
 func (s controlHTTPServer) HasPendingPurge(ctx context.Context) bool {
 	st := s.store()
 	if st == nil {
@@ -203,7 +209,7 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 					return
 				}
 			case contract.DeliveryLeaseAcquire:
-				if strings.TrimSpace(in.Token) == "" && len(in.TargetAssetIDs) == 0 {
+				if strings.TrimSpace(in.Token) == "" || in.LeaseID != "" {
 					http.Error(w, "invalid delivery acquire request", http.StatusBadRequest)
 					return
 				}

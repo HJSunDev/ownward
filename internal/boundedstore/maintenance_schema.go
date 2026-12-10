@@ -27,7 +27,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS derived_reclaim_done AFTER DELETE ON derived_reclaim BEGIN DELETE FROM reclaim_estimates WHERE kind=OLD.kind AND id=OLD.id; END;
 CREATE TRIGGER IF NOT EXISTS derived_reclaim_progress AFTER DELETE ON organization_chunks BEGIN UPDATE reclaim_estimates SET bytes=max(0,bytes-length(OLD.bytes)) WHERE kind='organization' AND id=CAST(OLD.organization AS TEXT); END;
 CREATE TRIGGER IF NOT EXISTS derived_reclaim_header_progress AFTER DELETE ON organization_headers BEGIN UPDATE reclaim_estimates SET bytes=max(0,bytes-length(OLD.data)) WHERE kind='organization' AND id=CAST(OLD.organization AS TEXT); END;
-CREATE TRIGGER IF NOT EXISTS payload_stage_owner AFTER INSERT ON payloads BEGIN INSERT INTO staging_owners SELECT 'payload',NEW.id,value FROM store_meta WHERE key='run_epoch'; END;
+CREATE TRIGGER IF NOT EXISTS payload_stage_owner AFTER INSERT ON payloads WHEN NEW.state<>'published' BEGIN INSERT INTO staging_owners SELECT 'payload',NEW.id,value FROM store_meta WHERE key='run_epoch'; END;
 CREATE TRIGGER IF NOT EXISTS payload_stage_published AFTER UPDATE OF state ON payloads WHEN NEW.state='published' BEGIN DELETE FROM staging_owners WHERE kind='payload' AND id=NEW.id; END;
 CREATE TRIGGER IF NOT EXISTS organization_stage_owner AFTER INSERT ON organizations WHEN NEW.state<>'active' BEGIN INSERT INTO staging_owners SELECT 'organization',CAST(NEW.id AS TEXT),value FROM store_meta WHERE key='run_epoch'; END;
 CREATE TRIGGER IF NOT EXISTS organization_stage_published AFTER UPDATE OF state ON organizations WHEN NEW.state='active' BEGIN DELETE FROM staging_owners WHERE kind='organization' AND id=CAST(NEW.id AS TEXT); END;
@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS purge_targets(
  operation TEXT NOT NULL REFERENCES purge_operations(id),
  asset TEXT NOT NULL, revision INTEGER NOT NULL,
  barrier_source_epoch INTEGER NOT NULL DEFAULT 0,
+ affected_versions INTEGER NOT NULL DEFAULT 0 CHECK(affected_versions BETWEEN 0 AND 3),
  PRIMARY KEY(operation,asset)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS purge_target_asset ON purge_targets(asset,operation);
 CREATE TABLE IF NOT EXISTS scrub_payloads(

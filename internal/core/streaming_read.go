@@ -27,7 +27,7 @@ type runeCounter struct {
 // payload is streamed only on request. The enclosing delivery guards both
 // representations with the same source epoch and current authorization.
 func (s *StreamingAssets) writeOriginal(ctx context.Context, w io.Writer, id string, include bool) error {
-	revision, err := s.Store.OriginalRevision(ctx, id)
+	revision, ref, err := s.Store.OriginalIdentity(ctx, id, false)
 	if err != nil || revision == 0 {
 		return err
 	}
@@ -35,6 +35,12 @@ func (s *StreamingAssets) writeOriginal(ctx context.Context, w io.Writer, id str
 		return err
 	}
 	if err = writeJSON(w, revision); err != nil {
+		return err
+	}
+	if _, err = io.WriteString(w, `,"original_ref":`); err != nil {
+		return err
+	}
+	if err = writeJSON(w, ref); err != nil {
 		return err
 	}
 	if include {

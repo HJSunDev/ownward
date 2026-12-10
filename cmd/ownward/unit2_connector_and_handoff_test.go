@@ -98,7 +98,6 @@ func newUnit2StreamingConnectorEnv(t *testing.T) unit2StreamingConnectorEnv {
 	c := informationcontrol.New(auth)
 	p := informationcontrol.NewProduct(kernel, c)
 	t.Cleanup(func() {
-		p.Close()
 		_ = kernel.Close()
 		_ = store.Close()
 	})

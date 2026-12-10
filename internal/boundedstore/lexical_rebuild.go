@@ -791,7 +791,38 @@ func (s *Store) hasBlockingLexicalWorkspacesForDelEpoch(ctx context.Context, bar
 	return false, nil
 }
 
-func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.DB, assetID, payloadID string) (int64, []lexicalContextRow, map[[32]byte]int64, bool, error) {
+// A missing payload midway through a read can surface as a parser or EOF error.
+func (s *Store) classifyLexicalRead(ctx context.Context, id string, revision uint64, payload string, cause error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var current bool
+	err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM searchable_assets WHERE id=? AND revision=? AND payload=?)", id, revision, payload).Scan(&current)
+	})
+	if err != nil {
+		return err
+	}
+	if !current {
+		return ErrNotFound
+	}
+	if errors.Is(cause, ErrNotFound) {
+		return errors.New("现行资产缺少应有载荷")
+	}
+	return cause
+}
+
+func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.DB, assetID string, revision uint64, payloadID string) (count int64, ctxRows []lexicalContextRow, termCounts map[[32]byte]int64, didSpill bool, failure error) {
+	defer func(inputScratch *sql.DB) {
+		if failure != nil {
+			failure = s.classifyLexicalRead(ctx, assetID, revision, payloadID, failure)
+			if inputScratch != nil {
+				if _, err := inputScratch.ExecContext(context.WithoutCancel(ctx), "DELETE FROM doc_terms"); err != nil {
+					failure = err
+				}
+			}
+		}
+	}(scratchDB)
 	var detailsBytes int64
 	err := s.view(ctx, func(q queryer) error {
 		e := q.QueryRowContext(ctx, "SELECT details_bytes FROM payloads WHERE id=?", payloadID).Scan(&detailsBytes)
@@ -873,7 +904,7 @@ func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.
 	if err = retrieval.VisitTermDigests(strings.NewReader(assetID), visit); err != nil {
 		return 0, nil, nil, false, err
 	}
-	r0, err := s.openPayloadPart(ctx, payloadID, 0)
+	r0, err := s.openSelectedPart(ctx, assetID, revision, payloadID, 0, true)
 	if err != nil {
 		return 0, nil, nil, false, err
 	}
@@ -885,7 +916,7 @@ func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.
 
 	var contexts []lexicalContextRow
 	if detailsBytes > 2 && detailsBytes <= 16*1024 {
-		r1, oErr := s.openPayloadPart(ctx, payloadID, 1)
+		r1, oErr := s.openSelectedPart(ctx, assetID, revision, payloadID, 1, true)
 		if oErr != nil {
 			return 0, nil, nil, false, oErr
 		}
@@ -945,7 +976,7 @@ func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.
 	}
 
 	if detailsBytes > 2 {
-		r1, oErr := s.openPayloadPart(ctx, payloadID, 1)
+		r1, oErr := s.openSelectedPart(ctx, assetID, revision, payloadID, 1, true)
 		if oErr != nil {
 			return 0, nil, nil, false, oErr
 		}
@@ -1034,14 +1065,14 @@ func (s *Store) acquireLexicalRebuildBudget(ctx context.Context, bytes int64) (f
 	return b.AcquireBackground(ctx, bytes)
 }
 
-func (s *Store) computePayloadExpectedDigest(ctx context.Context, scratchDB *sql.DB, assetID, payloadID string) (lexicalExpectedDigest, error) {
+func (s *Store) computePayloadExpectedDigest(ctx context.Context, scratchDB *sql.DB, assetID string, revision uint64, payloadID string) (lexicalExpectedDigest, error) {
 	release, err := s.acquireLexicalRebuildBudget(ctx, 512*1024)
 	if err != nil {
 		return lexicalExpectedDigest{}, err
 	}
 	defer release()
 
-	length, contexts, terms, spilled, err := s.extractAuthoritativeLexical(ctx, scratchDB, assetID, payloadID)
+	length, contexts, terms, spilled, err := s.extractAuthoritativeLexical(ctx, scratchDB, assetID, revision, payloadID)
 	if err != nil {
 		return lexicalExpectedDigest{}, err
 	}
@@ -1117,7 +1148,7 @@ func (s *Store) repairPayloadLexicalAtomic(ctx context.Context, scratchDB *sql.D
 		scratchDB = ownSession.db
 	}
 
-	length, contexts, terms, spilled, err := s.extractAuthoritativeLexical(ctx, scratchDB, assetID, payloadStr)
+	length, contexts, terms, spilled, err := s.extractAuthoritativeLexical(ctx, scratchDB, assetID, revision, payloadStr)
 	if err != nil {
 		return err
 	}
@@ -1276,7 +1307,7 @@ func (s *Store) repairPayloadLexicalAtomic(ctx context.Context, scratchDB *sql.D
 }
 
 func (s *Store) ensureAssetLexicalExact(ctx context.Context, scratchDB *sql.DB, assetID string, revision uint64, payloadStr string) error {
-	exp, err := s.computePayloadExpectedDigest(ctx, scratchDB, assetID, payloadStr)
+	exp, err := s.computePayloadExpectedDigest(ctx, scratchDB, assetID, revision, payloadStr)
 	if err != nil {
 		return err
 	}
@@ -1406,6 +1437,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 		payload      string
 		contentBytes int64
 		detailsBytes int64
+		digest       string
 	}
 	reusableTerms := make(map[[32]byte]int64, 512)
 	computeInMemoryDigest := func(assetID string, part0, part1 []byte) (lexicalExpectedDigest, bool, error) {
@@ -1485,7 +1517,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 		}
 		var batch []liveAssetRow
 		err := s.view(ctx, func(q queryer) error {
-			rows, e := q.QueryContext(ctx, `SELECT a.id, a.revision, a.payload, p.content_bytes, p.details_bytes
+			rows, e := q.QueryContext(ctx, `SELECT a.id, a.revision, a.payload, p.content_bytes, p.details_bytes,p.digest
 				FROM searchable_assets a
 				JOIN payloads p ON p.id = a.payload
 				WHERE a.id>? ORDER BY a.id LIMIT 64`, cursor)
@@ -1495,7 +1527,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 			defer rows.Close()
 			for rows.Next() {
 				var r liveAssetRow
-				if sErr := rows.Scan(&r.id, &r.revision, &r.payload, &r.contentBytes, &r.detailsBytes); sErr != nil {
+				if sErr := rows.Scan(&r.id, &r.revision, &r.payload, &r.contentBytes, &r.detailsBytes, &r.digest); sErr != nil {
 					return sErr
 				}
 				batch = append(batch, r)
@@ -1568,9 +1600,20 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 			}
 			for _, r := range smallGroup {
 				buf := byPayload[r.payload]
-				if buf != nil {
+				if buf != nil && int64(len(buf.part0)) == r.contentBytes && int64(len(buf.part1)) == r.detailsBytes {
+					if len(r.digest) == 64 && !strings.EqualFold(fmt.Sprintf("%x", sha256.Sum256(buf.part0)), r.digest) {
+						e := s.classifyLexicalRead(ctx, r.id, r.revision, r.payload, errors.New("现行内容摘要不符"))
+						if errors.Is(e, ErrNotFound) {
+							continue
+						}
+						return e
+					}
 					exp, ok, dErr := computeInMemoryDigest(r.id, buf.part0, buf.part1)
 					if dErr != nil {
+						dErr = s.classifyLexicalRead(ctx, r.id, r.revision, r.payload, dErr)
+						if errors.Is(dErr, ErrNotFound) {
+							continue
+						}
 						return dErr
 					}
 					if ok {
@@ -1578,7 +1621,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 						continue
 					}
 				}
-				exp, cErr := s.computePayloadExpectedDigest(ctx, l.db, r.id, r.payload)
+				exp, cErr := s.computePayloadExpectedDigest(ctx, l.db, r.id, r.revision, r.payload)
 				if errors.Is(cErr, ErrNotFound) {
 					continue
 				}
@@ -1607,7 +1650,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 			if err := flushSmallGroup(); err != nil {
 				return err
 			}
-			exp, cErr := s.computePayloadExpectedDigest(ctx, l.db, r.id, r.payload)
+			exp, cErr := s.computePayloadExpectedDigest(ctx, l.db, r.id, r.revision, r.payload)
 			if errors.Is(cErr, ErrNotFound) {
 				continue
 			}
@@ -2123,17 +2166,14 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 	return s.pruneOrphanLexicalData(parentCtx)
 }
 
-func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, limit int) ([]struct {
+type lexicalAssetVersion struct {
 	id       string
 	revision uint64
 	payload  string
-}, int, error) {
-	type item struct {
-		id       string
-		revision uint64
-		payload  string
-	}
-	var out []item
+}
+
+func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, limit int) ([]lexicalAssetVersion, int, error) {
+	var out []lexicalAssetVersion
 	total := 0
 	cursor := ""
 	checkStmt, err := l.db.PrepareContext(ctx, "SELECT EXISTS(SELECT 1 FROM verified_assets WHERE asset=? AND revision=? AND payload=?)")
@@ -2146,7 +2186,7 @@ func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, li
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		var page []item
+		var page []lexicalAssetVersion
 		err := l.store.view(ctx, func(q queryer) error {
 			rows, e := q.QueryContext(ctx, `SELECT id, revision, payload FROM searchable_assets a
 				WHERE a.id>? ORDER BY a.id LIMIT 2048`, cursor)
@@ -2155,7 +2195,7 @@ func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, li
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var it item
+				var it lexicalAssetVersion
 				if sErr := rows.Scan(&it.id, &it.revision, &it.payload); sErr != nil {
 					return sErr
 				}
@@ -2176,30 +2216,19 @@ func (l *LexicalRebuildSession) scanUnverifiedLiveAssets(ctx context.Context, li
 			}
 			if !ok {
 				total++
-				if limit <= 0 || len(out) < limit {
+				if len(out) < limit {
 					out = append(out, it)
 				}
 			}
 		}
 		cursor = page[len(page)-1].id
 	}
-	res := make([]struct {
-		id       string
-		revision uint64
-		payload  string
-	}, len(out))
-	for i, v := range out {
-		res[i].id = v.id
-		res[i].revision = v.revision
-		res[i].payload = v.payload
-	}
-	return res, total, nil
+	return out, total, nil
 }
 
-// CatchUpOnline verifies/repairs live assets added or modified since the bulk
-// online pass until the remaining unverified delta fits well inside the brief
-// barrier budget.
-func (l *LexicalRebuildSession) CatchUpOnline(parentCtx context.Context, maxBarrierDelta int) (rem int, retErr error) {
+// CatchUpOnline verifies at most one bounded batch and counts the remaining
+// work against current payload identities. Concurrent replacements are seen on the next pass.
+func (l *LexicalRebuildSession) CatchUpOnline(parentCtx context.Context) (rem int, retErr error) {
 	ctx, endOp, err := l.beginOp(parentCtx)
 	if err != nil {
 		return 0, err
@@ -2213,60 +2242,39 @@ func (l *LexicalRebuildSession) CatchUpOnline(parentCtx context.Context, maxBarr
 	if err != nil {
 		return 0, err
 	}
-	if total <= maxBarrierDelta {
-		return total, nil
+	if total == 0 {
+		return 0, l.store.pruneOrphanLexicalDataMode(ctx, false)
 	}
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if e := l.store.ensureAssetLexicalExact(parentCtx, l.db, it.id, it.revision, it.payload); e != nil {
-			if l.WasEvicted() {
-				return 0, fmt.Errorf("%w: 词法重建工作库已让出以完成遗忘清理", ErrRebuildBusyRetryable)
-			}
-			if errors.Is(e, ErrNotFound) {
-				continue
-			}
-			if _, dErr := l.db.ExecContext(context.WithoutCancel(parentCtx), "DELETE FROM doc_terms"); dErr != nil {
-				l.markScratchCleanupPending()
-			}
-			return 0, e
-		}
-		if _, e := l.db.ExecContext(ctx, "INSERT OR IGNORE INTO verified_assets(asset, revision, payload) VALUES(?,?,?)", it.id, it.revision, it.payload); e != nil {
-			return 0, e
+		if err := l.verifySelectedVersion(ctx, it); err != nil {
+			return 0, err
 		}
 	}
 	_, remaining, err := l.scanUnverifiedLiveAssets(ctx, 1)
+	if err == nil && remaining == 0 {
+		err = l.store.pruneOrphanLexicalDataMode(ctx, false)
+	}
 	return remaining, err
 }
 
-// VerifyBarrierDelta runs under BeginRebuildBarrier and processes ONLY the
-// unverified delta since the online passes (0 items when idle), avoiding any
-// corpus-wide postings or streamjson scan while ordinary writes are paused.
-func (l *LexicalRebuildSession) VerifyBarrierDelta(barrierCtx context.Context) (retErr error) {
-	ctx, endOp, err := l.beginOp(barrierCtx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		endOp()
-		retErr = l.normalizeErr(retErr)
-	}()
-
-	items, _, err := l.scanUnverifiedLiveAssets(ctx, 0)
-	if err != nil {
-		return err
-	}
-	for _, it := range items {
-		if e := l.store.ensureAssetLexicalExact(barrierCtx, l.db, it.id, it.revision, it.payload); e != nil {
-			if l.WasEvicted() {
-				return fmt.Errorf("%w: 词法重建工作库已让出以完成遗忘清理", ErrRebuildBusyRetryable)
-			}
-			return fmt.Errorf("候选世代资产 %s 词法索引恢复失败: %w", it.id, e)
+func (l *LexicalRebuildSession) verifySelectedVersion(ctx context.Context, it lexicalAssetVersion) error {
+	if e := l.store.ensureAssetLexicalExact(ctx, l.db, it.id, it.revision, it.payload); e != nil {
+		if l.WasEvicted() {
+			return fmt.Errorf("%w: 词法重建工作库已让出以完成遗忘清理", ErrRebuildBusyRetryable)
 		}
-		if _, e := l.db.ExecContext(ctx, "INSERT OR IGNORE INTO verified_assets(asset, revision, payload) VALUES(?,?,?)", it.id, it.revision, it.payload); e != nil {
-			return e
+		if errors.Is(e, ErrNotFound) {
+			return nil
 		}
+		if _, dErr := l.db.ExecContext(context.WithoutCancel(ctx), "DELETE FROM doc_terms"); dErr != nil {
+			l.markScratchCleanupPending()
+		}
+		return e
 	}
-	return l.store.pruneOrphanLexicalDataMode(barrierCtx, false)
+	if _, e := l.db.ExecContext(ctx, "INSERT OR IGNORE INTO verified_assets(asset, revision, payload) VALUES(?,?,?)", it.id, it.revision, it.payload); e != nil {
+		return e
+	}
+	return nil
 }

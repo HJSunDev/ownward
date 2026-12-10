@@ -150,6 +150,9 @@ func (t textFile) Open(context.Context) (io.ReadCloser, error) {
 	return io.NopCloser(io.NewSectionReader(t.readerAt(), 0, t.size)), nil
 }
 func (s *Store) spoolContent(ctx context.Context, m contract.AssetMeta) (textFile, error) {
+	return s.spoolContentScope(ctx, m, false)
+}
+func (s *Store) spoolContentScope(ctx context.Context, m contract.AssetMeta, includeArchived bool) (textFile, error) {
 	var out textFile
 	if m.ContentBytes >= 0 && m.ContentBytes <= 32768 {
 		memQuota := max(int64(1), m.ContentBytes)
@@ -157,7 +160,7 @@ func (s *Store) spoolContent(ctx context.Context, m contract.AssetMeta) (textFil
 		if bErr != nil {
 			return out, bErr
 		}
-		r, e := s.OpenContent(ctx, m.ID, m.Revision)
+		r, e := s.OpenContentScope(ctx, m.ID, m.Revision, includeArchived)
 		if e != nil {
 			release()
 			return out, e
@@ -191,7 +194,7 @@ func (s *Store) spoolContent(ctx context.Context, m contract.AssetMeta) (textFil
 	if e != nil {
 		return out, e
 	}
-	r, e := s.OpenContent(ctx, m.ID, m.Revision)
+	r, e := s.OpenContentScope(ctx, m.ID, m.Revision, includeArchived)
 	if e != nil {
 		f.Close()
 		return out, e

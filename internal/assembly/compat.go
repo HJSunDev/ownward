@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
+
 	"strings"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
@@ -166,87 +166,19 @@ func AssessCompatibility(ins boundedstore.DeploymentInspection, target boundedst
 		return v
 	}
 
-	if !ins.StructureValid {
-		v.Action = ActionReject
-		if ins.StructureIssue != "" {
-			v.Message = "资料库结构校验未通过：" + ins.StructureIssue
-		} else {
-			v.Message = "资料库结构无效，拒绝打开"
-		}
-		return v
-	}
-
-	srcContract := boundedstore.DataContract{
-		StorageFormat:    boundedstore.StorageFormatV1,
-		SQLiteFormat:     ins.SQLiteFormat,
-		MinSQLiteFormat:  boundedstore.MinSQLiteFormat,
-		AssetSchema:      boundedstore.AssetSchemaV1,
-		ControlSchemas:   target.ControlSchemas,
-		DerivedSchema:    boundedstore.CurrentDerivedSchema,
-		DerivedLayout:    boundedstore.CurrentDerivedLayout,
-		VectorSpace:      ins.ActiveVectorSpace,
-		VectorDimensions: ins.ActiveVectorDimensions,
-	}
-	if ins.HasStoreCompat {
-		if val, ok := ins.StoreCompat["storage_format"]; ok && val != "" {
-			srcContract.StorageFormat = val
-		}
-		if val, ok := ins.StoreCompat["asset_schema"]; ok && val != "" {
-			srcContract.AssetSchema = val
-		}
-		if val, ok := ins.StoreCompat["vector_capability"]; ok && val != "" {
-			srcContract.VectorCapability = val
-		}
-		if val, ok := ins.StoreCompat["derived_schema"]; ok && val != "" {
-			srcContract.DerivedSchema = val
-		}
-		if val, ok := ins.StoreCompat["derived_layout"]; ok && val != "" {
-			parsed, err := strconv.Atoi(val)
-			if err != nil || parsed < 1 {
-				v.Action = ActionReject
-				v.Message = fmt.Sprintf("资料库记录的派生布局代次无效：%q", val)
-				return v
-			}
-			srcContract.DerivedLayout = parsed
-		}
-	}
-	v.SourceContract = srcContract
-
-	if srcContract.StorageFormat != target.StorageFormat || srcContract.AssetSchema != target.AssetSchema {
-		v.Action = ActionReject
-		v.Message = fmt.Sprintf("资料库权威契约与当前程序不兼容（storage=%s, asset=%s）", srcContract.StorageFormat, srcContract.AssetSchema)
-		return v
-	}
-	if !ins.HasControl || ins.ControlState.InformationControl == nil || strings.TrimSpace(ins.ControlState.InformationControl.SystemID) == "" {
-		v.Action = ActionReject
-		v.Message = "资料库缺少唯一的权威控制头记录，拒绝打开或按新体系初始化"
-		return v
-	}
-	if !ins.HasAccessHeader || ins.AccessSystemID != strings.TrimSpace(ins.ControlState.InformationControl.SystemID) {
-		v.Action = ActionReject
-		v.Message = "资料库权威控制头与访问控制头体系身份不一致，拒绝打开"
-		return v
-	}
-	knownControl := false
-	for _, cs := range target.ControlSchemas {
-		if ins.ControlState.Schema == cs {
-			knownControl = true
-			break
-		}
-	}
-	if !knownControl {
-		v.Action = ActionReject
-		v.Message = fmt.Sprintf("不支持的权威控制状态版本 %q", ins.ControlState.Schema)
-		return v
-	}
-	if err := ins.ControlState.Validate(); err != nil {
+	srcContract, err := boundedstore.AuthoritativeContract(ins, target)
+	if err != nil {
 		v.Action = ActionReject
 		v.Message = err.Error()
 		return v
 	}
-	if srcContract.DerivedLayout > target.DerivedLayout {
-		v.Action = ActionReject
-		v.Message = fmt.Sprintf("资料库派生布局代次（%d）高于当前程序支持上限（%d），请升级程序", srcContract.DerivedLayout, target.DerivedLayout)
+	v.SourceContract = srcContract
+	if ins.DerivedShapeIssue != "" {
+		v.Action = ActionUpgradeRequired
+		v.Reasons = []string{ReasonDerivedLayoutRebuild}
+		v.RequiresPause = true
+		v.RebuildsVectors = true
+		v.Message = "派生或运行态形态与本版不同，需离线重建：" + ins.DerivedShapeIssue
 		return v
 	}
 

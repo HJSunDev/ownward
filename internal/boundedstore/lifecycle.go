@@ -1,7 +1,6 @@
 package boundedstore
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -30,7 +29,7 @@ func validateRedactReplacement(repl string) error {
 		return nil
 	}
 	if !validRedactReplacementRE.MatchString(repl) {
-		return errors.New("局部脱敏替换占位符仅允许空串或形如 [REDACTED] 的短标签")
+		return redactConflict("局部脱敏替换占位符仅允许空串或形如 [REDACTED] 的短标签")
 	}
 	return nil
 }
@@ -203,7 +202,7 @@ func (src storePartSource) Open(ctx context.Context) (io.ReadCloser, error) {
 		_, rc, err := src.store.OpenOriginalScope(ctx, src.id, false, src.includeArchived)
 		return rc, err
 	}
-	return src.store.OpenContentScope(ctx, src.id, src.revision, src.includeArchived)
+	return src.store.OpenContentForUpdate(ctx, src.id, src.revision, src.includeArchived)
 }
 
 type patternMatch struct {
@@ -727,7 +726,7 @@ func streamResolveRuneSpansBatch(ctx context.Context, src contract.ContentSource
 	}
 	for i := range queries {
 		if !queries[i].foundStart || !queries[i].foundEnd {
-			return errors.New("字符区间越界")
+			return redactConflict("字符区间越界")
 		}
 		if !queries[i].foundSuff {
 			queries[i].suffEndByte = curByte
@@ -766,26 +765,6 @@ func copySourceToBufferedFile(ctx context.Context, scratchDir string, budget *re
 	return f, n, nil
 }
 
-func countRunesReader(ctx context.Context, r io.Reader) (int64, error) {
-	br := bufio.NewReaderSize(r, 8192)
-	var count int64
-	for {
-		if count%8192 == 0 {
-			if err := ctx.Err(); err != nil {
-				return 0, err
-			}
-		}
-		_, _, err := br.ReadRune()
-		if err == io.EOF {
-			return count, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		count++
-	}
-}
-
 func matchBufferedFilePattern(
 	ctx context.Context,
 	haystack *resourcebudget.File,
@@ -800,161 +779,10 @@ func matchBufferedFilePattern(
 	return matchBufferedFilePatternOpts(ctx, haystack, haystackSize, openPref, prefLen, openExact, exactLen, openSuff, suffLen, true)
 }
 
-func matchBufferedFilePatternOpts(
-	ctx context.Context,
-	haystack *resourcebudget.File,
-	haystackSize int64,
-	openPref func() io.Reader,
-	prefLen int64,
-	openExact func() io.Reader,
-	exactLen int64,
-	openSuff func() io.Reader,
-	suffLen int64,
-	needRunes bool,
-) (patternMatch, error) {
-	var res patternMatch
-	if exactLen <= 0 {
-		return res, errors.New("定位原文不能为空")
-	}
-	size := prefLen + exactLen + suffLen
-	if size > haystackSize {
-		return res, nil
-	}
-	openPattern := func() io.Reader {
-		return io.MultiReader(openPref(), openExact(), openSuff())
-	}
-	if bodyMem, ok := haystack.InMemoryBytes(); ok && size <= int64(ChunkBytes) {
-		patBuf, rel, err := acquireWorkBuffer(ctx, int(size))
-		if err != nil {
-			return res, err
-		}
-		defer rel()
-		if _, err := io.ReadFull(openPattern(), patBuf); err != nil {
-			return res, err
-		}
-		searchFrom := 0
-		for searchFrom <= len(bodyMem)-len(patBuf) {
-			idx := bytes.Index(bodyMem[searchFrom:], patBuf)
-			if idx < 0 {
-				break
-			}
-			pos := searchFrom + idx
-			res.count++
-			if res.count == 1 {
-				exactOff := pos + int(prefLen)
-				res.startByte = int64(exactOff)
-				res.endByte = res.startByte + exactLen
-				if needRunes {
-					res.startRune = int64(utf8.RuneCount(bodyMem[:exactOff]))
-					res.endRune = res.startRune + int64(utf8.RuneCount(patBuf[int(prefLen):int(prefLen+exactLen)]))
-				}
-			}
-			if res.count >= 2 {
-				return res, nil
-			}
-			searchFrom = pos + 1
-		}
-		return res, nil
-	}
-
-	workBuf, rel, err := acquireWorkBuffer(ctx, 4*ChunkBytes)
-	if err != nil {
-		return res, err
-	}
-	defer rel()
-	left := workBuf[:ChunkBytes]
-	right := workBuf[ChunkBytes : 2*ChunkBytes]
-
-	const base uint64 = 16777619
-	var wanted, power uint64
-	power = 1
-	patReader := bufio.NewReaderSize(openPattern(), ChunkBytes)
-	for i := int64(0); i < size; i++ {
-		if i%int64(ChunkBytes) == 0 {
-			if err := ctx.Err(); err != nil {
-				return res, err
-			}
-		}
-		v, rErr := patReader.ReadByte()
-		if rErr != nil {
-			return res, rErr
-		}
-		wanted = wanted*base + uint64(v) + 1
-		if i < size-1 {
-			power *= base
-		}
-	}
-
-	incoming := bufio.NewReaderSize(io.NewSectionReader(haystack, 0, haystackSize), ChunkBytes)
-	outgoing := bufio.NewReaderSize(io.NewSectionReader(haystack, 0, haystackSize), ChunkBytes)
-	var hash uint64
-	var firstExactOff int64
-	for pos := int64(0); pos < haystackSize; pos++ {
-		if pos%int64(ChunkBytes) == 0 {
-			if err := ctx.Err(); err != nil {
-				return res, err
-			}
-		}
-		v, rErr := incoming.ReadByte()
-		if rErr != nil {
-			return res, rErr
-		}
-		if pos >= size {
-			old, oErr := outgoing.ReadByte()
-			if oErr != nil {
-				return res, oErr
-			}
-			hash -= (uint64(old) + 1) * power
-		}
-		hash = hash*base + uint64(v) + 1
-		if pos+1 < size || hash != wanted {
-			continue
-		}
-		offset := pos + 1 - size
-		actual := io.NewSectionReader(haystack, offset, size)
-		expected := openPattern()
-		equal := true
-		for remain := size; remain > 0; {
-			step := int(min(remain, int64(ChunkBytes)))
-			if _, rErr = io.ReadFull(actual, left[:step]); rErr != nil {
-				return res, rErr
-			}
-			if _, rErr = io.ReadFull(expected, right[:step]); rErr != nil {
-				return res, rErr
-			}
-			if !bytes.Equal(left[:step], right[:step]) {
-				equal = false
-				break
-			}
-			remain -= int64(step)
-		}
-		if equal {
-			res.count++
-			if res.count == 1 {
-				firstExactOff = offset + prefLen
-			}
-			if res.count >= 2 {
-				return res, nil
-			}
-		}
-	}
-	if res.count == 1 {
-		res.startByte = firstExactOff
-		res.endByte = firstExactOff + exactLen
-		if needRunes {
-			startR, cErr := countRunesReader(ctx, io.NewSectionReader(haystack, 0, firstExactOff))
-			if cErr != nil {
-				return res, cErr
-			}
-			exactR, eErr := countRunesReader(ctx, openExact())
-			if eErr != nil {
-				return res, eErr
-			}
-			res.startRune = startR
-			res.endRune = startR + exactR
-		}
-	}
-	return res, nil
+func matchBufferedFilePatternOpts(ctx context.Context, haystack *resourcebudget.File, haystackSize int64,
+	openPref func() io.Reader, prefLen int64, openExact func() io.Reader, exactLen int64, openSuff func() io.Reader, suffLen int64, needRunes bool) (patternMatch, error) {
+	m, err := streamjson.MatchBufferedSelector(ctx, haystack, haystackSize, openPref, prefLen, openExact, exactLen, openSuff, suffLen, needRunes)
+	return patternMatch{m.Count, m.StartByte, m.EndByte, m.StartRune, m.EndRune}, err
 }
 
 func matchSourcesOnBufferedBody(
@@ -1157,48 +985,19 @@ func RewriteDetailsStreamForSplices(
 				if cErr != nil {
 					return cErr
 				}
-				typNode, ok, fErr := item.Field("type")
-				if fErr != nil || !ok {
-					return errors.New("关系缺少类型")
+				link, selNode, err := ParseExplicitLink(ctx, item, selfID, true, ord)
+				if err != nil {
+					return err
 				}
-				relType, sErr := typNode.String(256)
-				if sErr != nil {
-					return sErr
-				}
-				relType = strings.TrimSpace(relType)
-				tgtNode, ok, fErr := item.Field("target_id")
-				if fErr != nil || !ok {
-					return errors.New("关系缺少目标")
-				}
-				target, sErr := tgtNode.String(512)
-				if sErr != nil {
-					return sErr
-				}
-				target = strings.TrimSpace(target)
-				if target == "$self" {
-					target = selfID
-				}
-				qualifies := relType == "qualifies"
-
-				selNode, hasSel, fErr := item.Field("selector")
-				if fErr != nil {
-					return fErr
-				}
-				hasExact := false
+				relType, target := link.Type, link.Target
+				hasExact := selNode.Kind != 0
 				var exactNode streamjson.Node
-				if hasSel && selNode.Kind == '{' {
-					exactNode, hasExact, fErr = selNode.Field("exact")
-					if fErr != nil {
-						return fErr
-					}
-					if hasExact {
-						hasExact, fErr = stringNodeHasBytes(ctx, exactNode)
-						if fErr != nil {
-							return fErr
-						}
+				if hasExact {
+					exactNode, _, err = selNode.Field("exact")
+					if err != nil {
+						return err
 					}
 				}
-
 				writeRelPrefix := func() error {
 					if !wroteHeader {
 						if !first {
@@ -1236,12 +1035,7 @@ func RewriteDetailsStreamForSplices(
 					if _, e := io.WriteString(w, "}"); e != nil {
 						return e
 					}
-					if e := linkStream.Append(ctx, ExplicitLink{
-						Ordinal:   ord,
-						Target:    target,
-						Type:      relType,
-						Qualifies: qualifies,
-					}); e != nil {
+					if e := linkStream.Append(ctx, link); e != nil {
 						return e
 					}
 					ord++
@@ -1350,7 +1144,7 @@ func RewriteDetailsStreamForSplices(
 					Ordinal:   ord,
 					Target:    target,
 					Type:      relType,
-					Qualifies: qualifies,
+					Qualifies: link.Qualifies,
 					StartRune: newStart,
 					EndRune:   newEnd,
 				}); e != nil {
@@ -1398,7 +1192,7 @@ func RewriteDetailsStreamForSplices(
 
 func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, spans []contract.PurgeSpan) ([]byteSplice, error) {
 	if len(spans) == 0 || len(spans) > 64 {
-		return nil, errors.New("单条资产局部脱敏区间数量须在 1 至 64 之间")
+		return nil, redactConflict("单条资产局部脱敏区间数量须在 1 至 64 之间")
 	}
 	out := make([]byteSplice, 0, len(spans))
 	var runeQueries []runeSpanLocator
@@ -1409,7 +1203,7 @@ func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, s
 		hasSel := sp.Selector != nil && sp.Selector.Exact != ""
 		hasRange := sp.StartRune != nil || sp.EndRune != nil
 		if hasSel == hasRange {
-			return nil, errors.New("每处局部脱敏须且仅须指定 selector 或 start_rune/end_rune 之一")
+			return nil, redactConflict("每处局部脱敏须且仅须指定 selector 或 start_rune/end_rune 之一")
 		}
 		if hasSel {
 			replBytes := []byte(sp.Replacement)
@@ -1419,10 +1213,10 @@ func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, s
 				return nil, err
 			}
 			if m.count == 0 {
-				return nil, errors.New("局部脱敏 selector 未命中现行正文")
+				return nil, redactConflict("局部脱敏 selector 未命中指定版本正文")
 			}
 			if m.count > 1 {
-				return nil, errors.New("局部脱敏 selector 命中多处，请提供 prefix/suffix 精确消歧")
+				return nil, redactConflict("局部脱敏 selector 命中多处，请提供 prefix/suffix 精确消歧")
 			}
 			out = append(out, byteSplice{
 				startByte:   m.startByte,
@@ -1435,11 +1229,11 @@ func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, s
 			})
 		} else {
 			if sp.StartRune == nil || sp.EndRune == nil {
-				return nil, errors.New("字符区间须同时提供 start_rune 与 end_rune")
+				return nil, redactConflict("字符区间须同时提供 start_rune 与 end_rune")
 			}
 			sr, er := int64(*sp.StartRune), int64(*sp.EndRune)
 			if sr < 0 || er <= sr {
-				return nil, errors.New("字符区间无效")
+				return nil, redactConflict("字符区间无效")
 			}
 			runeQueries = append(runeQueries, runeSpanLocator{
 				spanIdx:   idx,
@@ -1452,7 +1246,7 @@ func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, s
 		sort.Slice(runeQueries, func(i, j int) bool { return runeQueries[i].startRune < runeQueries[j].startRune })
 		for i := 1; i < len(runeQueries); i++ {
 			if runeQueries[i].startRune < runeQueries[i-1].endRune {
-				return nil, errors.New("局部脱敏区间存在重叠")
+				return nil, redactConflict("局部脱敏区间存在重叠")
 			}
 		}
 		if err := streamResolveRuneSpansBatch(ctx, src, runeQueries, 8); err != nil {
@@ -1460,7 +1254,7 @@ func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, s
 		}
 		for _, rq := range runeQueries {
 			if rq.endByte <= rq.startByte {
-				return nil, errors.New("局部脱敏目标不能为空")
+				return nil, redactConflict("局部脱敏目标不能为空")
 			}
 			replStr := spans[rq.spanIdx].Replacement
 			out = append(out, byteSplice{
@@ -1479,7 +1273,7 @@ func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, s
 	sort.Slice(out, func(i, j int) bool { return out[i].startRune < out[j].startRune })
 	for i := 1; i < len(out); i++ {
 		if out[i].startRune < out[i-1].endRune {
-			return nil, errors.New("局部脱敏区间存在重叠")
+			return nil, redactConflict("局部脱敏区间存在重叠")
 		}
 	}
 	return out, nil
@@ -1522,6 +1316,9 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 	batchArchiveOp := strings.TrimSpace(req.ArchiveOp)
 	if action != contract.CurateActionRestore && batchArchiveOp != "" {
 		return out, errors.New("archive_op 仅用于 restore 批次恢复")
+	}
+	if batchArchiveOp != "" && len(req.Targets) > 0 {
+		return out, errors.New("整批恢复和逐条目标不能同时指定")
 	}
 	if len(req.Targets) == 0 && !(action == contract.CurateActionRestore && batchArchiveOp != "") {
 		return out, errors.New("维护目标不能为空")
@@ -1678,7 +1475,7 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 					if _, e := tx.ExecContext(ctx, "UPDATE organization_execution SET request_id='',token='',expires=0,covered_end_rune=0 WHERE asset=?", id); e != nil {
 						return e
 					}
-					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, id, "SELECT ? AS payload WHERE ? <> ''", []any{curPayload, curPayload}, false); err != nil {
+					if err := cascadeCurrentQualifiers(ctx, tx, id, curPayload, curPayload, false); err != nil {
 						return err
 					}
 					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,0,'',0,0)", id); e != nil {
@@ -1721,7 +1518,7 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 					if _, e := tx.ExecContext(ctx, "UPDATE assets SET lifecycle_state=0,archived_at='',archive_op='' WHERE id=?", id); e != nil {
 						return e
 					}
-					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, id, "SELECT ? AS payload WHERE ? <> ''", []any{curPayload, curPayload}, false); err != nil {
+					if err := cascadeCurrentQualifiers(ctx, tx, id, curPayload, curPayload, false); err != nil {
 						return err
 					}
 					hasSem, e := hasActiveSemanticResultTx(ctx, tx, id, curRev)
@@ -1770,18 +1567,14 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 	return out, err
 }
 
-func cascadeOutgoingQualifiersFromSubqueryTx(ctx context.Context, tx *sql.Tx, sourceID string, payloadSubquery string, payloadArgs []any, isPurge bool) error {
+func cascadeCurrentQualifiers(ctx context.Context, tx *sql.Tx, source, oldPayload, newPayload string, purge bool) error {
 	forgetLiteral := "0"
-	if isPurge {
+	if purge {
 		forgetLiteral = "1"
 	}
-	distinctTargetsSQL := `SELECT DISTINCT l.target AS id
- FROM (` + payloadSubquery + `) s
- CROSS JOIN explicit_links l ON l.payload=s.payload
- WHERE l.qualifies=1 AND l.target<>?`
-	args := make([]any, 0, len(payloadArgs)+1)
-	args = append(args, payloadArgs...)
-	args = append(args, sourceID)
+	const distinctTargetsSQL = `SELECT DISTINCT target AS id FROM explicit_links
+ WHERE payload IN (?,?) AND qualifies=1 AND target<>?`
+	args := []any{oldPayload, newPayload, source}
 
 	if _, e := tx.ExecContext(ctx, `INSERT INTO source_epochs(id,revision)
  SELECT id,1 FROM (`+distinctTargetsSQL+`) WHERE true
@@ -1820,94 +1613,24 @@ type preStagedRedact struct {
 	stagedOriginal  Staged
 }
 
-func tombstoneOperationReceiptsTx(ctx context.Context, tx *sql.Tx, scope string, targetSet map[string]bool) error {
-	const receiptBatchSize = 64
-	type receiptRow struct {
-		system, principal, id string
-		raw                   []byte
-	}
-	type receiptUpdate struct {
-		system, principal, id string
-		results               []byte
-	}
-	var cursorSys, cursorPrin, cursorID string
-	hasCursor := false
-	for {
-		batch := make([]receiptRow, 0, receiptBatchSize)
-		var rows *sql.Rows
-		var err error
-		if !hasCursor {
-			rows, err = tx.QueryContext(ctx, "SELECT system,principal,id,results FROM operation_receipts WHERE kind NOT IN ('curate','purge') ORDER BY system,principal,id LIMIT ?", receiptBatchSize)
-		} else {
-			rows, err = tx.QueryContext(ctx, "SELECT system,principal,id,results FROM operation_receipts WHERE kind NOT IN ('curate','purge') AND (system,principal,id) > (?,?,?) ORDER BY system,principal,id LIMIT ?", cursorSys, cursorPrin, cursorID, receiptBatchSize)
-		}
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var r receiptRow
-			if sErr := rows.Scan(&r.system, &r.principal, &r.id, &r.raw); sErr != nil {
-				rows.Close()
-				return sErr
-			}
-			batch = append(batch, r)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return rErr
-		}
-		rows.Close()
-		if len(batch) == 0 {
-			break
-		}
-		last := batch[len(batch)-1]
-		cursorSys, cursorPrin, cursorID, hasCursor = last.system, last.principal, last.id, true
-
-		var updates []receiptUpdate
-		for _, r := range batch {
-			var outcomes []contract.MutationOutcome
-			if json.Unmarshal(r.raw, &outcomes) != nil {
-				continue
-			}
-			changed := false
-			for i := range outcomes {
-				aid := strings.TrimSpace(outcomes[i].Asset.ID)
-				if aid == "" || !targetSet[aid] {
-					continue
-				}
-				if scope == contract.PurgeScopeAsset {
-					if !outcomes[i].Purged || outcomes[i].Error != "" {
-						outcomes[i].Purged = true
-						outcomes[i].Error = ""
-						changed = true
-					}
-				} else if outcomes[i].Error != "" {
-					if outcomes[i].Asset.Revision == 0 {
-						outcomes[i].Error = "操作失败"
-					} else {
-						outcomes[i].Error = ""
-					}
-					changed = true
-				}
-			}
-			if changed {
-				enc, mErr := json.Marshal(outcomes)
-				if mErr != nil {
-					return mErr
-				}
-				updates = append(updates, receiptUpdate{system: r.system, principal: r.principal, id: r.id, results: enc})
-			}
-		}
-		for _, u := range updates {
-			if _, e := tx.ExecContext(ctx, "UPDATE operation_receipts SET results=? WHERE system=? AND principal=? AND id=?", u.results, u.system, u.principal, u.id); e != nil {
-				return e
-			}
-		}
-		if len(batch) < receiptBatchSize {
-			break
-		}
-	}
-	return nil
+// The index contains only immutable asset membership. The receipt owns result data
+// and keeps the order of all items, including unrelated members of the same batch.
+func tombstoneOperationReceiptsTx(ctx context.Context, tx *sql.Tx, scope, operation string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE operation_receipts AS r SET results=CAST((
+        SELECT json_group_array(json(CASE
+         WHEN t.asset IS NULL THEN item.value
+         WHEN ?='asset' THEN json_remove(json_set(item.value,'$.purged',json('true')),'$.error')
+         WHEN coalesce(json_extract(item.value,'$.error'),'')='' THEN item.value
+         WHEN coalesce(json_extract(item.value,'$.asset.revision'),0)=0 THEN json_set(item.value,'$.error','操作失败')
+         ELSE json_remove(item.value,'$.error') END) ORDER BY item.key)
+        FROM json_each(CAST(r.results AS TEXT)) item LEFT JOIN purge_targets t
+          ON t.operation=? AND t.asset=json_extract(item.value,'$.asset.id')
+    ) AS BLOB)
+    WHERE (system,principal,id) IN (
+        SELECT ix.system,ix.principal,ix.id FROM purge_targets t
+        CROSS JOIN receipt_assets ix ON ix.asset=t.asset WHERE t.operation=?
+    )`, scope, operation, operation)
+	return err
 }
 
 func (s *Store) resolveLifecycleOperation(ctx context.Context, kind, rawClientOpID string, marshalPayload func() ([]byte, error)) (contract.OperationIdentity, bool, error) {
@@ -1976,26 +1699,53 @@ func wrapPurgeReceiptLookupError(err error) error {
 	return err
 }
 
+func replayPurge(ctx context.Context, q queryer, data []byte) (contract.PurgeReceipt, error) {
+	var receipt contract.PurgeReceipt
+	if err := json.Unmarshal(data, &receipt); err != nil {
+		return receipt, err
+	}
+	if receipt.Terminal() {
+		return receipt, nil
+	}
+	return loadPurgeReceiptQueryer(ctx, q, receipt.OperationID)
+}
+
 func loadPurgeReceiptQueryer(ctx context.Context, q queryer, opID string) (contract.PurgeReceipt, error) {
 	var out contract.PurgeReceipt
 	err := q.QueryRowContext(ctx, "SELECT id,scope,state,barrier_del_epoch FROM purge_operations WHERE id=?", opID).Scan(
 		&out.OperationID, &out.Scope, &out.State, &out.BarrierDeletionEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return out, ErrNotFound
+		var raw []byte
+		err = q.QueryRowContext(ctx, `SELECT results FROM operation_receipts WHERE kind='ownward_purge' AND json_extract(CAST(results AS TEXT),'$.operation_id')=?`, opID).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, ErrNotFound
+		}
+		if err != nil {
+			return out, err
+		}
+		if err = json.Unmarshal(raw, &out); err != nil {
+			return out, err
+		}
+		if !out.Terminal() {
+			return out, errors.New("缺失未完成的擦除账本")
+		}
+		return out, nil
 	}
 	if err != nil {
 		return out, err
 	}
-	rows, err := q.QueryContext(ctx, "SELECT asset,revision FROM purge_targets WHERE operation=? ORDER BY asset", opID)
+	rows, err := q.QueryContext(ctx, "SELECT asset,revision,affected_versions FROM purge_targets WHERE operation=? ORDER BY asset", opID)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var ts contract.PurgeTargetStatus
-		if sErr := rows.Scan(&ts.ID, &ts.Revision); sErr != nil {
+		var mask int
+		if sErr := rows.Scan(&ts.ID, &ts.Revision, &mask); sErr != nil {
 			return out, sErr
 		}
+		ts.AffectedVersions = affectedVersions(mask)
 		ts.Status = out.State
 		out.Targets = append(out.Targets, ts)
 	}
@@ -2006,13 +1756,6 @@ func loadPurgeReceiptQueryer(ctx context.Context, q queryer, opID string) (contr
 // or queries durable purge operation status.
 func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.PurgeReceipt, error) {
 	action := strings.TrimSpace(req.Action)
-	if action == "" {
-		if len(req.Targets) > 0 || req.Scope != "" {
-			action = contract.PurgeActionExecute
-		} else {
-			action = contract.PurgeActionStatus
-		}
-	}
 	switch action {
 	case contract.PurgeActionStatus:
 		opID := strings.TrimSpace(req.OperationID)
@@ -2108,11 +1851,9 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 			if e != nil || !found {
 				return wrapPurgeReceiptLookupError(e)
 			}
-			if e := json.Unmarshal(data, &replay); e != nil {
+			replay, e = replayPurge(ctx, q, data)
+			if e != nil {
 				return e
-			}
-			if live, lErr := loadPurgeReceiptQueryer(ctx, q, replay.OperationID); lErr == nil {
-				replay = live
 			}
 			replayFound = true
 			return nil
@@ -2159,222 +1900,13 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 			}
 			ctx = resourcebudget.WithContext(ctx, work)
 		}
-		activeBudget := resourcebudget.FromContext(ctx, s.budget)
-
 		stageKey := "purge:" + opID
 		if hasOp {
 			stageKey = operationKey(op)
 		}
 		preStaged = make(map[string]*preStagedRedact, len(sortedTargets))
-		for _, t := range sortedTargets {
-			var curRev, srcEpoch, origRev uint64
-			var origPayload string
-			var hasOrig bool
-			if err := s.view(ctx, func(q queryer) error {
-				if e := checkAccess(ctx, q); e != nil {
-					return e
-				}
-				if e := q.QueryRowContext(ctx, "SELECT revision FROM searchable_assets WHERE id=?", t.ID).Scan(&curRev); e != nil {
-					if errors.Is(e, sql.ErrNoRows) {
-						return contract.ErrPurgeScopeChanged
-					}
-					return e
-				}
-				if curRev != t.ExpectedRevision {
-					return contract.ErrPurgeScopeChanged
-				}
-				if e := q.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?),0)", t.ID).Scan(&srcEpoch); e != nil {
-					return e
-				}
-				oErr := q.QueryRowContext(ctx, "SELECT revision,payload FROM asset_originals WHERE asset=?", t.ID).Scan(&origRev, &origPayload)
-				if oErr == nil {
-					hasOrig = true
-				} else if !errors.Is(oErr, sql.ErrNoRows) {
-					return oErr
-				}
-				return nil
-			}); err != nil {
-				return contract.PurgeReceipt{}, err
-			}
-
-			curContentSrc := storePartSource{store: s, id: t.ID, revision: t.ExpectedRevision, includeArchived: true}
-			curSplices, err := resolveSpanRedactSplices(ctx, curContentSrc, t.Spans)
-			if err != nil {
-				return contract.PurgeReceipt{}, err
-			}
-			redactedCurContent := splicedContentSource{base: curContentSrc, splices: curSplices}
-
-			detRC, err := s.OpenDetailsScope(ctx, t.ID, t.ExpectedRevision, true)
-			if err != nil {
-				return contract.PurgeReceipt{}, err
-			}
-			newDetailsDoc, newLinks, err := RewriteDetailsStreamForSplices(ctx, s.directory, activeBudget, t.ID, curContentSrc, redactedCurContent, detRC, curSplices, true)
-			_ = detRC.Close()
-			if err != nil {
-				return contract.PurgeReceipt{}, err
-			}
-			closeCurWork := func() {
-				if newDetailsDoc != nil {
-					_ = newDetailsDoc.Close()
-					newDetailsDoc = nil
-				}
-				if newLinks != nil {
-					_ = newLinks.Close()
-					newLinks = nil
-				}
-			}
-
-			ps := &preStagedRedact{
-				id:              t.ID,
-				expectedRev:     t.ExpectedRevision,
-				oldSourceEpoch:  srcEpoch,
-				hasOriginal:     hasOrig,
-				expectedOrigRev: origRev,
-				expectedOrigPay: origPayload,
-			}
-			preStaged[t.ID] = ps
-
-			// Validate asset_originals BEFORE committing any changes:
-			// Every redacted string S must either match its (prefix, S, suffix) anchor uniquely (1x)
-			// in original, OR bare S must appear 0x in original; otherwise abort and guide caller
-			// to run scope="history" (or scope="asset") first (§4.2.4 #3).
-			if hasOrig {
-				origContentSrc := storePartSource{store: s, id: t.ID, includeArchived: true, original: true}
-				origFile, origSize, oFileErr := copySourceToBufferedFile(ctx, s.directory, activeBudget, origContentSrc, ChunkBytes)
-				if oFileErr != nil {
-					closeCurWork()
-					return contract.PurgeReceipt{}, oFileErr
-				}
-				var curFile *resourcebudget.File
-				for _, sp := range curSplices {
-					if t.Spans[sp.spanIdx].Selector == nil {
-						var cFileErr error
-						curFile, _, cFileErr = copySourceToBufferedFile(ctx, s.directory, activeBudget, curContentSrc, ChunkBytes)
-						if cFileErr != nil {
-							_ = origFile.Close()
-							closeCurWork()
-							return contract.PurgeReceipt{}, cFileErr
-						}
-						break
-					}
-				}
-				closeOrigWork := func() {
-					if curFile != nil {
-						_ = curFile.Close()
-						curFile = nil
-					}
-					if origFile != nil {
-						_ = origFile.Close()
-						origFile = nil
-					}
-				}
-
-				var origSplices []byteSplice
-				emptyReader := func() io.Reader { return strings.NewReader("") }
-				for _, sp := range curSplices {
-					var openPref, openExact, openSuff func() io.Reader
-					var prefLen, exactLen, suffLen int64
-					if sel := t.Spans[sp.spanIdx].Selector; sel != nil {
-						prefStr, exactStr, suffStr := sel.Prefix, sel.Exact, sel.Suffix
-						prefLen, exactLen, suffLen = int64(len(prefStr)), int64(len(exactStr)), int64(len(suffStr))
-						openPref = func() io.Reader { return strings.NewReader(prefStr) }
-						openExact = func() io.Reader { return strings.NewReader(exactStr) }
-						openSuff = func() io.Reader { return strings.NewReader(suffStr) }
-					} else {
-						prefStart, exactStart, exactEnd, suffEnd := sp.prefStartByte, sp.startByte, sp.endByte, sp.suffEndByte
-						prefLen = exactStart - prefStart
-						exactLen = exactEnd - exactStart
-						suffLen = suffEnd - exactEnd
-						openPref = func() io.Reader { return io.NewSectionReader(curFile, prefStart, prefLen) }
-						openExact = func() io.Reader { return io.NewSectionReader(curFile, exactStart, exactLen) }
-						openSuff = func() io.Reader { return io.NewSectionReader(curFile, exactEnd, suffLen) }
-					}
-
-					mAnchor, mErr := matchBufferedFilePattern(ctx, origFile, origSize, openPref, prefLen, openExact, exactLen, openSuff, suffLen)
-					if mErr != nil {
-						closeOrigWork()
-						closeCurWork()
-						return contract.PurgeReceipt{}, mErr
-					}
-					if mAnchor.count == 1 {
-						origSplices = append(origSplices, byteSplice{
-							startByte:   mAnchor.startByte,
-							endByte:     mAnchor.endByte,
-							startRune:   mAnchor.startRune,
-							endRune:     mAnchor.endRune,
-							replacement: sp.replacement,
-							replRunes:   sp.replRunes,
-						})
-						continue
-					}
-					mBare, bErr := matchBufferedFilePattern(ctx, origFile, origSize, emptyReader, 0, openExact, exactLen, emptyReader, 0)
-					if bErr != nil {
-						closeOrigWork()
-						closeCurWork()
-						return contract.PurgeReceipt{}, bErr
-					}
-					if mBare.count > 0 {
-						closeOrigWork()
-						closeCurWork()
-						return contract.PurgeReceipt{}, errors.New("历史留存原件仍含待抹除敏感串但邻文已变化或存在多处同串歧义，请先执行 scope=\"history\" 清零历史原件（或改用 scope=\"asset\"）后再局部脱敏")
-					}
-				}
-				closeOrigWork()
-
-				if len(origSplices) > 0 {
-					sort.Slice(origSplices, func(i, j int) bool { return origSplices[i].startRune < origSplices[j].startRune })
-					for i := 1; i < len(origSplices); i++ {
-						if origSplices[i].startRune < origSplices[i-1].endRune {
-							closeCurWork()
-							return contract.PurgeReceipt{}, errors.New("历史原件中待脱敏定位重叠，请先执行 scope=\"history\" 清零历史原件")
-						}
-					}
-					redactedOrigContent := splicedContentSource{base: origContentSrc, splices: origSplices}
-					_, origDetRC, oErr := s.OpenOriginalScope(ctx, t.ID, true, true)
-					if oErr != nil {
-						closeCurWork()
-						return contract.PurgeReceipt{}, oErr
-					}
-					newOrigDetailsDoc, newOrigLinks, wErr := RewriteDetailsStreamForSplices(ctx, s.directory, activeBudget, t.ID, origContentSrc, redactedOrigContent, origDetRC, origSplices, true)
-					_ = origDetRC.Close()
-					if wErr != nil {
-						closeCurWork()
-						return contract.PurgeReceipt{}, wErr
-					}
-					stagedOrig, sErr := s.StageForAsset(ctx, stageKey, t.ID, srcEpoch, redactedOrigContent, streamjson.RawSource{Node: newOrigDetailsDoc.Root()})
-					_ = newOrigDetailsDoc.Close()
-					if sErr != nil {
-						_ = newOrigLinks.Close()
-						closeCurWork()
-						return contract.PurgeReceipt{}, sErr
-					}
-					ps.replaceOriginal = true
-					ps.stagedOriginal = stagedOrig
-					lErr := s.StageLinksStream(ctx, stagedOrig, newOrigLinks)
-					_ = newOrigLinks.Close()
-					if lErr != nil {
-						closeCurWork()
-						return contract.PurgeReceipt{}, lErr
-					}
-				}
-			}
-
-			stagedCur, err := s.StageForAsset(ctx, stageKey, t.ID, srcEpoch, redactedCurContent, streamjson.RawSource{Node: newDetailsDoc.Root()})
-			_ = newDetailsDoc.Close()
-			newDetailsDoc = nil
-			if err != nil {
-				closeCurWork()
-				return contract.PurgeReceipt{}, err
-			}
-			ps.stagedCurrent = stagedCur
-			lErr := s.StageLinksStream(ctx, stagedCur, newLinks)
-			closeCurWork()
-			if lErr != nil {
-				return contract.PurgeReceipt{}, lErr
-			}
-			if err := s.prepareLexical(ctx, stagedCur, t.ID); err != nil {
-				return contract.PurgeReceipt{}, err
-			}
+		if err := s.prepareRedactions(ctx, stageKey, sortedTargets, preStaged); err != nil {
+			return contract.PurgeReceipt{}, err
 		}
 	}
 
@@ -2383,7 +1915,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 	ctrlCtx := workContext(ctx, controlWork)
 
 	err = contract.Commit(ctrlCtx, func() error {
-		return s.write(ctrlCtx, func(tx *sql.Tx) error {
+		writeErr := s.write(ctrlCtx, func(tx *sql.Tx) error {
 			if s.isShuttingDown() {
 				return ErrStoreShuttingDown
 			}
@@ -2396,13 +1928,8 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					return wrapPurgeReceiptLookupError(e)
 				}
 				if found {
-					if e := json.Unmarshal(data, &out); e != nil {
-						return e
-					}
-					if live, lErr := loadPurgeReceiptQueryer(ctx, tx, out.OperationID); lErr == nil {
-						out = live
-					}
-					return nil
+					out, e = replayPurge(ctx, tx, data)
+					return e
 				}
 			}
 
@@ -2417,12 +1944,13 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 				origPayload  string
 			}
 			verified := make([]verifiedTarget, 0, len(sortedTargets))
-			targetSet := make(map[string]bool, len(sortedTargets))
 
 			for _, t := range sortedTargets {
 				var vt verifiedTarget
+				var archiveOp string
+				var tier int
 				vt.id = t.ID
-				e := tx.QueryRowContext(ctx, "SELECT revision,payload,lifecycle_state FROM searchable_assets WHERE id=?", t.ID).Scan(&vt.curRev, &vt.curPayload, &vt.curLifecycle)
+				e := tx.QueryRowContext(ctx, "SELECT revision,payload,lifecycle_state,archive_op,retrieval_tier FROM searchable_assets WHERE id=?", t.ID).Scan(&vt.curRev, &vt.curPayload, &vt.curLifecycle, &archiveOp, &tier)
 				if errors.Is(e, sql.ErrNoRows) || vt.curRev != t.ExpectedRevision {
 					if e != nil && !errors.Is(e, sql.ErrNoRows) {
 						return e
@@ -2431,6 +1959,9 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 				}
 				if e != nil {
 					return e
+				}
+				if (t.ExpectedArchiveOp != "" && (vt.curLifecycle != 1 || t.ExpectedArchiveOp != archiveOp)) || (t.ExpectedLifecycleState != "" && t.ExpectedLifecycleState != decodeLifecycleState(vt.curLifecycle)) || (t.ExpectedRetrievalTier != "" && t.ExpectedRetrievalTier != decodeRetrievalTier(tier)) {
+					return contract.ErrPurgeScopeChanged
 				}
 				if e := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?),0)", t.ID).Scan(&vt.oldEpoch); e != nil {
 					return e
@@ -2448,7 +1979,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					}
 				}
 				verified = append(verified, vt)
-				targetSet[t.ID] = true
+
 			}
 
 			// Advance deletion_epoch++ monotonically across both store_meta and access_header
@@ -2463,13 +1994,25 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 				return e
 			}
 			var rawHeader []byte
-			if e := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&rawHeader); e == nil {
-				if cs, dErr := decodePersistedControlHeader(rawHeader); dErr == nil && cs.InformationControl != nil {
-					cs.InformationControl.DeletionRevision = barrierDelEpoch
-					if updated, mErr := encodePersistedControlHeader(cs); mErr == nil {
-						_, _ = tx.ExecContext(ctx, "UPDATE authority_header SET data=? WHERE singleton=1", updated)
-					}
+			headerErr := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&rawHeader)
+			if headerErr == nil {
+				cs, err := decodePersistedControlHeader(rawHeader)
+				if err != nil {
+					return err
 				}
+				if cs.InformationControl == nil {
+					return errors.New("权威控制头缺少信息控制状态")
+				}
+				cs.InformationControl.DeletionRevision = barrierDelEpoch
+				updated, err := encodePersistedControlHeader(cs)
+				if err != nil {
+					return err
+				}
+				if _, err = tx.ExecContext(ctx, "UPDATE authority_header SET data=? WHERE singleton=1", updated); err != nil {
+					return err
+				}
+			} else if !errors.Is(headerErr, sql.ErrNoRows) {
+				return headerErr
 			}
 
 			nowMilli := s.now().UnixMilli()
@@ -2492,16 +2035,29 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 				if _, e := tx.ExecContext(ctx, "INSERT INTO source_epochs(id,revision) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision", vt.id, newEpoch); e != nil {
 					return e
 				}
+			}
+
+			// Publish all direct epoch changes before applying any qualification
+			// effects. A later carry-forward can only reach the direct barrier,
+			// never erase another target's additional invalidation.
+			for _, vt := range verified {
+				newEpoch := vt.oldEpoch + 1
+				mask := 0
 				resultRev := vt.curRev
+				originalOnly := false
 				if scope == contract.PurgeScopeSpanRedact {
-					resultRev = vt.curRev + 1
+					mask = preStaged[vt.id].mask()
+					originalOnly = mask == 2
+					if mask&1 != 0 {
+						resultRev++
+					}
 				}
-				if _, e := tx.ExecContext(ctx, "INSERT INTO purge_targets(operation,asset,revision,barrier_source_epoch) VALUES(?,?,?,?)", opID, vt.id, resultRev, newEpoch); e != nil {
+				if _, e := tx.ExecContext(ctx, "INSERT INTO purge_targets(operation,asset,revision,barrier_source_epoch,affected_versions) VALUES(?,?,?,?,?)", opID, vt.id, resultRev, newEpoch, mask); e != nil {
 					return e
 				}
 
-				switch scope {
-				case contract.PurgeScopeAsset:
+				switch {
+				case scope == contract.PurgeScopeAsset:
 					var docTerms int64
 					_ = tx.QueryRowContext(ctx, "SELECT coalesce((SELECT max(length,0) FROM lexical_documents WHERE payload=?),0)", vt.curPayload).Scan(&docTerms)
 					if _, e := tx.ExecContext(ctx, "UPDATE lexical_stats SET documents=max(0,documents-1),terms=max(0,terms-?) WHERE singleton=1", docTerms); e != nil {
@@ -2517,7 +2073,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
  SELECT payload FROM reclaim_jobs WHERE asset_id=?
 ) WHERE payload<>''`
 					assetPayloadArgs := []any{vt.curPayload, vt.curPayload, vt.origPayload, vt.origPayload, vt.id, vt.id}
-					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, vt.id, assetPayloadsSQL, assetPayloadArgs, true); err != nil {
+					if err := cascadeCurrentQualifiers(ctx, tx, vt.id, vt.curPayload, "", true); err != nil {
 						return err
 					}
 					scrubArgs := append([]any{opID}, assetPayloadArgs...)
@@ -2540,7 +2096,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 						return e
 					}
 
-				case contract.PurgeScopeHistory:
+				case scope == contract.PurgeScopeHistory || originalOnly:
 					// Carry forward ONLY unretired organizations and exact current_revision dependencies matching oldEpoch (§4.2.4 #1 ①).
 					if _, e := tx.ExecContext(ctx, "UPDATE organizations SET source_epoch=? WHERE asset=? AND revision=? AND state<>'retired' AND source_epoch=?", newEpoch, vt.id, vt.curRev, vt.oldEpoch); e != nil {
 						return e
@@ -2548,30 +2104,33 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 					if _, e := tx.ExecContext(ctx, "UPDATE dependencies SET source_epoch=? WHERE asset=? AND revision=? AND source_epoch=?", newEpoch, vt.id, vt.curRev, vt.oldEpoch); e != nil {
 						return e
 					}
-					const histPayloadsSQL = `SELECT payload FROM (
- SELECT ? AS payload WHERE ?<>''
- UNION
- SELECT id AS payload FROM payloads WHERE asset_id=?
- UNION
- SELECT payload FROM reclaim_jobs WHERE asset_id=?
-) WHERE payload<>'' AND payload<>?`
-					histPayloadArgs := []any{vt.origPayload, vt.origPayload, vt.id, vt.id, vt.curPayload}
-					// Cascade only historical-only outgoing qualifies -> B_old that no longer exist on vt.curPayload (§4.2.4 #1 ②).
-					if err := cascadeHistoricalOnlyQualifiersFromSubqueryTx(ctx, tx, vt.id, vt.curPayload, histPayloadsSQL, histPayloadArgs); err != nil {
-						return err
+					keepOriginal := ""
+					if originalOnly {
+						ps := preStaged[vt.id]
+						keepOriginal = ps.stagedOriginal.ID
+						if _, e := tx.ExecContext(ctx, "UPDATE asset_originals SET payload=? WHERE asset=?", keepOriginal, vt.id); e != nil {
+							return e
+						}
+						if _, e := tx.ExecContext(ctx, "UPDATE payloads SET state='published',asset_id=?,source_epoch=? WHERE id=?", vt.id, newEpoch, keepOriginal); e != nil {
+							return e
+						}
 					}
+					const histPayloadsSQL = `SELECT payload FROM (SELECT ? AS payload WHERE ?<>'' UNION SELECT id FROM payloads WHERE asset_id=? UNION SELECT payload FROM reclaim_jobs WHERE asset_id=?) WHERE payload<>'' AND payload<>? AND payload<>?`
+					histPayloadArgs := []any{vt.origPayload, vt.origPayload, vt.id, vt.id, vt.curPayload, keepOriginal}
 					scrubArgs := append([]any{opID}, histPayloadArgs...)
 					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scrub_payloads(operation,payload,reason) SELECT ?,payload,'purge_history' FROM ("+histPayloadsSQL+")", scrubArgs...); e != nil {
 						return e
 					}
-					if _, e := tx.ExecContext(ctx, "DELETE FROM asset_originals WHERE asset=?", vt.id); e != nil {
-						return e
+					if !originalOnly {
+						if _, e := tx.ExecContext(ctx, "DELETE FROM asset_originals WHERE asset=?", vt.id); e != nil {
+							return e
+						}
 					}
 					if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor) VALUES(?,?,'before_revision',1,0)", vt.id, vt.curRev); e != nil {
 						return e
 					}
 
-				case contract.PurgeScopeSpanRedact:
+				case scope == contract.PurgeScopeSpanRedact:
 					ps := preStaged[vt.id]
 					var oldTerms, newTerms int64
 					_ = tx.QueryRowContext(ctx, "SELECT coalesce((SELECT max(length,0) FROM lexical_documents WHERE payload=?),0)", vt.curPayload).Scan(&oldTerms)
@@ -2611,9 +2170,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
  SELECT payload FROM reclaim_jobs WHERE asset_id=?
 ) WHERE payload<>'' AND payload<>? AND payload<>?`
 					redactScrubArgs := []any{vt.curPayload, vt.curPayload, origToScrub, origToScrub, vt.id, vt.id, ps.stagedCurrent.ID, keepOrigPayload}
-					redactCascadeSQL := redactScrubSQL + " UNION SELECT ? AS payload WHERE ?<>''"
-					redactCascadeArgs := append(append([]any(nil), redactScrubArgs...), ps.stagedCurrent.ID, ps.stagedCurrent.ID)
-					if err := cascadeOutgoingQualifiersFromSubqueryTx(ctx, tx, vt.id, redactCascadeSQL, redactCascadeArgs, true); err != nil {
+					if err := cascadeCurrentQualifiers(ctx, tx, vt.id, vt.curPayload, ps.stagedCurrent.ID, true); err != nil {
 						return err
 					}
 					scrubArgs := append([]any{opID}, redactScrubArgs...)
@@ -2639,13 +2196,25 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 				}
 
 				out.Targets = append(out.Targets, contract.PurgeTargetStatus{
-					ID:       vt.id,
-					Revision: resultRev,
-					Status:   "cleaning",
+					AffectedVersions: affectedVersions(mask),
+					ID:               vt.id,
+					Revision:         resultRev,
+					Status:           "cleaning",
 				})
 			}
 
-			if err := tombstoneOperationReceiptsTx(ctx, tx, scope, targetSet); err != nil {
+			// Edges found solely in discarded material can still own stale derived
+			// records. Queue physical cleanup without changing the current target's
+			// epoch. invalidateBatch checks input validity before retiring a record.
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor)
+ SELECT DISTINCT l.target,0,'',1,0 FROM scrub_payloads s
+ JOIN payloads p ON p.id=s.payload JOIN explicit_links l ON l.payload=s.payload
+ WHERE s.operation=? AND l.qualifies=1 AND l.target<>p.asset_id
+ AND NOT EXISTS(SELECT 1 FROM assets a JOIN explicit_links cur ON cur.payload=a.payload
+ WHERE a.id=p.asset_id AND cur.qualifies=1 AND cur.target=l.target)`, opID); err != nil {
+				return err
+			}
+			if err := tombstoneOperationReceiptsTx(ctx, tx, scope, opID); err != nil {
 				return err
 			}
 			if _, e := tx.ExecContext(ctx, "UPDATE store_meta SET value=value+1 WHERE key='asset_epoch'"); e != nil {
@@ -2657,21 +2226,26 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT DISTINCT 'vector_pack',space,'purge' FROM vector_blocks WHERE state='active'"); e != nil {
 				return e
 			}
-			if hasOp {
-				encoded, e := json.Marshal(out)
-				if e != nil {
-					return e
-				}
-				if e := writeRawReceipt(ctx, tx, op, encoded); e != nil {
+			encoded, e := json.Marshal(out)
+			if e != nil {
+				return e
+			}
+			if !hasOp {
+				op = contract.OperationIdentity{ID: string([]byte{0}) + opID, Principal: contract.LocalPrincipal, Kind: "ownward_purge", Digest: opID}
+				if e := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT system FROM access_header WHERE singleton=1),'local'),(SELECT value FROM store_meta WHERE key='operation_generation')`).Scan(&op.System, &op.Generation); e != nil {
 					return e
 				}
 			}
+			if e := writeRawReceipt(ctx, tx, op, encoded); e != nil {
+				return e
+			}
 			s.bumpVectorDepletion()
-			committed = true
 			return nil
 		})
+		committed = writeErr == nil && barrierDelEpoch != 0
+		return writeErr
 	})
-	if err == nil && committed {
+	if committed {
 		s.evictLexicalSessionsBeforeDelEpoch(ctx, barrierDelEpoch)
 		s.wakeMaintenance()
 		if scope == contract.PurgeScopeSpanRedact {
@@ -2679,36 +2253,6 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 		}
 	}
 	return out, err
-}
-
-func cascadeHistoricalOnlyQualifiersFromSubqueryTx(ctx context.Context, tx *sql.Tx, sourceID, curPayload string, histSubquery string, histArgs []any) error {
-	distinctOldTargetsSQL := `SELECT DISTINCT l.target AS id
- FROM (` + histSubquery + `) s
- CROSS JOIN explicit_links l ON l.payload=s.payload
- WHERE l.qualifies=1 AND l.target<>?
-   AND NOT EXISTS(SELECT 1 FROM explicit_links cur WHERE cur.payload=? AND cur.qualifies=1 AND cur.target=l.target)`
-	args := make([]any, 0, len(histArgs)+2)
-	args = append(args, histArgs...)
-	args = append(args, sourceID, curPayload)
-
-	if _, e := tx.ExecContext(ctx, `INSERT INTO source_epochs(id,revision)
- SELECT id,1 FROM (`+distinctOldTargetsSQL+`) WHERE true
- ON CONFLICT(id) DO UPDATE SET revision=source_epochs.revision+1`, args...); e != nil {
-		return e
-	}
-	if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO invalidation_jobs(asset,revision,snapshot,forget,cursor)
- SELECT id,0,'',1,0 FROM (`+distinctOldTargetsSQL+`)`, args...); e != nil {
-		return e
-	}
-	if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason)
- SELECT a.id,a.revision,'qualifier_changed'
- FROM (`+distinctOldTargetsSQL+`) q
- JOIN live_assets a ON a.id=q.id
- WHERE true
- ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason`, args...); e != nil {
-		return e
-	}
-	return nil
 }
 
 func (s *Store) scrubPayloadBatch(ctx context.Context, tx *sql.Tx) (bool, error) {
@@ -2792,7 +2336,7 @@ func comparePurgeScanKey(a, b purgeScanKey) int {
 const purgeFinishBatchSize = 32
 const purgeFinishBudgetBytes = 128 * 1024
 
-func (s *Store) finishPurge(ctx context.Context) (bool, error) {
+func (s *Store) finishPurge(ctx context.Context, cleanedThrough uint64) (bool, error) {
 	if budget := resourcebudget.FromContext(ctx, s.budget); budget != nil {
 		var rel func()
 		var bErr error
@@ -2811,7 +2355,6 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 		id              string
 		startedAt       int64
 		barrierDelEpoch uint64
-		targets         []string
 	}
 
 	if !s.purgeSweepActive {
@@ -2858,25 +2401,6 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 				return rErr
 			}
 			rows.Close()
-			for i := range page {
-				tRows, tErr := q.QueryContext(ctx, "SELECT asset FROM purge_targets WHERE operation=? ORDER BY asset", page[i].id)
-				if tErr != nil {
-					return tErr
-				}
-				for tRows.Next() {
-					var aid string
-					if sErr := tRows.Scan(&aid); sErr != nil {
-						tRows.Close()
-						return sErr
-					}
-					page[i].targets = append(page[i].targets, aid)
-				}
-				if rErr := tRows.Err(); rErr != nil {
-					tRows.Close()
-					return rErr
-				}
-				tRows.Close()
-			}
 			return nil
 		})
 		return page, err
@@ -2968,10 +2492,6 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	if err := s.runRelatedCleanup(); err != nil {
-		restoreSweepState()
-		return false, err
-	}
 	if more, e := s.cleanCopies(ctx, true); e != nil || more {
 		restoreSweepState()
 		return more, e
@@ -2990,7 +2510,6 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 		return false, e
 	}
 
-	now := s.now()
 	hasReadyCandidate := false
 	hasBlockedCandidate := false
 	for _, item := range ops {
@@ -2999,7 +2518,16 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 			restoreSweepState()
 			return false, wErr
 		}
-		if blockedWS || s.hasBlockingDeliveryLease(now, item.barrierDelEpoch, item.targets) {
+		var held bool
+		if err := s.view(ctx, func(q queryer) error {
+			var err error
+			held, err = s.deliveryBlocks(ctx, q, item.id, item.barrierDelEpoch)
+			return err
+		}); err != nil {
+			restoreSweepState()
+			return false, err
+		}
+		if item.barrierDelEpoch > cleanedThrough || blockedWS || held {
 			hasBlockedCandidate = true
 			continue
 		}
@@ -3020,7 +2548,6 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	s.cancelReaders()
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
@@ -3083,6 +2610,11 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 		s.purgeRetryPending = true
 		released := s.readerReleaseSeq != beforeSeq
 		s.readerMu.Unlock()
+		// Short foreground snapshots usually finish before the checkpoint. Only
+		// preempt remaining readers when SQLite actually reports contention.
+		if e == nil && !ok && !released {
+			s.cancelReaders()
+		}
 		if released {
 			s.wakeMaintenance()
 		}
@@ -3123,7 +2655,11 @@ func (s *Store) finishPurge(ctx context.Context) (bool, error) {
 				remainingBlocked = true
 				continue
 			}
-			if s.hasBlockingDiskLexicalWorkspaceForDelEpoch(curRunEpoch, item.barrierDelEpoch) || s.hasBlockingDeliveryLease(commitNow, item.barrierDelEpoch, item.targets) {
+			held, err := s.deliveryBlocks(ctx, tx, item.id, item.barrierDelEpoch)
+			if err != nil {
+				return err
+			}
+			if item.barrierDelEpoch > cleanedThrough || s.hasBlockingDiskLexicalWorkspaceForDelEpoch(curRunEpoch, item.barrierDelEpoch) || held {
 				remainingBlocked = true
 				continue
 			}

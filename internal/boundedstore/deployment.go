@@ -235,6 +235,13 @@ func findUnpublishedInitJournal(root string) (string, deploymentInitState, bool)
 	return chosenPath, chosenState, found
 }
 
+func isVerifiedInitTemp(path, id string) bool {
+	if init, ok := decodeStrictInitStateFile(path); ok {
+		return init.ID == id
+	}
+	p, ok := decodeStrictStoragePointerFile(path, storageFormat)
+	return ok && p.ID == id
+}
 func cleanupVerifiedOwnedInitTemps(root, storeID string) error {
 	rootEntries, err := os.ReadDir(root)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -245,13 +252,7 @@ func cleanupVerifiedOwnedInitTemps(root, storeID string) error {
 			continue
 		}
 		full := filepath.Join(root, entry.Name())
-		ok := false
-		if st, sOK := decodeStrictInitStateFile(full); sOK && st.ID == storeID {
-			ok = true
-		} else if p, pOK := decodeStrictStoragePointerFile(full, storageFormat); pOK && p.ID == storeID {
-			ok = true
-		}
-		if !ok {
+		if !isVerifiedInitTemp(full, storeID) {
 			continue
 		}
 		if rErr := os.Remove(full); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
@@ -446,11 +447,18 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 			_ = os.Remove(initPath)
 			hasInit = false
 		} else {
-			staleStore := filepath.Join(root, "stores", initState.ID)
-			if err := rejectSymlinkTree(staleStore); err != nil {
+			if err := validateRecoveryDirectory(root, initState.ID, "", func(name string) bool {
+				return name == ".init.json" || (isDurableWriteTempFile(name) && isVerifiedInitTemp(filepath.Join(root, name), initState.ID))
+			}); err != nil {
 				return nil, err
 			}
-			if err := os.RemoveAll(staleStore); err != nil {
+			staleStore := filepath.Join(root, "stores", initState.ID)
+			for _, name := range []string{"ownward.sqlite", "ownward.sqlite-wal", "ownward.sqlite-shm", "ownward.sqlite-journal", ".ownward.lock"} {
+				if err := os.Remove(filepath.Join(staleStore, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return nil, err
+				}
+			}
+			if err := os.Remove(staleStore); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 			_ = os.Remove(filepath.Join(root, "stores"))
