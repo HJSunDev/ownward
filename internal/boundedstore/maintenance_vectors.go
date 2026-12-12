@@ -107,6 +107,9 @@ func (s *Store) maintainVectors(ctx context.Context, delayPack bool) (bool, erro
 	}
 	if eligible {
 		if _, e = s.PackVectors(withBookkeepingSeq(ctx), id, false); e != nil {
+			if e == errPackChanged {
+				return false, nil
+			} // 保留原任务，让下一次维护重选。
 			return false, e
 		}
 		return true, nil
@@ -142,10 +145,8 @@ func (s *Store) countPackableDelta(ctx context.Context, space string) (int, erro
 	return n, err
 }
 
-// PackAllVectors packs all pending vector_delta entries across active/building
-// vector spaces, looping forced tail packing whenever merging an underfull block
-// hits vectorBlockMaxMembers and leaves residual delta entries, and verifying
-// strict forward progress until vector_delta is completely drained.
+// PackAllVectors 只承担开始时的工作量。发布事务返回实际移出的增量，
+// 避免把并发新增算作本批未完成，也不追逐持续写入。
 func (s *Store) PackAllVectors(ctx context.Context) error {
 	var spaces []string
 	if err := s.view(ctx, func(q queryer) error {
@@ -166,33 +167,23 @@ func (s *Store) PackAllVectors(ctx context.Context) error {
 		return err
 	}
 	for _, sp := range spaces {
-		for {
-			packed, err := s.PackVectors(ctx, sp, false)
-			if err != nil {
-				return err
-			}
-			if packed == 0 {
-				break
-			}
+		remaining, err := s.countPackableDelta(ctx, sp)
+		if err != nil {
+			return err
 		}
-		for {
-			before, err := s.countPackableDelta(ctx, sp)
-			if err != nil {
-				return err
-			}
-			if before == 0 {
+		for remaining > 0 {
+			n, err := s.PackVectors(ctx, sp, true)
+			if err == errPackChanged {
+				// 旧暂存与后继归块任务已持久登记。连续竞争时让后台维护接手。
 				break
 			}
-			if _, err := s.PackVectors(ctx, sp, true); err != nil {
-				return err
-			}
-			after, err := s.countPackableDelta(ctx, sp)
 			if err != nil {
 				return err
 			}
-			if after >= before {
-				return errors.New("向量强制归块未能推进剩余增量")
-			}
+			if n == 0 {
+				break
+			} // 其他维护已先行消费或退役。
+			remaining -= n
 		}
 		if err := s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
 			_, e := tx.ExecContext(ctx, `DELETE FROM vector_delta WHERE space=? AND organization NOT IN (

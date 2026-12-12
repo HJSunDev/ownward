@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -476,5 +477,87 @@ func TestUnit3PackedBlockMemberReclaimAtomicNoErrNoRows(t *testing.T) {
 	}
 	if countTest(t, s, "SELECT count(*) FROM vectors") != 5 {
 		t.Fatalf("expected all 5 active exact vectors preserved, got %d", countTest(t, s, "SELECT count(*) FROM vectors"))
+	}
+}
+
+func TestTailPackInterleaving(t *testing.T) {
+	for _, scenario := range []string{"retired", "arrival", "write-failure", "cleanup-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			s := retrievalStore(t)
+			stopMaintenance(s)
+			gen, err := s.InitializeGeneration(ctx, "tail")
+			if err != nil {
+				t.Fatal(err)
+			}
+			add := func(id string, seed int) {
+				putRetrievalAsset(t, s, domain.Information{ID: id, Revision: 1, Content: "tail " + id})
+				stageAndPublishTestVector(t, ctx, s, gen, "tail", id, 1, seed)
+			}
+			add("a", 1)
+			add("b", 2)
+			if err = s.PackAllVectors(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var change string
+			switch scenario {
+			case "retired", "cleanup-failure":
+				stageAndPublishTestVector(t, ctx, s, gen, "tail", "a", 1, 3)
+				// 更新使 a 的旧组织退役，模拟回收在读完旧块之后救援 b 并退役旧块。
+				change = `INSERT OR IGNORE INTO vector_delta SELECT id,'tail' FROM organizations WHERE asset='b' AND state='active';
+      INSERT OR IGNORE INTO derived_reclaim SELECT 'vector_block',CAST(id AS TEXT),'test' FROM vector_blocks WHERE state='active';
+      UPDATE vector_blocks SET state='retired' WHERE state='active';`
+			case "arrival":
+				add("c", 3)
+				add("d", 4)
+				// 此批只看到 c，准备发布时 d 才进入增量。全库待处理计数仍为一。
+				if _, err = s.writer.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization IN (SELECT id FROM organizations WHERE asset='d')"); err != nil {
+					t.Fatal(err)
+				}
+				change = `INSERT INTO vector_delta SELECT id,'tail' FROM organizations WHERE asset='d' AND state='active';`
+			case "write-failure":
+				add("c", 3)
+				change = `SELECT RAISE(ABORT,'injected write failure');`
+			}
+			// 只在第一次选块与激活之间插入，重选时不再干预。
+			if _, err = s.writer.ExecContext(ctx, "CREATE TEMP TRIGGER interleave AFTER INSERT ON vector_blocks WHEN NEW.id=2 BEGIN "+change+" END"); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "cleanup-failure" {
+				if _, err = s.writer.ExecContext(ctx, "CREATE TEMP TRIGGER refuseCleanup BEFORE INSERT ON derived_reclaim WHEN NEW.reason='aborted' BEGIN SELECT RAISE(ABORT,'injected cleanup failure'); END"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = s.PackAllVectors(ctx)
+			if scenario == "cleanup-failure" {
+				if err == nil || !strings.Contains(err.Error(), "injected cleanup failure") {
+					t.Fatalf("lost cleanup error: %v", err)
+				}
+				return
+			}
+			if scenario == "write-failure" {
+				if err == nil || !strings.Contains(err.Error(), "injected write failure") {
+					t.Fatalf("lost failure: %v", err)
+				}
+				if countTest(t, s, "SELECT count(*) FROM vector_delta") != 1 {
+					t.Fatal("lost delta after failure")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := countTest(t, s, `SELECT count(*) FROM organizations o WHERE o.state='active' AND NOT EXISTS(SELECT 1 FROM vector_delta WHERE organization=o.id)
+     AND NOT EXISTS(SELECT 1 FROM vector_members m JOIN vector_blocks b ON b.id=m.block WHERE b.state='active' AND m.organization=o.id)`); n != 0 {
+				t.Fatal("unreachable vectors", n)
+			}
+			if err = s.PackAllVectors(ctx); err != nil {
+				t.Fatal(err)
+			}
+			drainTest(t, s)
+			if countTest(t, s, "SELECT count(*) FROM vector_delta") != 0 || countTest(t, s, "SELECT count(*) FROM vector_blocks WHERE state!='active'") != 0 {
+				t.Fatal("tail not drained")
+			}
+		})
 	}
 }

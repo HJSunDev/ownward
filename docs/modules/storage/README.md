@@ -4,7 +4,7 @@
 
 长期方向与第一版架构边界见[《存储架构》](architecture.md)。
 
-针对全库驻内存与启动重建缺陷，实施合同见[《有界内存的持久化存储与检索设计》](bounded-runtime-design.md)。正式装配已接入SQLite，四个改造单元均已关闭；状态与验收边界见[改造任务](../../tasks/archive/bounded-storage-implementation.md)。
+正式装配使用 SQLite。物理布局、内存预算、交付范围与异常恢复见[有界存储与检索](bounded-runtime-design.md)。
 
 正式实现的处理流程、产物及真实资料体积见[《原文存入、组织与派生数据》](ingestion-and-derived-data.md)；本文保留存储原则、历史基线与增长控制边界。
 
@@ -63,9 +63,9 @@
 ## 当前增长风险
 
 - 资产、组织及索引通过 SQLite 事务发布；旧修订、失效组织、WAL 及空闲页由持久维护队列分批回收，不依赖重新加载全库。
-- 现行生产部署统一采用 `SQLiteFormat = 2`（`46` 张主库持久非 `TEMP` 表 + `11` 张按需 `TEMP` 表，`derived_layout = 1`、`ownward.derived/v5`），由 `storage.json` 活动指针与 `assets/.ownward.lock` 独占锁保证单一写入权威；存量 `v1` 数据库升级统一经单目录独占命令 `ownward migrate` 在候选前隔离屏障（`migrating-v2`）与写时复制校验下完成，派生全量重算经在线流式 `ownward rebuild` 原子切换世代。
+- 首发权威格式固定为 `sqlite_format=1`。控制记录、长期资产和可重建索引共用一个写入者。发布、失效和回收分批执行，相关操作退出后归还临时空间。
 - Q8 压缩的是模型权重，当前向量仍按 `float32` 保存；不能把模型量化误认为索引已经量化。
-- 持久化索引显著增加磁盘占用；当前完整资源与 `20,000` 条容量实测见[现状说明](ingestion-and-derived-data.md#累计容量与启动成本评估)，不能用内存降低或旧格式成绩代替磁盘与查询成本验收。
+- 历史规模实验见[累计容量与启动成本评估](ingestion-and-derived-data.md#累计容量与启动成本评估)。当前候选须独立验证 20,000 条资料的派生存储比、查询成本与整棵进程树的资源占用。
 
 ## 第一版完成前
 

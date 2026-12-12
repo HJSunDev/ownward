@@ -312,14 +312,15 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
  JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
  WHERE o.id=? AND o.gen_id=g.seq AND o.asset=? AND o.revision=? AND o.state='ready'
 ) FROM generations g WHERE g.id=? AND g.state='building'`, orgID, v.Asset, v.Revision, v.Generation).Scan(&genSeq, &genSpace, &valid)
-		if errors.Is(e, sql.ErrNoRows) || !valid {
-			if e != nil && !errors.Is(e, sql.ErrNoRows) {
-				return e
-			}
-			return errors.New("重建输入或候选状态已变化")
+		if errors.Is(e, sql.ErrNoRows) {
+			return errors.New("重建候选世代已关闭")
 		}
 		if e != nil {
 			return e
+		}
+		if !valid {
+			// 后台计算期间来源换版或被移除，由现有追赶循环重新取样。
+			return ErrSnapshotInterrupted
 		}
 		retiredPrev := false
 		var prevOrgID int64
@@ -364,7 +365,10 @@ func (s *Store) UpsertRebuildOrganization(ctx context.Context, v OrganizationVer
 			}
 		}
 		if !header.HasSemanticResult() {
-			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO semantic_jobs(asset,revision,reason) SELECT id,revision,'rebuild' FROM live_assets WHERE id=? AND revision=?", v.Asset, v.Revision); e != nil {
+			if _, e := tx.ExecContext(ctx, `INSERT INTO semantic_jobs(asset,revision,reason) SELECT id,revision,'rebuild:'||? FROM live_assets WHERE id=? AND revision=?
+ ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,
+ reason=CASE WHEN semantic_jobs.reason='rebuild:'||(SELECT generation FROM derived_state WHERE singleton=1) THEN 'rebuild' ELSE excluded.reason END
+ WHERE semantic_jobs.reason GLOB 'rebuild:*'`, v.Generation, v.Asset, v.Revision); e != nil {
 				return e
 			}
 		}
@@ -564,7 +568,7 @@ func (s *Store) FinishRebuild(ctx context.Context, id string, before RetrievalSt
 		cursor = page.Next
 	}
 	return contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			if e := checkAccess(ctx, tx); e != nil {
 				return e
 			}
@@ -629,7 +633,7 @@ func checkRebuildBasis(ctx context.Context, tx *sql.Tx, before RetrievalStamp, b
 // FinishRebuildCatchUp switches the online-verified candidate only if all source stamps still match.
 func (s *Store) FinishRebuildCatchUp(ctx context.Context, candGen string, before RetrievalStamp, beforeDeletion uint64, lexicalDocs, lexicalTerms int64) error {
 	return contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			if e := checkAccess(ctx, tx); e != nil {
 				return e
 			}

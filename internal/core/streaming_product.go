@@ -372,6 +372,10 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 	}
 	ctx = boundedstore.WithRebuildAccess(ctx)
 	if rebuild {
+		if !s.rebuildMu.TryLock() {
+			return nil, errors.New("已有重建正在进行")
+		}
+		defer s.rebuildMu.Unlock()
 		if e := s.Store.DrainMaintenance(ctx); e != nil {
 			return nil, e
 		}
@@ -379,16 +383,20 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 			return nil, e
 		}
 		if s.Embedder != nil {
+			// 先退役旧世代及关联向量块，幸存成员回到增量后再合并尾块。
+			if e := s.Store.DrainMaintenance(ctx); e != nil {
+				return nil, e
+			}
 			if e := s.Store.PackAllVectors(ctx); e != nil {
 				return nil, e
 			}
 		}
 	} else {
-		if e := s.DrainShortVectors(ctx); e != nil {
-			return nil, e
-		}
-		if e := s.Store.PackAllVectors(ctx); e != nil {
-			return nil, e
+		// A temporarily unavailable model must not prevent storage reclamation.
+		vectorErr := s.DrainShortVectors(ctx)
+		packErr := s.Store.PackAllVectors(ctx)
+		if err := errors.Join(vectorErr, packErr); err != nil {
+			return nil, errors.Join(err, s.Store.DrainMaintenance(ctx))
 		}
 	}
 	if e := s.Store.DrainMaintenance(ctx); e != nil {

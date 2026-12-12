@@ -175,9 +175,19 @@ func (s *Store) boundDelta(ctx context.Context) error {
 	}
 }
 
-// PackVectors replaces at most one block and a bounded delta batch. New
-// vectors remain queryable until the membership switch commits atomically.
+var errPackChanged = errors.New("归块期间来源已变化，需要重选")
+
+// PackVectors 原子替换至多一个向量块，返回实际从增量中移出的数量。
 func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int, error) {
+	for attempt := 0; ; attempt++ {
+		n, err := s.packVectorBlock(ctx, space, force)
+		if err != errPackChanged || attempt >= 2 {
+			return n, err
+		}
+	}
+}
+
+func (s *Store) packVectorBlock(ctx context.Context, space string, force bool) (consumed int, failure error) {
 	if !force {
 		eligible, _, err := s.isVectorSpacePackEligible(ctx, space)
 		if err != nil || !eligible {
@@ -376,13 +386,23 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		return 0, err
 	}
 	idStr := formatIntID(id)
-	complete := false
 	defer func() {
-		if !complete {
-			_ = s.write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
-				_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'aborted')", idStr)
+		if failure == nil {
+			return
+		}
+		clean := withBookkeepingSeq(context.WithoutCancel(ctx))
+		err := s.write(clean, func(tx *sql.Tx) error {
+			if _, e := tx.ExecContext(clean, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'aborted')", idStr); e != nil {
 				return e
-			})
+			}
+			if failure == errPackChanged {
+				_, e := tx.ExecContext(clean, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_pack',?,'changed')", space)
+				return e
+			}
+			return nil
+		})
+		if err != nil {
+			failure = errors.Join(failure, err)
 		}
 	}()
 	for page, start := 0, 0; start < len(members); page, start = page+1, start+filterPageMembers {
@@ -424,19 +444,23 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
  WHERE m.block=?`, space, id).Scan(&currentMembers); e != nil {
 			return e
 		}
-		if currentEpoch != runEpoch || currentDelEpoch != startDelEpoch || currentMembers != len(members) {
+		if currentEpoch != runEpoch || currentDelEpoch != startDelEpoch {
 			return errors.New("构块期间资料已变化，未发布旧筛选数据")
 		}
+		if currentMembers != len(members) {
+			return errPackChanged
+		}
 		if old != 0 {
-			var state string
-			if e := tx.QueryRowContext(ctx, "SELECT state FROM vector_blocks WHERE id=?", old).Scan(&state); e != nil {
+			retired, e := tx.ExecContext(ctx, "UPDATE vector_blocks SET state='retired' WHERE id=? AND state='active'", old)
+			if e != nil {
 				return e
 			}
-			if state != "active" {
-				return errors.New("待归块版本已变化")
-			}
-			if _, e := tx.ExecContext(ctx, "UPDATE vector_blocks SET state='retired' WHERE id=?", old); e != nil {
+			n, e := retired.RowsAffected()
+			if e != nil {
 				return e
+			}
+			if n != 1 {
+				return errPackChanged
 			}
 			s.bumpVectorDepletion()
 			if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('vector_block',?,'replaced')", formatIntID(old)); e != nil {
@@ -450,11 +474,18 @@ func (s *Store) PackVectors(ctx context.Context, space string, force bool) (int,
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return errors.Join(errors.New("待发布向量块已失效"), err)
 		}
-		_, e = tx.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization IN (SELECT organization FROM vector_members WHERE block=?)", id)
+		removed, e := tx.ExecContext(ctx, "DELETE FROM vector_delta WHERE organization IN (SELECT organization FROM vector_members WHERE block=?)", id)
+		if e != nil {
+			return e
+		}
+		n, e := removed.RowsAffected()
+		consumed = int(n)
 		return e
 	})
-	complete = err == nil
-	return len(members), err
+	if err != nil {
+		return 0, err
+	}
+	return consumed, nil
 }
 
 func (s *Store) VectorSearch(ctx context.Context, generation, space string, query []float32, contexts []domain.Context, limit int) ([]Ranked, VectorStats, error) {
