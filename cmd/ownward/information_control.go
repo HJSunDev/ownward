@@ -5,10 +5,8 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/HJSunDev/ownward/internal/assembly"
@@ -16,7 +14,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const controlPrefix = "/__ownward/control/"
@@ -100,52 +97,9 @@ func (s controlHTTPServer) requireControlToken(w http.ResponseWriter, r *http.Re
 }
 
 func (s controlHTTPServer) HTTPHandler() http.Handler {
-	if server, ok := s.server.(interface{ MCP() *mcp.Server }); ok {
-		server.MCP().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-				if call, ok := req.(*mcp.CallToolRequest); ok && isMutatingToolCall(ctx, call) {
-					metaID, _ := call.Params.Meta["ownward/operation"].(string)
-					metaID = strings.TrimSpace(metaID)
-					var metaGen uint64
-					if metaID != "" {
-						metaGen, _ = strconv.ParseUint(fmt.Sprint(call.Params.Meta["ownward/generation"]), 10, 64)
-					}
-					hdrID := ""
-					var hdrGen uint64
-					if extra := req.GetExtra(); extra != nil {
-						hdrID = strings.TrimSpace(extra.Header.Get("X-Ownward-Operation"))
-						if hdrID != "" {
-							hdrGen, _ = strconv.ParseUint(extra.Header.Get("X-Ownward-Generation"), 10, 64)
-						}
-					}
-					if metaID != "" && hdrID != "" && metaID != hdrID {
-						return &mcp.CallToolResult{
-							IsError: true,
-							Content: []mcp.Content{&mcp.TextContent{Text: "client_operation_id 与传输操作身份不一致"}},
-						}, nil
-					}
-					chosenID := metaID
-					chosenGen := metaGen
-					if chosenID == "" {
-						chosenID = hdrID
-						chosenGen = hdrGen
-					}
-					if chosenID != "" {
-						ctx = contract.WithOperation(ctx, contract.OperationIdentity{
-							ID:         chosenID,
-							Generation: chosenGen,
-							Kind:       call.Params.Name,
-							Digest:     mutationDigest(call.Params.Name, call.Params.Arguments),
-						})
-					}
-				}
-				return next(ctx, method, req)
-			}
-		})
-	}
 	next := s.server.HTTPHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" {
+		if len(r.Header.Values("Origin")) > 0 {
 			http.Error(w, "origin not supported", http.StatusForbidden)
 			return
 		}
@@ -202,19 +156,18 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 				return
 			}
 			act := strings.TrimSpace(in.Action)
+			if (in.Jobs != nil || in.AccessStamp != "") && act != contract.DeliveryLeaseReverify {
+				http.Error(w, "invalid delivery action", http.StatusBadRequest)
+				return
+			}
 			switch act {
-			case "":
-				if strings.TrimSpace(in.Token) == "" {
-					http.Error(w, "invalid delivery verification request", http.StatusBadRequest)
-					return
-				}
 			case contract.DeliveryLeaseAcquire:
-				if strings.TrimSpace(in.Token) == "" || in.LeaseID != "" {
+				if in.PurgeInputTargets == nil || in.LeaseID != "" || len(in.PurgeInputTargets) > contract.MaxLifecycleTargets {
 					http.Error(w, "invalid delivery acquire request", http.StatusBadRequest)
 					return
 				}
 			case contract.DeliveryLeaseRenew, contract.DeliveryLeaseReverify, contract.DeliveryLeaseRelease:
-				if strings.TrimSpace(in.LeaseID) == "" {
+				if (strings.TrimSpace(in.LeaseID) == "" && in.Jobs == nil && in.AccessStamp == "") || in.PurgeInputTargets != nil {
 					http.Error(w, "invalid delivery lease request", http.StatusBadRequest)
 					return
 				}
@@ -222,7 +175,11 @@ func (s controlHTTPServer) HTTPHandler() http.Handler {
 				http.Error(w, "unknown delivery lease action", http.StatusBadRequest)
 				return
 			}
-			boundCtx, finish, bErr := s.control.Begin(ctx, contract.ReadPermission)
+			permission := contract.ReadPermission
+			if in.PurgeInputTargets != nil || in.Jobs != nil {
+				permission = contract.MaintainPermission
+			}
+			boundCtx, finish, bErr := s.control.Begin(ctx, permission)
 			if bErr != nil {
 				http.Error(w, bErr.Error(), http.StatusForbidden)
 				return

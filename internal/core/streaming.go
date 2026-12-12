@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
+	"github.com/HJSunDev/ownward/internal/productrules"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/HJSunDev/ownward/internal/streamjson"
@@ -30,21 +30,23 @@ func marshalDerivedRecordBytes(rec derived.Record) ([]byte, error) {
 
 // StreamingAssets 是新存储格式的资产执行端口；存储格式交付前不切换旧用户资料。
 type StreamingAssets struct {
-	Store               *boundedstore.Store
-	Budget              *resourcebudget.Budget
-	Scratch             string
-	DiskBytes           int64
-	Embedder            contract.VectorCapability
-	KernelGeneration    string
-	deliveryMu          sync.RWMutex
-	rebuildMu           sync.Mutex
-	materialMu          sync.Mutex
-	materials           map[*deliveryMaterials]struct{}
-	shortVecMu          sync.Mutex
-	shortVecGateOnce    sync.Once
-	shortVecGate        chan struct{}
-	shortVecCancel      context.CancelFunc
-	shortVecWake        chan struct{}
+	Store            *boundedstore.Store
+	Budget           *resourcebudget.Budget
+	Scratch          string
+	DiskBytes        int64
+	Embedder         contract.VectorCapability
+	KernelGeneration string
+	deliveryMu       sync.RWMutex
+	rebuildMu        sync.Mutex
+	materialMu       sync.Mutex
+	materials        map[*deliveryMaterials]struct{}
+	calculating      map[*boundedstore.DeliveryBlock]struct{}
+	shortVecMu       sync.Mutex
+	shortVecWake     chan struct{}
+	shortVecGateOnce sync.Once
+	shortVecGate     chan struct{}
+	shortVecCancel   context.CancelFunc
+
 	shortVecDone        chan struct{}
 	shortVecStopped     bool
 	fgSearchActive      atomic.Int32
@@ -60,7 +62,8 @@ func monoNowNano() int64 {
 }
 
 const (
-	fgSearchBurstGrace       = 85 * time.Millisecond
+	// 留出连续查询之间一次短写入或读取、导航的往返时间。
+	fgSearchBurstGrace       = 250 * time.Millisecond
 	maxBackgroundSearchYield = 6000 * time.Millisecond
 )
 
@@ -136,7 +139,34 @@ func (s *StreamingAssets) shouldYieldBackgroundToSearch() bool {
 
 var _ contract.StreamingProduct = (*StreamingAssets)(nil)
 
-func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.StreamRequest) (result *contract.StreamResult, failure error) {
+func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.StreamRequest) (*contract.StreamResult, error) {
+	if request.Operation == "ownward_evidence_search" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, contract.EvidenceSearchTimeout)
+		defer cancel()
+	}
+	return s.executeStream(ctx, request)
+}
+
+func (s *StreamingAssets) streamArguments(ctx context.Context, src contract.ContentSource) (streamjson.Node, *streamjson.Document, error) {
+	if prepared, ok := src.(rpcstream.OwnedArguments); ok {
+		return prepared.Node.WithContext(ctx), nil, nil
+	}
+	r, err := src.Open(ctx)
+	if err != nil {
+		return streamjson.Node{}, nil, err
+	}
+	doc, err := streamjson.Parse(ctx, s.Scratch, r, s.currentBudget(ctx), s.DiskBytes)
+	if err = errors.Join(err, r.Close()); err != nil {
+		if doc != nil {
+			resourcebudget.CloseInto(&err, doc.Close)
+		}
+		return streamjson.Node{}, nil, err
+	}
+	return doc.Root(), doc, nil
+}
+
+func (s *StreamingAssets) executeStream(ctx context.Context, request contract.StreamRequest) (result *contract.StreamResult, failure error) {
 	if request.Operation == "ownward_semantic_jobs" {
 		return s.organizationJobsTool(ctx, request)
 	}
@@ -146,52 +176,80 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 			go func() { _ = s.cleanDeliveryMaterials(false) }()
 		}
 	}()
-	ctx, leave, err := s.Store.BeginForeground(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer leave()
-	s.deliveryMu.RLock()
-	defer s.deliveryMu.RUnlock()
-	defer func() {
-		if failure == nil && result != nil {
-			s.trackResult(result)
+	var err error
+	// 模型等待期间按实际来源保护计算输入。普通写入仍与重建切换互斥。
+	switch request.Operation {
+	case "ownward_evidence_search", "ownward_search", "ownward_semantic_work", "ownward_semantic_submit", "ownward_semantic_submit_batch":
+	default:
+		var leave func()
+		ctx, leave, err = s.Store.BeginForeground(ctx)
+		if err != nil {
+			return nil, err
 		}
-	}()
+		defer leave()
+	}
 	// 一次任务先取得完整工作区，内部阶段再使用子预算，避免多个任务各占一部分后互相等待。
-	done, err := s.Budget.Acquire(ctx, 4*resourcebudget.MiB, false)
+	workspace := int64(4 * resourcebudget.MiB)
+	var done func()
+	if isOrganizationWorker(ctx) && (request.Operation == "ownward_semantic_work" || request.Operation == "ownward_semantic_submit") {
+		// Vector search reserves 2 MiB while the request and source fields are live.
+		workspace = 3 * resourcebudget.MiB
+		done, err = s.Budget.AcquireBackground(ctx, workspace)
+	} else {
+		if ready, ok := s.Budget.TryAcquire(workspace); ok {
+			done = ready
+		} else {
+
+			done, err = s.Budget.Acquire(ctx, workspace, false)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	work, _ := resourcebudget.New(4*resourcebudget.MiB, 0)
+	work, _ := resourcebudget.New(workspace, 0)
 	ctx = resourcebudget.WithContext(ctx, work)
 	permission := contract.MaintainPermission
-	if request.Operation == "ownward_check" || request.Operation == "ownward_status" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_purge" {
+	if request.Operation == "ownward_status" || request.Operation == "ownward_check" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_purge" {
 		permission = contract.ReadPermission
 	}
 	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), permission)
 	if err != nil {
 		return nil, err
 	}
-	r, err := request.Arguments.Open(ctx)
+	args, doc, err := s.streamArguments(ctx, request.Arguments)
 	if err != nil {
 		return nil, err
 	}
-	args, err := streamjson.Parse(ctx, s.Scratch, r, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes)
-	r.Close()
-	if err != nil {
-		return nil, err
+	if doc != nil {
+		closeInput := doc.Close
+		if request.Operation == "ownward_purge" {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			closeInput, err = rpcstream.OwnInput(ctx, request.Operation, doc, args, s.VerifyDeliveryLease, s.Store.PinDelivery, cancel)
+			if err != nil {
+				return nil, errors.Join(err, rpcstream.CloseInput(doc.Close))
+			}
+		}
+		defer func() {
+			if e := rpcstream.CloseInput(closeInput); e != nil {
+				if result != nil {
+					resourcebudget.CloseInto(&e, result.Close)
+					result = nil
+				}
+				failure = errors.Join(failure, e)
+			}
+		}()
 	}
-	defer args.Close()
 	if request.Operation == "ownward_check" {
-		return s.checkTool(ctx, args.Root())
+		return s.checkTool(ctx, args)
 	}
 	if request.Operation == "ownward_rules" {
-		return s.smallResult(ctx, map[string]any{"rules": CollaborationRules})
+		return s.directJSONResult(ctx, map[string]any{"version": productrules.Version, "rules": CollaborationRules})
 	}
 	if request.Operation == "ownward_status" {
-		id, e := fieldString(args.Root(), "id", 256)
+		id, e := fieldString(args, "id", 256)
 		if e != nil {
 			return nil, e
 		}
@@ -199,41 +257,41 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 		if e != nil {
 			return nil, e
 		}
-		return s.smallResult(ctx, map[string]any{"organization": state})
+		return s.directJSONResult(ctx, map[string]any{"organization": state})
 	}
 	if request.Operation == "ownward_search" {
 		defer s.beginForegroundSearch()()
-		return s.searchTool(ctx, args.Root())
+		return s.searchTool(ctx, args)
 	}
 	if request.Operation == "ownward_navigate" {
-		return s.navigateTool(ctx, args.Root())
+		return s.navigateTool(ctx, args)
 	}
 	if request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" {
-		return s.evidenceTool(ctx, request.Operation, args.Root())
+		return s.evidenceTool(ctx, request.Operation, args)
 	}
 	if request.Operation == "ownward_semantic_work" {
-		return s.semanticWorkTool(ctx, args.Root())
+		return s.semanticWorkTool(ctx, args)
 	}
 	if request.Operation == "ownward_semantic_submit" || request.Operation == "ownward_semantic_submit_batch" {
-		return s.semanticSubmitTool(ctx, request.Operation, args.Root())
+		return s.semanticSubmitTool(ctx, request.Operation, args)
 	}
 	if request.Operation == "ownward_curate" {
-		res, clean, cErr := s.curateTool(ctx, args.Root())
+		res, clean, cErr := s.curateTool(ctx, args)
 		needCleanMaterials = clean
 		return res, cErr
 	}
 	if request.Operation == "ownward_purge" {
-		res, clean, pErr := s.purgeTool(ctx, args.Root())
+		res, clean, pErr := s.purgeTool(ctx, args)
 		needCleanMaterials = clean
 		return res, pErr
 	}
 	if request.Operation == "ownward_read" {
-		id, err := fieldString(args.Root(), "id", 256)
+		id, err := fieldString(args, "id", 256)
 		if err != nil {
 			return nil, err
 		}
 		var options contract.ReadOptions
-		value, present, err := args.Root().Field("include_original")
+		value, present, err := args.Field("include_original")
 		if err != nil {
 			return nil, err
 		}
@@ -247,7 +305,7 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if request.Operation != "ownward_create" && request.Operation != "ownward_create_batch" && request.Operation != "ownward_update" {
 		return nil, errors.New("该流式端口不承担此操作")
 	}
-	ctx, op, err := s.bindWriteOperation(ctx, request.Operation, args.Root())
+	ctx, op, err := s.bindWriteOperation(ctx, request.Operation, args)
 	if err != nil {
 		return nil, err
 	}
@@ -263,12 +321,11 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 	if receipt, found, err := s.Store.MutationReceipt(ctx, op); err != nil {
 		return nil, err
 	} else if found {
-		s.wakeShortVectors()
 		return s.deliver(ctx, receipt.Results, false, request.Operation == "ownward_create_batch")
 	}
 	var inputs []streamjson.Node
 	if request.Operation == "ownward_create_batch" {
-		items, found, err := args.Root().Field("items")
+		items, found, err := args.Field("items")
 		if err != nil || !found || items.Kind != '[' || items.Count < 1 || items.Count > 20 {
 			return nil, errors.New("每批必须包含一到二十条信息")
 		}
@@ -284,7 +341,7 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 			inputs = append(inputs, item)
 		}
 	} else {
-		inputs = []streamjson.Node{args.Root()}
+		inputs = []streamjson.Node{args}
 	}
 	receipt := contract.MutationReceipt{Operation: op}
 	var writes []boundedstore.AssetWrite
@@ -385,29 +442,6 @@ func extractClientOperationID(root streamjson.Node) (string, bool, error) {
 		return "", false, errors.New("client_operation_id 不能为空")
 	}
 	return trimmed, true, nil
-}
-
-func encodeDeliveryBasisToken(basis boundedstore.DeliveryBasis) string {
-	raw, err := json.Marshal(basis)
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(raw)
-}
-
-func (s *StreamingAssets) AuthorizeDeliveryToken(ctx context.Context, token string) error {
-	if s == nil || s.Store == nil {
-		return errors.New("存储不可用")
-	}
-	basis, err := decodeDeliveryBasisToken(token)
-	if err != nil {
-		return err
-	}
-	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), contract.ReadPermission)
-	if err != nil {
-		return err
-	}
-	return s.Store.AuthorizeDeliveryBasis(ctx, basis)
 }
 
 func fieldString(n streamjson.Node, key string, maximum int64) (string, error) {
@@ -585,9 +619,18 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	return out, nil
 }
 
+type organizationWorkerKey struct{}
+
+func WithOrganizationWorker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, organizationWorkerKey{}, true)
+}
+func isOrganizationWorker(ctx context.Context) bool {
+	ok, _ := ctx.Value(organizationWorkerKey{}).(bool)
+	return ok
+}
+
 func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.MutationOutcome, read, batch bool, options ...contract.ReadOptions) (*contract.StreamResult, error) {
-	epochs := map[string]uint64{}
-	doc, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
+	return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
 		if batch {
 			if _, err := io.WriteString(w, `{"results":[`); err != nil {
 				return err
@@ -623,11 +666,6 @@ func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.Mutat
 				}
 				return err
 			}
-			epoch, err := s.Store.SourceEpoch(ctx, outcome.Asset.ID)
-			if err != nil {
-				return err
-			}
-			epochs[outcome.Asset.ID] = epoch
 			if !read {
 				if _, err = io.WriteString(w, `{"result":`); err != nil {
 					return err
@@ -684,23 +722,4 @@ func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.Mutat
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	check := func(delivery context.Context) error {
-		// 上下文中的授权快照属于本操作，交付前按最新控制状态复核。
-		checking, cancel := context.WithCancel(context.WithoutCancel(ctx))
-		defer cancel()
-		stop := context.AfterFunc(delivery, cancel)
-		defer stop()
-		if err := delivery.Err(); err != nil {
-			return err
-		}
-		return s.Store.AuthorizeDelivery(checking, epochs)
-	}
-	basisToken := ""
-	if read {
-		basisToken = encodeDeliveryBasisToken(boundedstore.DeliveryBasis{Epochs: epochs})
-	}
-	return &contract.StreamResult{Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))}, Check: check, Close: doc.Close, DeliveryToken: basisToken}, nil
 }

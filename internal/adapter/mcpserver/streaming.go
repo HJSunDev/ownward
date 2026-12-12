@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,7 +48,24 @@ func NewStreamingStorage(service contract.StreamingProduct, version, dir string,
 	registerStream[CurateInput, CurateOutput](server, service, "ownward_curate", DescCurate, false, false, false)
 	registerStream[PurgeInput, PurgeOutput](server, service, "ownward_purge", DescPurge, false, true, false)
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
-	s.bridge = rpcstream.HTTP(h, dir, budget, diskBytes)
+	s.bridge = rpcstream.HTTP(h, dir, budget, resourcebudget.NewDisk(diskBytes), 64)
+	b := s.bridge
+	if receiver, ok := service.(interface {
+		ConfirmSemanticPage(context.Context, string) error
+	}); ok {
+		b.ConfirmSemanticPage = receiver.ConfirmSemanticPage
+	}
+	if authority, ok := service.(interface {
+		VerifyDeliveryLease(context.Context, contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error)
+	}); ok {
+		b.Delivery = authority.VerifyDeliveryLease
+	}
+	if holder, ok := service.(interface {
+		PinDelivery(context.Context, string) (io.Closer, error)
+	}); ok {
+		b.PinDelivery = holder.PinDelivery
+	}
+
 	server.AddReceivingMiddleware(s.bridge.Middleware)
 	return s
 }
@@ -122,41 +140,42 @@ func registerStream[T, O any](server *mcp.Server, service contract.StreamingProd
 				}
 				chosenID = cand.id
 				if cand.gen != 0 {
+					if chosenGen != 0 && chosenGen != cand.gen {
+						return nil, errors.New("操作代次冲突")
+					}
 					chosenGen = cand.gen
 				}
 			}
 			if chosenID != "" {
 				op.ID = chosenID
 				op.Generation = chosenGen
-				op.Kind = name
-				op.Digest, err = call.Digest(ctx)
-				if err != nil {
-					return nil, err
-				}
 				ctx = contract.WithOperation(ctx, op)
 			}
 		}
 		buildOnce := func(execCtx context.Context) (*mcp.CallToolResult, error) {
-			result, e := service.ExecuteStream(execCtx, contract.StreamRequest{Operation: name, Arguments: streamjson.RawSource{Node: call.Arguments}})
+			result, e := call.Execute(execCtx, service)
 			if e != nil {
 				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: e.Error()}}}, nil
 			}
-			defer result.Close()
-			call.SetDeliveryToken(result.DeliveryToken)
-			return call.Result(execCtx, func(w io.Writer) error {
+			out, e := call.Result(execCtx, func(w io.Writer) error {
 				r, oErr := result.Value.Open(execCtx)
 				if oErr != nil {
 					return oErr
 				}
-				defer r.Close()
 				_, oErr = io.CopyBuffer(w, r, make([]byte, streamjson.BufferBytes))
-				return oErr
+				return errors.Join(oErr, r.Close())
 			}, func() error {
 				if result.Check == nil {
 					return nil
 				}
-				return result.Check(call.Context())
+				checking, cancel := call.WorkContext(call.Context())
+				defer cancel()
+				return result.Check(checking)
 			}, result.Retain)
+			if err := call.FinishResult(result, e); err != nil {
+				return nil, err
+			}
+			return out, nil
 		}
 		if read {
 			call.SetServerRetry(func(retryCtx context.Context) error {
@@ -181,3 +200,5 @@ func (s *StorageServer) RunIO(ctx context.Context, input io.ReadCloser, output i
 	defer scope.Close()
 	return s.server.Run(rpcstream.WithScope(ctx, scope), &rpcstream.IO{Scope: scope, Reader: input, Writer: output})
 }
+
+func (s *StorageServer) Close() { s.bridge.Close() }

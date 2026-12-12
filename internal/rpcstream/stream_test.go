@@ -60,7 +60,7 @@ func TestHTTPActualSDKAndClientStreaming(t *testing.T) {
 	s := testScope(t)
 	server := echoServer(t)
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
-	bridge := HTTP(h, t.TempDir(), s.Budget, 32*resourcebudget.MiB)
+	bridge := HTTP(h, t.TempDir(), s.Budget, s.Disk, 64)
 	server.AddReceivingMiddleware(bridge.Middleware)
 	host := httptest.NewServer(bridge)
 	defer host.Close()
@@ -144,7 +144,7 @@ func TestReferenceIsolationAndCanonicalDigest(t *testing.T) {
 	if _, err = s.Resolve("ownward_update", rpc.Params.Arguments); err == nil {
 		t.Fatal("跨工具引用被接受")
 	}
-	digest, err := c.Digest(ctx)
+	digest, err := CanonicalCallDigest(ctx, c.Tool, c.Arguments)
 	if err != nil || len(digest) != 64 {
 		t.Fatal(err, digest)
 	}
@@ -175,7 +175,7 @@ func TestDeliveryGuardRunsBeforeOutput(t *testing.T) {
 	}
 	raw, _ := json.Marshal(map[string]any{"id": 1, "result": r})
 	var out bytes.Buffer
-	if err = c.Expand(ctx, &out, raw); err == nil || out.Len() != 0 {
+	if err = c.Expand(ctx, &out, raw); err != nil || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"isError":true`) || strings.Contains(out.String(), "private") {
 		t.Fatal("撤销后仍交付了内容")
 	}
 }

@@ -76,7 +76,7 @@ func requestMutationDigest(ctx context.Context, name string, args json.RawMessag
 		if err != nil {
 			return "", err
 		}
-		return call.Digest(ctx)
+		return rpcstream.CanonicalCallDigest(ctx, call.Tool, call.Arguments)
 	}
 	return mutationDigest(name, args), nil
 }

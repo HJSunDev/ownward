@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,32 +17,29 @@ func (s *StreamingAssets) BindRelatedCleanup() {
 	if s == nil || s.Store == nil {
 		return
 	}
-	s.Store.SetRelatedCleanup(func() error {
-		return s.cleanDeliveryMaterials(false)
+	s.Store.SetRelatedCleanup(func() []boundedstore.DeliveryBlock {
+		pending, _ := s.drainMaterials(false)
+		return pending
 	})
 }
 
-func decodeDeliveryBasisToken(token string) (boundedstore.DeliveryBasis, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
-	if err != nil || len(raw) == 0 || len(raw) > 256*1024 {
-		return boundedstore.DeliveryBasis{}, errors.New("交付核验凭据无效")
-	}
-	var basis boundedstore.DeliveryBasis
-	if err := json.Unmarshal(raw, &basis); err != nil {
-		return boundedstore.DeliveryBasis{}, errors.New("交付核验凭据格式无效")
-	}
-	return basis, nil
+func (s *StreamingAssets) PinDelivery(ctx context.Context, id string) (io.Closer, error) {
+	return s.Store.PinDelivery(ctx, id)
 }
 
 func (s *StreamingAssets) VerifyDeliveryLease(ctx context.Context, req contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error) {
 	if s == nil || s.Store == nil {
 		return contract.DeliveryLeaseResponse{}, errors.New("存储不可用")
 	}
-	ctx, err := s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), contract.ReadPermission)
+	permission := contract.ReadPermission
+	if req.PurgeInputTargets != nil || req.Jobs != nil {
+		permission = contract.MaintainPermission
+	}
+	ctx, err := s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), permission)
 	if err != nil {
 		return contract.DeliveryLeaseResponse{}, err
 	}
-	return s.Store.HandleDeliveryLease(ctx, req, decodeDeliveryBasisToken)
+	return s.Store.HandleDeliveryLease(ctx, req)
 }
 
 func (s *StreamingAssets) Curate(ctx context.Context, req contract.CurateRequest) (contract.CurateResult, error) {
@@ -65,6 +61,10 @@ func (s *StreamingAssets) Purge(ctx context.Context, req contract.PurgeRequest) 
 }
 
 func (s *StreamingAssets) directJSONResult(ctx context.Context, value any) (*contract.StreamResult, error) {
+	stamp, err := s.Store.AccessStamp(ctx)
+	if err != nil {
+		return nil, err
+	}
 	doc, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(value)
 	})
@@ -72,8 +72,14 @@ func (s *StreamingAssets) directJSONResult(ctx context.Context, value any) (*con
 		return nil, err
 	}
 	return &contract.StreamResult{
-		Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))},
-		Check: func(context.Context) error { return nil },
+		AccessStamp: stamp,
+		Value:       streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))},
+		Check: func(delivery context.Context) error {
+			if err := delivery.Err(); err != nil {
+				return err
+			}
+			return s.Store.CheckAccess(context.WithoutCancel(ctx))
+		},
 		Close: doc.Close,
 	}, nil
 }
@@ -93,9 +99,7 @@ func (s *StreamingAssets) curateTool(ctx context.Context, root streamjson.Node) 
 	}
 	act := strings.TrimSpace(req.Action)
 	needClean := act == contract.CurateActionRemove || act == contract.CurateActionRestore
-	if act == contract.CurateActionRestore {
-		s.wakeShortVectors()
-	}
+
 	sr, err := s.directJSONResult(boundCtx, res)
 	return sr, needClean, err
 }
@@ -126,9 +130,7 @@ func (s *StreamingAssets) purgeTool(ctx context.Context, root streamjson.Node) (
 	if err != nil {
 		return nil, false, err
 	}
-	if act == contract.PurgeActionExecute && strings.TrimSpace(req.Scope) == contract.PurgeScopeSpanRedact {
-		s.wakeShortVectors()
-	}
+
 	sr, err := s.directJSONResult(boundCtx, rec)
 	return sr, needClean, err
 }

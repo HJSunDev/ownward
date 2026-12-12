@@ -101,7 +101,7 @@ UPDATE generations SET state='active' WHERE id='g';DELETE FROM staging_owners WH
 	if err != nil {
 		t.Fatal(err)
 	}
-	renewed, err := reopened.HandleDeliveryLease(ctx, req, nil)
+	renewed, err := reopened.HandleDeliveryLease(ctx, req)
 	barrierErr := barrier.Err()
 	releaseBarrier()
 	if barrierErr != nil {
@@ -110,13 +110,13 @@ UPDATE generations SET state='active' WHERE id='g';DELETE FROM staging_owners WH
 	if err != nil || renewed.GrantedDelEpoch != saved.GrantedDelEpoch {
 		t.Fatal(renewed, err)
 	}
-	if _, err = reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: saved.LeaseID}, nil); err != nil {
+	if _, err = reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: saved.LeaseID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "release", LeaseID: saved.LeaseID}, nil); err != nil {
+	if _, err = reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "release", LeaseID: saved.LeaseID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = reopened.HandleDeliveryLease(ctx, req, nil); err == nil {
+	if _, err = reopened.HandleDeliveryLease(ctx, req); err == nil {
 		t.Fatal("released lease resurrected")
 	}
 	if err = reopened.DrainMaintenance(ctx); err != nil {
@@ -559,18 +559,18 @@ func TestAlignmentOfflineRebuildLeaseOrganizationIdentity(t *testing.T) {
 	}
 	defer reopened.Close()
 	reopened.DeliveryEndpointReady()
-	if _, err := reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "renew", LeaseID: lease.LeaseID}, nil); err != nil {
+	if _, err := reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "renew", LeaseID: lease.LeaseID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "renew", LeaseID: stamped.LeaseID}, nil); err != nil {
+	if _, err := reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "renew", LeaseID: stamped.LeaseID}); err != nil {
 		t.Fatal(err)
 	}
-	_, stampedErr := reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: stamped.LeaseID}, nil)
+	_, stampedErr := reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: stamped.LeaseID})
 	if stampedErr == nil {
 		t.Error("stamped control unexpectedly accepted")
 	}
 	t.Logf("stamped control rejection: %v", stampedErr)
-	_, err = reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: lease.LeaseID}, nil)
+	_, err = reopened.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: lease.LeaseID})
 	t.Logf("old org=%s/%s new org=%s/%s; same database=%s reverify=%v", old.Generation, old.ID, next.Generation, next.ID, filepath.Base(path), err)
 	if err == nil {
 		t.Fatal("old material reverified against a different derived generation after organization ID reuse")
@@ -664,7 +664,7 @@ func TestAlignmentLeaseRenewalComparesPublicIdentity(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "release", LeaseID: old.LeaseID}, nil); err != nil {
+	if _, err := s.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "release", LeaseID: old.LeaseID}); err != nil {
 		t.Fatal(err)
 	}
 	drainTest(t, s)
@@ -687,7 +687,7 @@ func TestAlignmentLeaseRenewalComparesPublicIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: current.LeaseID}, nil); err != nil {
+	if _, err = s.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "reverify", LeaseID: current.LeaseID}); err != nil {
 		t.Fatal(err)
 	}
 }

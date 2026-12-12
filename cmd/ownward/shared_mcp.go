@@ -728,3 +728,12 @@ func atomicWriteSharedMCPDescriptor(path string, descriptor *sharedMCPDescriptor
 func atomicWriteSharedControlDescriptor(path string, descriptor *sharedMCPControlDescriptor) error {
 	return atomicWriteProtectedJSON(path, ".mcp-control-*.tmp", descriptor)
 }
+
+func endpointPath(endpoint, path string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return ""
+	}
+	u.Path, u.RawPath, u.RawQuery, u.Fragment = path, "", "", ""
+	return u.String()
+}

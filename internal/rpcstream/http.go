@@ -9,9 +9,23 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
+	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/streamjson"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	ProductPath         = "/mcp"
+	ProductRelayPath    = "/mcp/stream"
+	SemanticPath        = "/mcp/semantic"
+	SemanticRelayPath   = "/mcp/semantic/stream"
+	DeliveryLeaseHeader = "X-Ownward-Delivery-Lease"
+	pageRelayHeader     = "X-Ownward-Forward-Semantic-Page"
+	pageReceiptTrailer  = "X-Ownward-Delivered-Page"
+	pageAckMediaType    = "application/vnd.ownward.semantic-page-receipt"
 )
 
 type scopeKey struct{}
@@ -22,34 +36,88 @@ func WithScope(ctx context.Context, s *Scope) context.Context {
 }
 
 // HTTP 在现有认证中间件之后、SDK之前装配。非POST会话操作仍由SDK处理。
-func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskBytes int64) *HTTPBridge {
-	bridge := &HTTPBridge{active: map[string]context.Context{}}
-	disk := resourcebudget.NewDisk(diskBytes)
-	queue := callQueue{backlog: 64}
+func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, disk *resourcebudget.Disk, backlog int, semanticPanel ...bool) *HTTPBridge {
+	semantic := len(semanticPanel) != 0 && semanticPanel[0]
+	reserve := int64(httpCallSlots * streamjson.HTTPFrameScratch)
+	if !semantic {
+		reserve += int64(backlog) * streamjson.WaitingFrameScratch
+	}
+	bridge := &HTTPBridge{active: map[string]context.Context{}, budget: budget, inputBytes: reserve}
+	bridge.prepareInput()
+	queue := callQueue{backlog: backlog}
 	bridge.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrival := time.Now()
+		// The stdio relay acknowledges a completed page on this already
+		// authenticated transport. No model-facing tool or control route is added.
+		if r.Header.Get("Content-Type") == pageAckMediaType {
+			if r.Method != http.MethodPost || len(r.Header.Values("Origin")) > 0 || bridge.ConfirmSemanticPage == nil {
+				http.Error(w, "unsupported receipt", http.StatusForbidden)
+				return
+			}
+			receipt, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+			r.Body.Close()
+			if e != nil || len(receipt) == 0 {
+				http.Error(w, "invalid receipt", http.StatusBadRequest)
+				return
+			}
+			if e = bridge.ConfirmSemanticPage(r.Context(), string(receipt)); e != nil {
+				http.Error(w, "stale page receipt", http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != http.MethodPost {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ticket := queue.enter()
-		if ticket == nil {
-			http.Error(w, "在途请求已满", 503)
+		admission := queue.enter()
+		if admission == nil {
+			http.Error(w, "在途请求已满", http.StatusServiceUnavailable)
 			return
 		}
-		defer queue.leave(ticket)
-		if ticket.wait(r.Context()) != nil {
-			return
-		}
-		s := New(dir, budget, diskBytes)
-		s.Disk = disk
+		s := newScope(dir, budget, disk)
+		s.Delivery = bridge.Delivery
+		s.PinDelivery = bridge.PinDelivery
+
+		s.drained = func() { queue.leave(admission) }
 		defer s.Close()
-		body, call, err := s.Project(r.Context(), r.Body)
+		if semantic {
+			if err := admission.wait(r.Context()); err != nil {
+				http.Error(w, "请求等待已结束", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		doc, err := bridge.parse(s, r.Context(), r.Body, !semantic && admission.queued)
 		r.Body.Close()
+		var body []byte
+		var call *Call
+		if err == nil {
+			body, call, err = s.projectDocument(r.Context(), doc, arrival, admission)
+		}
 		if err != nil {
-			http.Error(w, "无效或无法暂存的RPC输入", http.StatusBadRequest)
+			var refused *rejectedCall
+			if errors.Is(err, errInputBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				http.Error(w, "请求等待已结束或工作区暂不可用", http.StatusServiceUnavailable)
+			} else if errors.As(err, &refused) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = failedFrame(w, refused.id, "本次调用无法受理，请核对参数或稍后重试")
+			} else {
+				http.Error(w, "无效或无法暂存的RPC输入", http.StatusBadRequest)
+			}
 			return
 		}
-		projected := r.Clone(WithScope(resourcebudget.WithDisk(r.Context(), disk), s))
+		work := r.Context()
+		if call != nil {
+			var cancel context.CancelFunc
+			work, cancel = call.WorkContext(work)
+			defer cancel()
+		}
+		if work.Err() != nil {
+			http.Error(w, "请求等待已结束", http.StatusServiceUnavailable)
+			return
+		}
+		projected := r.Clone(WithScope(resourcebudget.WithDisk(work, disk), s))
 		var nonce [32]byte
 		if _, err = rand.Read(nonce[:]); err != nil {
 			http.Error(w, "无法绑定请求", 500)
@@ -57,11 +125,6 @@ func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskByte
 		}
 		key := hex.EncodeToString(nonce[:])
 		bridge.mu.Lock()
-		if len(bridge.active) >= 32 {
-			bridge.mu.Unlock()
-			http.Error(w, "在途请求已满", 503)
-			return
-		}
 		bridge.active[key] = projected.Context()
 		bridge.mu.Unlock()
 		defer func() { bridge.mu.Lock(); delete(bridge.active, key); bridge.mu.Unlock() }()
@@ -75,24 +138,6 @@ func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskByte
 			http.Error(w, "RPC输出超过信封预算", http.StatusInternalServerError)
 			return
 		}
-		if call != nil && call.check != nil {
-			for attempt := 0; attempt < 3; attempt++ {
-				err = call.check()
-				if err == nil {
-					break
-				}
-				if call.serverRetry == nil || !RepeatableReadTool(call.Tool) {
-					break
-				}
-				if rErr := call.serverRetry(projected.Context()); rErr != nil {
-					break
-				}
-			}
-			if err != nil {
-				http.Error(w, "交付前权限或来源已变化", http.StatusConflict)
-				return
-			}
-		}
 		for k, values := range capture.header {
 			if k == "Content-Length" {
 				continue
@@ -101,26 +146,43 @@ func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskByte
 				w.Header().Add(k, v)
 			}
 		}
-		if call != nil {
-			if tok := call.DeliveryToken(); tok != "" {
-				w.Header().Set(DeliveryBasisHeader, tok)
-			}
-		}
 		if call == nil || capture.status != 200 {
 			w.WriteHeader(capture.status)
 			_, _ = w.Write(capture.body.Bytes())
 			return
 		}
 		// 网络写失败由HTTP上下文收敛；操作回执仍保留，原操作可以接续。
-		out := &deliveryWriter{ResponseWriter: w, status: capture.status}
-		if err := call.Expand(r.Context(), out, capture.body.Bytes()); err != nil && !out.started {
-			http.Error(w, "结果交付失败", http.StatusConflict)
+		relay := call.Tool == "ownward_semantic_work" && r.Header.Get(pageRelayHeader) == "1"
+		if relay {
+			w.Header().Add("Trailer", pageReceiptTrailer)
+		}
+		out := &deliveryWriter{ResponseWriter: w, status: capture.status, relay: r.URL.Path == ProductRelayPath || r.URL.Path == SemanticRelayPath}
+		if err := call.Expand(r.Context(), out, capture.body.Bytes()); err != nil {
+			if !out.started {
+				w.Header().Set("Content-Type", "application/json")
+				_ = failedFrame(w, call.ID, "结果交付前已失效或清理受阻，请核对当前状态")
+			} else {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+		if ticket := call.semanticPageReceipt(); ticket != "" {
+			if relay {
+				w.Header().Set(pageReceiptTrailer, ticket)
+			} else {
+				if err := http.NewResponseController(w).Flush(); err == nil {
+					settle, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+					_ = call.confirmDelivered(settle)
+					cancel()
+				}
+			}
 		}
 	})
 	return bridge
 }
 
 type deliveryWriter struct {
+	relay bool
 	http.ResponseWriter
 	status  int
 	started bool
@@ -135,60 +197,6 @@ func (w *deliveryWriter) Write(p []byte) (int, error) {
 }
 
 const scopeHeader = "X-Ownward-Local-Stream"
-
-type HTTPBridge struct {
-	handler http.Handler
-	mu      sync.Mutex
-	active  map[string]context.Context
-}
-
-func (b *HTTPBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) { b.handler.ServeHTTP(w, r) }
-
-// SDK 会话上下文来自初始化；每次工具调用须恢复本次认证HTTP请求的上下文。
-func (b *HTTPBridge) Middleware(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-		extra := request.GetExtra()
-		if extra == nil || extra.Header == nil {
-			return next(ctx, method, request)
-		}
-		b.mu.Lock()
-		current := b.active[extra.Header.Get(scopeHeader)]
-		b.mu.Unlock()
-		if current == nil {
-			return nil, errors.New("流式HTTP请求已结束或未绑定")
-		}
-		combined, cancel := context.WithCancel(current)
-		defer cancel()
-		stop := context.AfterFunc(ctx, cancel)
-		defer stop()
-		return next(combined, method, request)
-	}
-}
-
-type response struct {
-	header  http.Header
-	status  int
-	body    limitBuffer
-	err     error
-	started bool
-}
-
-func (r *response) Header() http.Header { return r.header }
-func (r *response) WriteHeader(status int) {
-	if !r.started {
-		r.status = status
-		r.started = true
-	}
-}
-func (r *response) Write(p []byte) (int, error) {
-	r.started = true
-	n, err := r.body.Write(p)
-	if err != nil {
-		r.err = err
-	}
-	return n, err
-}
-func (r *response) Flush() {}
 
 const httpCallSlots = 4
 
@@ -255,3 +263,104 @@ func (q *callQueue) leave(t *callTicket) {
 	next.running = true
 	close(next.ready)
 }
+
+var errInputBusy = errors.New("输入工作区暂不可用")
+
+// Scratch is reserved independently of the kernel workspaces.
+func (b *HTTPBridge) prepareInput() bool {
+	b.inputMu.Lock()
+	defer b.inputMu.Unlock()
+	if b.inputRelease == nil && !b.closed {
+		b.inputRelease, _ = b.budget.TryAcquire(b.inputBytes)
+	}
+	return b.inputRelease != nil
+}
+
+func (b *HTTPBridge) parse(s *Scope, ctx context.Context, r io.Reader, waiting bool) (*streamjson.Document, error) {
+	b.inputMu.RLock()
+	if b.inputRelease == nil {
+		b.inputMu.RUnlock()
+		if !b.prepareInput() {
+			return nil, errInputBusy
+		}
+		b.inputMu.RLock()
+	}
+	defer b.inputMu.RUnlock()
+	if b.closed {
+		return nil, errors.New("服务已关闭")
+	}
+	return streamjson.ParseHTTPFrame(resourcebudget.WithDisk(ctx, s.Disk), s.Dir, r, s.Budget, s.DiskBytes, waiting)
+}
+
+func (b *HTTPBridge) Close() {
+	b.inputMu.Lock()
+	defer b.inputMu.Unlock()
+	b.closed = true
+	if b.inputRelease != nil {
+		b.inputRelease()
+		b.inputRelease = nil
+	}
+}
+
+type HTTPBridge struct {
+	PinDelivery MaterialPin
+	Delivery    func(context.Context, contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error)
+
+	inputBytes          int64
+	budget              *resourcebudget.Budget
+	inputMu             sync.RWMutex
+	inputRelease        func()
+	closed              bool
+	ConfirmSemanticPage func(context.Context, string) error
+	handler             http.Handler
+	mu                  sync.Mutex
+	active              map[string]context.Context
+}
+
+func (b *HTTPBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) { b.handler.ServeHTTP(w, r) }
+
+// SDK 会话上下文来自初始化；每次工具调用须恢复本次认证HTTP请求的上下文。
+func (b *HTTPBridge) Middleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+		extra := request.GetExtra()
+		if extra == nil || extra.Header == nil {
+			return next(ctx, method, request)
+		}
+		b.mu.Lock()
+		current := b.active[extra.Header.Get(scopeHeader)]
+		b.mu.Unlock()
+		if current == nil {
+			return nil, errors.New("流式HTTP请求已结束或未绑定")
+		}
+		combined, cancel := context.WithCancel(current)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		return next(combined, method, request)
+	}
+}
+
+type response struct {
+	header  http.Header
+	status  int
+	body    limitBuffer
+	err     error
+	started bool
+}
+
+func (r *response) Header() http.Header { return r.header }
+func (r *response) WriteHeader(status int) {
+	if !r.started {
+		r.status = status
+		r.started = true
+	}
+}
+func (r *response) Write(p []byte) (int, error) {
+	r.started = true
+	n, err := r.body.Write(p)
+	if err != nil {
+		r.err = err
+	}
+	return n, err
+}
+func (r *response) Flush() {}

@@ -28,6 +28,7 @@ CREATE INDEX IF NOT EXISTS organization_execution_attempt ON organization_execut
 var ErrOrganizationLease = errors.New("组织工作需有效执行凭据；请重新领取或接续当前持有者")
 
 type organizationExecution struct{ asset, token string }
+
 type organizationExecutionKey struct{}
 
 func WithOrganizationExecution(ctx context.Context, asset, token string) context.Context {
@@ -120,6 +121,24 @@ func (s *Store) DeferredOrganization(ctx context.Context, asset string) (bool, e
 		return q.QueryRowContext(ctx, `SELECT count(*) FROM organization_execution WHERE asset=?`, asset).Scan(&n)
 	})
 	return n != 0, e
+}
+
+// A missing job prepared by rebuild belongs to the candidate. It becomes
+// available by the generation switch itself, without a whole-store scan.
+const visibleSemanticJob = "(j.reason NOT GLOB 'rebuild:*' OR j.reason='rebuild:'||d.generation)"
+
+const activeOrganizationLeases = ` FROM organization_execution x
+ CROSS JOIN semantic_jobs j ON j.asset=x.asset AND j.revision=x.revision
+ CROSS JOIN live_assets a ON a.id=x.asset AND a.revision=x.revision
+ CROSS JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0
+ CROSS JOIN derived_state d ON d.singleton=1 AND d.generation=x.generation
+ WHERE x.token<>'' AND x.expires>? AND ` + visibleSemanticJob
+
+func organizationSlotPredicate(background bool) string {
+	if !background {
+		return ""
+	}
+	return " AND NOT EXISTS(SELECT 1" + activeOrganizationLeases + " AND x.background=1)"
 }
 
 const availableOrganization = ` FROM semantic_jobs j CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision
@@ -283,6 +302,64 @@ func (s *Store) WaitOrganization(ctx context.Context, asset string, seconds int)
 				return e
 			}
 			return q.QueryRowContext(ctx, `SELECT min(x.expires) FROM semantic_jobs j CROSS JOIN organization_execution x ON x.asset=j.asset WHERE (?='' OR j.asset=?) AND x.token<>'' AND x.expires>?`, asset, asset, time.Now().UnixMilli()).Scan(&expiry)
+		})
+		if e != nil {
+			return false, e
+		}
+		if available || seconds == 0 || !time.Now().Before(deadline) {
+			return available, nil
+		}
+		wait := time.Until(deadline)
+		if expiry.Valid {
+			if until := time.Until(time.UnixMilli(expiry.Int64)); until < wait {
+				wait = max(until, time.Millisecond)
+			}
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Store) WaitOrganizationSlot(ctx context.Context, asset string, seconds int, background bool) (bool, error) {
+	if seconds < 0 || seconds > 30 {
+		return false, errors.New("等待期限必须介于0和30秒")
+	}
+	s.jobsMu.Lock()
+	s.jobsWaiters++
+	s.jobsMu.Unlock()
+	defer func() { s.jobsMu.Lock(); s.jobsWaiters--; s.jobsMu.Unlock() }()
+	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
+	for {
+		s.jobsMu.Lock()
+		changed := s.jobsChanged
+		s.jobsMu.Unlock()
+		var available bool
+		var expiry sql.NullInt64
+		e := s.view(ctx, func(q queryer) error {
+			if e := checkAccess(ctx, q); e != nil {
+				return e
+			}
+			now := time.Now().UnixMilli()
+			args := []any{asset, asset, now}
+			if background {
+				args = append(args, now)
+			}
+			if e := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+availableOrganization+organizationSlotPredicate(background)+` LIMIT 1)`, args...).Scan(&available); e != nil {
+				return e
+			}
+			if available || seconds == 0 {
+				return nil
+			}
+			// A lease on another asset may be the sole blocker for this target.
+			return q.QueryRowContext(ctx, "SELECT min(x.expires)"+activeOrganizationLeases+
+				" AND (?='' OR x.asset=? OR (? AND x.background=1))", now, asset, asset, background).Scan(&expiry)
 		})
 		if e != nil {
 			return false, e

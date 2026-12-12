@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,6 +34,7 @@ const renewDeliverySQL = `UPDATE delivery_leases SET run_epoch=?,expires_ms=?
  AND ((run_epoch=? AND expires_ms>?) OR (run_epoch<>? AND ?))`
 
 const memberAsset = 0
+const memberPurgeInput = 3
 
 // Asset members identify a source and its epoch. Organization members identify
 // an immutable (asset, snapshot) pair and its row in the observed generation.
@@ -67,24 +71,63 @@ func (s *Store) deliveryRecovery(now time.Time) (observing, retainOld bool) {
 	return observing, !s.deliveryServiceReady || observing
 }
 
-func (s *Store) HandleDeliveryLease(ctx context.Context, req contract.DeliveryLeaseRequest, decode func(string) (DeliveryBasis, error)) (contract.DeliveryLeaseResponse, error) {
+func checkDeliveryJobs(ctx context.Context, q queryer, jobs *contract.DeliveryJobs) error {
+	if jobs == nil {
+		return nil
+	}
+	if len(jobs.Assets) == 0 || len(jobs.Assets) > 20 || len(jobs.Lease) > 256 || jobs.Lease != "" && len(jobs.Assets) != 1 {
+		return ErrOrganizationLease
+	}
+	for _, id := range jobs.Assets {
+		if id == "" || len(id) > 256 {
+			return ErrOrganizationLease
+		}
+		if e := checkOrganizationExecution(WithOrganizationExecution(ctx, id, jobs.Lease), q, id); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func (s *Store) CheckDeliveryJobs(ctx context.Context, ids []string, lease string) error {
+	return s.view(ctx, func(q queryer) error {
+		return checkDeliveryJobs(ctx, q, &contract.DeliveryJobs{Assets: ids, Lease: lease})
+	})
+}
+
+func (s *Store) HandleDeliveryLease(ctx context.Context, req contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error) {
 	var zero contract.DeliveryLeaseResponse
 	action := strings.TrimSpace(req.Action)
-	if action == "" || action == contract.DeliveryLeaseAcquire {
-		if decode == nil || req.Token == "" || req.LeaseID != "" {
-			return zero, errors.New("缺少交付依据或含冲突参数")
+	if req.AccessStamp != "" {
+		if action != contract.DeliveryLeaseReverify || req.PurgeInputTargets != nil || req.LeaseID != "" {
+			return zero, ErrAccess
 		}
-		basis, err := decode(req.Token)
-		if err != nil {
-			return zero, err
+		got, e := s.AccessStamp(ctx)
+		if e != nil {
+			return zero, e
 		}
-		if action == "" {
-			err = s.AuthorizeDeliveryBasis(ctx, basis)
+		if got != req.AccessStamp {
+			return zero, ErrAccess
+		}
+		if req.Jobs == nil {
+			return contract.DeliveryLeaseResponse{OK: true}, nil
+		}
+	}
+	if jobs := req.Jobs; jobs != nil {
+		if action != contract.DeliveryLeaseReverify || req.PurgeInputTargets != nil {
+			return zero, ErrOrganizationLease
+		}
+		if req.LeaseID == "" {
+			err := s.CheckDeliveryJobs(ctx, jobs.Assets, jobs.Lease)
 			return contract.DeliveryLeaseResponse{OK: err == nil}, err
 		}
-		return s.AcquireDelivery(ctx, basis)
 	}
-	if req.LeaseID == "" || req.Token != "" {
+	if req.PurgeInputTargets != nil {
+		if action != contract.DeliveryLeaseAcquire || req.LeaseID != "" {
+			return zero, errors.New("擦除输入登记参数冲突")
+		}
+		return s.acquirePurgeInput(ctx, req.PurgeInputTargets)
+	}
+	if req.LeaseID == "" {
 		return zero, errors.New("交付租约动作仅接受租约 ID")
 	}
 	ctx = withBookkeepingSeq(workContext(context.WithValue(ctx, skipDeliveryCollectorKey{}, true), controlWork))
@@ -99,24 +142,79 @@ func (s *Store) HandleDeliveryLease(ctx context.Context, req contract.DeliveryLe
 		})
 		return contract.DeliveryLeaseResponse{OK: err == nil}, err
 	case contract.DeliveryLeaseRenew, contract.DeliveryLeaseReverify:
-		return s.confirmDelivery(ctx, req.LeaseID, action == contract.DeliveryLeaseReverify, false, deliverySnapshot{})
+		return s.confirmDelivery(ctx, req.LeaseID, action == contract.DeliveryLeaseReverify, false, deliverySnapshot{}, req.Jobs)
 	default:
 		return zero, errors.New("未知交付租约动作")
 	}
 }
 
-func (s *Store) AcquireDelivery(ctx context.Context, basis DeliveryBasis) (out contract.DeliveryLeaseResponse, err error) {
-	ctx = withBookkeepingSeq(context.WithValue(ctx, skipDeliveryCollectorKey{}, true))
-	spool, err := resourcebudget.BufferedTempFile(ctx, s.directory, "delivery-scope-", 256*resourcebudget.MiB, resourcebudget.FromContext(ctx, s.budget))
+// Input members protect the lifetime of the caller-supplied selector. They
+// never authorize a response, and a queued replay can postdate its barrier.
+func (s *Store) acquirePurgeInput(ctx context.Context, targets []string) (contract.DeliveryLeaseResponse, error) {
+	var out contract.DeliveryLeaseResponse
+	if len(targets) == 0 || len(targets) > contract.MaxLifecycleTargets {
+		return out, errors.New("擦除输入目标数量无效")
+	}
+	for _, target := range targets {
+		if strings.TrimSpace(target) == "" {
+			return out, errors.New("缺少擦除输入目标")
+		}
+	}
+	id, err := newID()
 	if err != nil {
 		return out, err
 	}
-	defer spool.Close()
-	var observed deliverySnapshot
+	ctx = withBookkeepingSeq(workContext(ctx, controlWork))
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		access, ok := ctx.Value(accessKey{}).(accessLease)
+		if !ok || access.permission&2 == 0 {
+			return ErrAccess
+		}
+		if err := checkAccess(ctx, tx); err != nil {
+			return err
+		}
+		expires := s.now().Add(DefaultDeliveryLeaseTTL).UnixMilli()
+		var seq int64
+		var epoch uint64
+		err := tx.QueryRowContext(ctx, "INSERT INTO delivery_leases(id,phase,grant_epoch,run_epoch,expires_ms,generation,has_stamp) VALUES(?,'active',"+currentDeletionEpochSQL+",?,?,'',0) RETURNING seq,grant_epoch", id, s.runEpoch, expires).Scan(&seq, &epoch)
+		if err != nil {
+			return err
+		}
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO delivery_lease_members VALUES(?,?,?,0)")
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, target := range targets {
+			if _, err := stmt.ExecContext(ctx, seq, memberPurgeInput, target); err != nil {
+				return err
+			}
+		}
+		out = contract.DeliveryLeaseResponse{OK: true, LeaseID: id, GrantedDelEpoch: epoch, ExpiresAtUnixMs: expires}
+		return nil
+	})
+	return out, err
+}
+
+// DeliveryScope 保存首次核验的完整来源闭包，直到最后一份副本释放。
+// 同一份清单用于登记和关闭失败后的逐目标判断。
+type DeliveryScope struct {
+	basis    DeliveryBasis
+	members  *resourcebudget.File
+	observed deliverySnapshot
+}
+
+func (s *Store) PrepareDelivery(ctx context.Context, basis DeliveryBasis) (*DeliveryScope, error) {
+	ctx = context.WithValue(ctx, skipDeliveryCollectorKey{}, true)
+	spool, err := resourcebudget.BufferedTempFileSized(ctx, s.directory, "delivery-scope-", 8192, 256*resourcebudget.MiB, resourcebudget.FromContext(ctx, s.budget))
+	if err != nil {
+		return nil, err
+	}
+	d := &DeliveryScope{basis: basis, members: spool}
 	enc := json.NewEncoder(spool)
 	err = s.view(ctx, func(q queryer) error {
 		var e error
-		observed, e = readDeliverySnapshot(ctx, q)
+		d.observed, e = readDeliverySnapshot(ctx, q)
 		if e != nil {
 			return e
 		}
@@ -124,12 +222,52 @@ func (s *Store) AcquireDelivery(ctx context.Context, basis DeliveryBasis) (out c
 		return e
 	})
 	if err != nil {
-		return out, err
+		return nil, errors.Join(err, resourcebudget.CloseOwned(spool.Close))
 	}
-	// The source read transaction has ended before any writes to the same store.
-	if _, err = spool.Seek(0, io.SeekStart); err != nil {
-		return out, err
+	return d, nil
+}
+
+func (d *DeliveryScope) Close() error {
+	if err := d.basis.Close(); err != nil {
+		return err
 	}
+	return d.members.Close()
+}
+
+func (d *DeliveryScope) decoder() *json.Decoder {
+	return json.NewDecoder(bufio.NewReaderSize(io.NewSectionReader(d.members, 0, 1<<62), 8192))
+}
+
+// DeliveryBlock 只在擦除收尾时判断仍有持有者的目标。
+type DeliveryBlock func(map[string]bool) bool
+
+func (d *DeliveryScope) Touches(targets map[string]bool) bool {
+	dec := d.decoder()
+	for {
+		var m leaseMember
+		err := dec.Decode(&m)
+		if errors.Is(err, io.EOF) {
+			return false
+		}
+		if err != nil || m.Kind == memberAsset && targets[m.ID] {
+			return true
+		}
+	}
+}
+
+func (s *Store) AcquireDelivery(ctx context.Context, basis DeliveryBasis) (contract.DeliveryLeaseResponse, error) {
+	d, err := s.PrepareDelivery(ctx, basis)
+	if err != nil {
+		return contract.DeliveryLeaseResponse{}, err
+	}
+	grant, err := s.AdmitDelivery(ctx, d)
+	resourcebudget.CloseInto(&err, d.Close)
+	return grant, err
+}
+
+func (s *Store) AdmitDelivery(ctx context.Context, d *DeliveryScope) (out contract.DeliveryLeaseResponse, err error) {
+	ctx = withBookkeepingSeq(context.WithValue(ctx, skipDeliveryCollectorKey{}, true))
+	basis, observed := d.basis, d.observed
 	id, err := newID()
 	if err != nil {
 		return out, err
@@ -153,7 +291,7 @@ func (s *Store) AcquireDelivery(ctx context.Context, basis DeliveryBasis) (out c
 			})
 		}
 	}()
-	dec := json.NewDecoder(bufio.NewReaderSize(spool, 8192))
+	dec := d.decoder()
 	batch := make([]leaseMember, 0, 256)
 	for {
 		batch = batch[:0]
@@ -205,7 +343,7 @@ func (s *Store) AcquireDelivery(ctx context.Context, basis DeliveryBasis) (out c
 			return out, err
 		}
 	}
-	return s.confirmDelivery(ctx, id, true, true, observed)
+	return s.confirmDelivery(ctx, id, true, true, observed, basis.jobs)
 }
 
 func verifyStoredDelivery(ctx context.Context, q queryer, seq int64, hasStamp bool, generation string, st deliverySnapshot) error {
@@ -214,13 +352,14 @@ func verifyStoredDelivery(ctx context.Context, q queryer, seq int64, hasStamp bo
 	}
 	var invalid bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM delivery_lease_members WHERE lease_seq=? AND kind=3 UNION ALL
  SELECT 1 FROM delivery_lease_members m LEFT JOIN source_epochs e ON e.id=m.id
  WHERE m.lease_seq=? AND m.kind=0 AND m.observed<>coalesce(e.revision,0)
  UNION ALL
  SELECT 1 FROM delivery_lease_members m LEFT JOIN organizations o ON o.id=m.observed
  LEFT JOIN generations g ON g.seq=o.gen_id LEFT JOIN searchable_assets a ON a.id=o.asset
  WHERE m.lease_seq=? AND m.kind IN (1,2) AND (o.id IS NULL OR json_array(o.asset,o.snapshot)<>m.id OR o.state<>'active' OR g.id<>? OR a.id IS NULL OR o.revision<>a.revision OR (m.kind=1 AND a.lifecycle_state<>0))
- )`, seq, seq, st.generation).Scan(&invalid)
+ )`, seq, seq, seq, st.generation).Scan(&invalid)
 	if err != nil {
 		return err
 	}
@@ -230,7 +369,7 @@ func verifyStoredDelivery(ctx context.Context, q queryer, seq int64, hasStamp bo
 	return nil
 }
 
-func (s *Store) confirmDelivery(ctx context.Context, id string, verify, acquire bool, observed deliverySnapshot) (out contract.DeliveryLeaseResponse, err error) {
+func (s *Store) confirmDelivery(ctx context.Context, id string, verify, acquire bool, observed deliverySnapshot, jobs *contract.DeliveryJobs) (out contract.DeliveryLeaseResponse, err error) {
 	var seq int64
 	var grant uint64
 	var hasStamp bool
@@ -260,6 +399,9 @@ func (s *Store) confirmDelivery(ctx context.Context, id string, verify, acquire 
 				return e
 			}
 			if verify {
+				if err := checkDeliveryJobs(ctx, tx, jobs); err != nil {
+					return err
+				}
 				st, e := readDeliverySnapshot(ctx, tx)
 				if e != nil {
 					return e
@@ -302,12 +444,35 @@ func (s *Store) confirmDelivery(ctx context.Context, id string, verify, acquire 
 	return out, ErrSnapshotInterrupted
 }
 
-func (s *Store) deliveryBlocks(ctx context.Context, q queryer, operation string, barrier uint64) (bool, error) {
+func (s *Store) deliveryBlocks(ctx context.Context, q queryer, operation string, barrier uint64, pending []DeliveryBlock) (bool, error) {
+	if len(pending) > 0 {
+		rows, err := q.QueryContext(ctx, "SELECT asset FROM purge_targets WHERE operation=?", operation)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		targets := map[string]bool{}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return false, err
+			}
+			targets[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		for _, d := range pending {
+			if d(targets) {
+				return true, nil
+			}
+		}
+	}
 	if observing, _ := s.deliveryRecovery(s.now()); observing {
 		return true, nil
 	}
 	var blocked bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM purge_targets t CROSS JOIN delivery_lease_members m ON m.kind=0 AND m.id=t.asset CROSS JOIN delivery_leases l ON l.seq=m.lease_seq WHERE t.operation=? AND l.phase IN ('active','retired') AND l.grant_epoch<?)`, operation, barrier).Scan(&blocked)
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM purge_targets t CROSS JOIN delivery_lease_members m ON m.kind IN (0,3) AND m.id=t.asset CROSS JOIN delivery_leases l ON l.seq=m.lease_seq WHERE t.operation=? AND l.phase IN ('active','retired') AND (m.kind=3 OR l.grant_epoch<?))`, operation, barrier).Scan(&blocked)
 	return blocked, err
 }
 
@@ -315,12 +480,19 @@ func (s *Store) reclaimDeliveryLease(ctx context.Context, tx *sql.Tx) (bool, err
 	now := s.now()
 	_, oldOK := s.deliveryRecovery(now)
 	var seq int64
-	err := tx.QueryRowContext(ctx, `SELECT seq FROM delivery_leases WHERE phase='retired' OR (run_epoch<>? AND (phase='building' OR NOT ?)) OR (phase IN ('active','building') AND run_epoch=? AND expires_ms<=?) LIMIT 1`, s.runEpoch, oldOK, s.runEpoch, now.UnixMilli()).Scan(&seq)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
+	var err error
+	for {
+		var id string
+		err = tx.QueryRowContext(ctx, `SELECT seq,id FROM delivery_leases WHERE seq>? AND (phase='retired' OR (run_epoch<>? AND (phase='building' OR NOT ?)) OR (phase IN ('active','building') AND run_epoch=? AND expires_ms<=?)) ORDER BY seq LIMIT 1`, seq, s.runEpoch, oldOK, s.runEpoch, now.UnixMilli()).Scan(&seq, &id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if s.materialDrained(id) {
+			break
+		}
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE delivery_leases SET phase='retired' WHERE seq=?", seq); err != nil {
 		return false, err
@@ -337,4 +509,85 @@ func (s *Store) reclaimDeliveryLease(ctx context.Context, tx *sql.Tx) (bool, err
 		_, err = tx.ExecContext(ctx, "DELETE FROM delivery_leases WHERE seq=?", seq)
 	}
 	return true, err
+}
+
+// 每一跳只持有一个无正文的本机文件锁。超时可以撤销交付资格，不能证明进程已释放副本。
+type materialLock struct {
+	io.Closer
+	path string
+}
+
+func (m materialLock) Close() error {
+	if err := m.Closer.Close(); err != nil {
+		return err
+	}
+	if err := os.Remove(m.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func lockMaterial(root, id, side string) (io.Closer, error) {
+	raw, e := hex.DecodeString(id)
+	if e != nil || len(raw) != 24 || hex.EncodeToString(raw) != id {
+		return nil, errors.New("无效的交付登记身份")
+	}
+	dir := filepath.Join(root, "runtime")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, side+id)
+	lock, err := LockDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	return materialLock{lock, path}, nil
+}
+
+const servicePin = "service-hold-"
+const connectorPin = "connector-hold-"
+
+// 连接器在持锁后须经原服务按 ID 确认接管，再接收或排队。
+func PinConnectorMaterial(root, id string) (io.Closer, error) {
+	return lockMaterial(root, id, connectorPin)
+}
+
+func (s *Store) PinDelivery(ctx context.Context, id string) (io.Closer, error) {
+	lock, e := lockMaterial(s.deliveryRoot, id, servicePin)
+	if e != nil {
+		return nil, e
+	}
+	e = s.view(ctx, func(q queryer) error {
+		var found bool
+		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM delivery_leases WHERE id=? AND phase='active' AND run_epoch=? AND expires_ms>?)", id, s.runEpoch, s.now().UnixMilli()).Scan(&found); err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if e != nil {
+		return nil, errors.Join(e, lock.Close())
+	}
+	return lock, nil
+}
+
+// 在唯一写事务中逐个确认两端。锁仍占用或系统不能确认时，保留登记并检查其他候选。
+func (s *Store) materialDrained(id string) bool {
+	for _, side := range []string{servicePin, connectorPin} {
+		path := filepath.Join(s.deliveryRoot, "runtime", side+id)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		lock, err := lockMaterial(s.deliveryRoot, id, side)
+		if err != nil || lock.Close() != nil {
+			return false
+		}
+	}
+	return true
 }

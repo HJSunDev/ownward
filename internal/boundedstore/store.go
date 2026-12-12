@@ -29,6 +29,7 @@ const schemaVersion = 1
 var ErrStoreShuttingDown = errors.New("服务正在停止，拒绝新的写入或擦除操作")
 
 type Options struct {
+	deliveryRoot     string
 	authorityOnly    bool
 	Budget           *resourcebudget.Budget
 	LockPath         string
@@ -38,6 +39,7 @@ type Options struct {
 }
 
 type Store struct {
+	deliveryRoot            string
 	authorityOnly           bool
 	db                      *sql.DB
 	writer                  *sql.Conn
@@ -61,7 +63,7 @@ type Store struct {
 	root                    string
 	storeID                 string
 	cleanRelatedFnMu        sync.RWMutex
-	cleanRelatedFn          func() error
+	cleanRelatedFn          func() []DeliveryBlock
 	readerMu                sync.Mutex
 	readerChanged           chan struct{}
 	readerReleaseSeq        uint64
@@ -175,9 +177,8 @@ func (s *Store) advanceClockForTest(d time.Duration) {
 	s.wakeMaintenance()
 }
 
-// SetRelatedCleanup registers host/delivery material cleanup that must succeed
-// before finishPurge marks a purge operation completed.
-func (s *Store) SetRelatedCleanup(fn func() error) {
+// SetRelatedCleanup returns only the scopes whose copies could not be removed.
+func (s *Store) SetRelatedCleanup(fn func() []DeliveryBlock) {
 	if s == nil {
 		return
 	}
@@ -186,7 +187,7 @@ func (s *Store) SetRelatedCleanup(fn func() error) {
 	s.cleanRelatedFnMu.Unlock()
 }
 
-func (s *Store) runRelatedCleanup() error {
+func (s *Store) runRelatedCleanup() []DeliveryBlock {
 	s.cleanRelatedFnMu.RLock()
 	fn := s.cleanRelatedFn
 	s.cleanRelatedFnMu.RUnlock()
@@ -709,6 +710,9 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	}
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(3)
+	if options.deliveryRoot == "" {
+		options.deliveryRoot = filepath.Dir(path)
+	}
 	s := &Store{
 		authorityOnly:   options.authorityOnly,
 		jobsChanged:     make(chan struct{}),
@@ -719,6 +723,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 		lock:            lock,
 		releaseCache:    releaseCache,
 		directory:       filepath.Dir(path),
+		deliveryRoot:    options.deliveryRoot,
 		path:            path,
 		readerChanged:   make(chan struct{}),
 		activeReaders:   map[*sql.Conn]readerLease{},

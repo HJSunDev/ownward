@@ -7,13 +7,16 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
 
 const DefaultDeliveryLeaseTTL = 15 * time.Second
@@ -162,6 +165,20 @@ func management(ctx context.Context, q querier) error {
 	return nil
 }
 
+// 纯回执只携带原访问范围的摘要。用户内容和资料库世代不参与。
+func (s *Store) AccessStamp(ctx context.Context) (string, error) {
+	access, err := s.CursorAccess(ctx)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(access)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func (s *Store) CheckAccess(ctx context.Context) error {
 	c, done, err := s.reader(ctx)
 	if err != nil {
@@ -177,83 +194,148 @@ func (s *Store) AuthorizeDelivery(ctx context.Context, sources map[string]uint64
 }
 
 type DeliveryBasis struct {
+	jobs          *contract.DeliveryJobs
+	spill         *resourcebudget.File
 	HasStamp      bool              `json:"has_stamp,omitempty"`
 	AllowArchived bool              `json:"allow_archived,omitempty"`
-	Assets        uint64            `json:"assets,omitempty"`
-	Derived       uint64            `json:"derived,omitempty"`
 	Generation    string            `json:"generation,omitempty"`
 	Epochs        map[string]uint64 `json:"epochs,omitempty"`
 	UsedOrgIDs    []int64           `json:"used_org_ids,omitempty"`
 }
 
+// 原始资料和组织都可能来自很宽的集合。批内去重，超出一批后
+// 逐批写入同一临时文件，交付登记表负责跨批去重。
 type DeliveryCollector struct {
-	mu            sync.Mutex
-	allowArchived bool
-	epochs        map[string]uint64
-	orgSeen       map[int64]struct{}
-	orgs          []int64
+	mu    sync.Mutex
+	ctx   context.Context
+	dir   string
+	basis DeliveryBasis
+	err   error
 }
 
-func NewDeliveryCollector() *DeliveryCollector {
-	return &DeliveryCollector{
-		epochs:  make(map[string]uint64),
-		orgSeen: make(map[int64]struct{}),
-	}
+func NewDeliveryCollector(ctx context.Context, dir string) *DeliveryCollector {
+	return &DeliveryCollector{ctx: ctx, dir: dir}
 }
 
-func (d *DeliveryCollector) SetAllowArchived(allow bool) {
-	if d == nil {
-		return
+// 在同一快照内收集候选材料。只有最终发出的单元才并入上层。
+func DeliveryItem(ctx context.Context) (context.Context, *DeliveryCollector) {
+	parent := activeCollector(ctx)
+	if parent == nil {
+		return ctx, nil
 	}
-	d.mu.Lock()
-	d.allowArchived = d.allowArchived || allow
-	d.mu.Unlock()
+	trial := NewDeliveryCollector(ctx, parent.dir)
+	return WithDeliveryCollector(ctx, trial), trial
+}
+func (trial *DeliveryCollector) Close() error {
+	if trial == nil {
+		return nil
+	}
+	return resourcebudget.CloseOwned(trial.basis.Close)
+}
+func (trial *DeliveryCollector) Accept() error {
+	if trial == nil {
+		return nil
+	}
+	if trial.err != nil {
+		return trial.err
+	}
+	d := activeCollector(trial.ctx)
+	if trial.basis.AllowArchived {
+		recordDeliveryAllowArchived(trial.ctx)
+	}
+	return trial.basis.eachBatch(func(b DeliveryBasis) error {
+		for id, epoch := range b.Epochs {
+			if err := d.record(id, epoch, 0); err != nil {
+				return err
+			}
+		}
+		for _, org := range b.UsedOrgIDs {
+			if err := d.record("", 0, org); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
-func (d *DeliveryCollector) RecordEpoch(id string, epoch uint64) {
-	if d == nil || id == "" {
-		return
-	}
-	d.mu.Lock()
-	d.epochs[id] = epoch
-	d.mu.Unlock()
-}
-
-func (d *DeliveryCollector) RecordOrg(orgID int64) {
-	if d == nil || orgID <= 0 {
-		return
-	}
-	d.mu.Lock()
-	if _, exists := d.orgSeen[orgID]; !exists {
-		d.orgSeen[orgID] = struct{}{}
-		d.orgs = append(d.orgs, orgID)
-	}
-	d.mu.Unlock()
-}
-
-func (d *DeliveryCollector) Basis(stamp RetrievalStamp, includeStamp bool) DeliveryBasis {
-	b := DeliveryBasis{
-		HasStamp:   includeStamp,
-		Assets:     stamp.Assets,
-		Derived:    stamp.Derived,
-		Generation: stamp.Generation,
-	}
-	if d == nil {
-		return b
-	}
+func (d *DeliveryCollector) record(id string, epoch uint64, org int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	b.AllowArchived = d.allowArchived
-	if len(d.epochs) > 0 {
-		b.Epochs = make(map[string]uint64, len(d.epochs))
-		for k, v := range d.epochs {
-			b.Epochs[k] = v
+	if d.err != nil {
+		return d.err
+	}
+	b := &d.basis
+	if org > 0 {
+		if !slices.Contains(b.UsedOrgIDs, org) {
+			b.UsedOrgIDs = append(b.UsedOrgIDs, org)
+		}
+	} else {
+		if b.Epochs == nil {
+			b.Epochs = make(map[string]uint64)
+		}
+		b.Epochs[id] = epoch
+	}
+	if len(b.Epochs)+len(b.UsedOrgIDs) < 256 {
+		return nil
+	}
+	if b.spill == nil {
+		b.spill, d.err = resourcebudget.TempFile(d.ctx, d.dir, "delivery-basis-", 256*resourcebudget.MiB)
+		if d.err != nil {
+			return d.err
 		}
 	}
-	if len(d.orgs) > 0 {
-		b.UsedOrgIDs = append([]int64(nil), d.orgs...)
+	d.err = json.NewEncoder(b.spill).Encode(b)
+	clear(b.Epochs)
+	b.UsedOrgIDs = b.UsedOrgIDs[:0]
+	return d.err
+}
+
+// 仅登记已装入页面的工作项。凭据留在内存中，不进入分批来源文件。
+func RecordDeliveryJob(ctx context.Context, id, lease string) {
+	if d := activeCollector(ctx); d != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.basis.jobs == nil {
+			d.basis.jobs = &contract.DeliveryJobs{Lease: lease}
+		}
+		d.basis.jobs.Assets = append(d.basis.jobs.Assets, id)
 	}
-	return b
+}
+
+func (d *DeliveryCollector) Basis(stamp RetrievalStamp) (DeliveryBasis, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	b := d.basis
+	b.HasStamp, b.Generation = true, stamp.Generation
+	return b, d.err
+}
+
+func (b DeliveryBasis) Close() error {
+	if b.spill != nil {
+		return b.spill.Close()
+	}
+	return nil
+}
+
+func (b DeliveryBasis) eachBatch(visit func(DeliveryBasis) error) error {
+	if b.spill != nil {
+		dec := json.NewDecoder(io.NewSectionReader(b.spill, 0, 1<<62))
+		for {
+			var batch DeliveryBasis
+			err := dec.Decode(&batch)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			batch.AllowArchived = b.AllowArchived
+			if err := visit(batch); err != nil {
+				return err
+			}
+		}
+	}
+	return visit(b)
 }
 
 type deliveryCollectorKey struct{}
@@ -263,38 +345,36 @@ func WithDeliveryCollector(ctx context.Context, c *DeliveryCollector) context.Co
 	return context.WithValue(ctx, deliveryCollectorKey{}, c)
 }
 
-func recordDeliveryOrg(ctx context.Context, orgID int64) {
+func activeCollector(ctx context.Context) *DeliveryCollector {
 	if ctx.Value(skipDeliveryCollectorKey{}) != nil {
-		return
+		return nil
 	}
-	if c, ok := ctx.Value(deliveryCollectorKey{}).(*DeliveryCollector); ok && c != nil {
-		c.RecordOrg(orgID)
+	c, _ := ctx.Value(deliveryCollectorKey{}).(*DeliveryCollector)
+	return c
+}
+func recordDeliveryOrg(ctx context.Context, orgID int64) {
+	if c := activeCollector(ctx); c != nil && orgID > 0 {
+		_ = c.record("", 0, orgID)
 	}
 }
 
 func recordDeliveryAllowArchived(ctx context.Context) {
-	if ctx.Value(skipDeliveryCollectorKey{}) != nil {
-		return
-	}
-	if c, ok := ctx.Value(deliveryCollectorKey{}).(*DeliveryCollector); ok && c != nil {
-		c.SetAllowArchived(true)
+	if c := activeCollector(ctx); c != nil {
+		c.mu.Lock()
+		c.basis.AllowArchived = true
+		c.mu.Unlock()
 	}
 }
-
 func recordDeliveryAssetQueryer(ctx context.Context, q queryer, id string) error {
-	if ctx.Value(skipDeliveryCollectorKey{}) != nil || id == "" {
-		return nil
-	}
-	c, ok := ctx.Value(deliveryCollectorKey{}).(*DeliveryCollector)
-	if !ok || c == nil {
+	c := activeCollector(ctx)
+	if c == nil || id == "" {
 		return nil
 	}
 	var epoch uint64
 	if err := q.QueryRowContext(ctx, "SELECT coalesce((SELECT revision FROM source_epochs WHERE id=?),0)", id).Scan(&epoch); err != nil {
 		return err
 	}
-	c.RecordEpoch(id, epoch)
-	return nil
+	return c.record(id, epoch, 0)
 }
 
 // AuthorizeDeliveryWithOrganizations verifies outside any prior read snapshot,
@@ -322,6 +402,9 @@ func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis Delive
 	if err := checkAccess(ctx, c); err != nil {
 		return 0, err
 	}
+	if err := checkDeliveryJobs(ctx, c, basis.jobs); err != nil {
+		return 0, err
+	}
 	var curDelEpoch uint64
 	if err := c.QueryRowContext(ctx, "SELECT "+currentDeletionEpochSQL).Scan(&curDelEpoch); err != nil {
 		return 0, err
@@ -336,6 +419,11 @@ func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis Delive
 		return 0, errors.New("检索资料已变化，请重新获取")
 	}
 
+	err := basis.eachBatch(func(b DeliveryBasis) error { return verifyDeliveryBatch(ctx, c, b, curGen, emit) })
+	return curDelEpoch, err
+}
+
+func verifyDeliveryBatch(ctx context.Context, c queryer, basis DeliveryBasis, curGen string, emit func(leaseMember) error) error {
 	const sqlInBatchMax = 256
 	if len(basis.Epochs) > 0 {
 		epochKeys := make([]string, 0, len(basis.Epochs))
@@ -343,7 +431,7 @@ func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis Delive
 			epochKeys = append(epochKeys, id)
 			if emit != nil && id != "" {
 				if err := emit(leaseMember{memberAsset, id, basis.Epochs[id]}); err != nil {
-					return 0, err
+					return err
 				}
 			}
 		}
@@ -365,26 +453,26 @@ func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis Delive
 			qb.WriteByte(')')
 			rows, err := c.QueryContext(ctx, qb.String(), args...)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			for rows.Next() {
 				var id string
 				var rev uint64
 				if err := rows.Scan(&id, &rev); err != nil {
 					rows.Close()
-					return 0, err
+					return err
 				}
 				actualEpochs[id] = rev
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
-				return 0, err
+				return err
 			}
 			rows.Close()
 		}
 		for _, id := range epochKeys {
 			if actualEpochs[id] != basis.Epochs[id] {
-				return 0, errors.New("材料生成后资料已变化，请按原操作接续")
+				return errors.New("材料生成后资料已变化，请按原操作接续")
 			}
 		}
 	}
@@ -417,7 +505,7 @@ func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis Delive
 			inStr := inClause.String()
 			rows, err := c.QueryContext(ctx, "SELECT o.id,o.asset,o.state,g.id FROM organizations o JOIN generations g ON g.seq=o.gen_id WHERE o.id IN ("+inStr+")", args...)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			orgStates := make(map[int64][2]string, len(sub))
 			for rows.Next() {
@@ -425,23 +513,23 @@ func (s *Store) verifyDeliveryBasis(ctx context.Context, c queryer, basis Delive
 				var assetID, st, gid string
 				if err := rows.Scan(&oid, &assetID, &st, &gid); err != nil {
 					rows.Close()
-					return 0, err
+					return err
 				}
 
 				orgStates[oid] = [2]string{st, gid}
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
-				return 0, err
+				return err
 			}
 			rows.Close()
 			for _, orgID := range sub {
 				st, ok := orgStates[orgID]
 				if !ok {
-					return 0, errors.New("派生组织已退役，请重新获取")
+					return errors.New("派生组织已退役，请重新获取")
 				}
 				if st[0] != "active" || (curGen != "" && st[1] != curGen) {
-					return 0, errors.New("派生组织状态已变化，请重新获取")
+					return errors.New("派生组织状态已变化，请重新获取")
 				}
 			}
 			// Root UsedOrgIDs may reference searchable_assets ONLY when basis.AllowArchived is true;
@@ -476,10 +564,10 @@ SELECT EXISTS(
     OR (d.snapshot<>'' AND (target.snapshot IS NULL OR target.snapshot<>d.snapshot OR target.revision<>a.revision))
 )`
 			if err := c.QueryRowContext(ctx, cteSQL, args...).Scan(&invalid); err != nil {
-				return 0, err
+				return err
 			}
 			if invalid != 0 {
-				return 0, errors.New("派生组织的依赖输入已失效，请重新获取")
+				return errors.New("派生组织的依赖输入已失效，请重新获取")
 			}
 			if emit == nil {
 				continue
@@ -492,30 +580,30 @@ SELECT EXISTS(
  UNION SELECT 0,d.asset,d.source_epoch FROM closure x JOIN dependencies d ON d.organization=x.id
  UNION SELECT CASE WHEN x.root=1 AND ? THEN 2 ELSE 1 END,json_array(o.asset,o.snapshot),o.id FROM closure x JOIN organizations o ON o.id=x.id`, append(args, basis.AllowArchived)...)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			for depRows.Next() {
 				var m leaseMember
 				if err := depRows.Scan(&m.Kind, &m.ID, &m.Observed); err != nil {
 					depRows.Close()
-					return 0, err
+					return err
 				}
 				if err := emit(m); err != nil {
 					depRows.Close()
-					return 0, err
+					return err
 				}
 			}
 			if err := depRows.Err(); err != nil {
 				depRows.Close()
-				return 0, err
+				return err
 			}
 			depRows.Close()
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return err
 	}
-	return curDelEpoch, nil
+	return nil
 }
 
 type SearchCursorStamp struct {

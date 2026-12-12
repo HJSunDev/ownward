@@ -2336,7 +2336,7 @@ func comparePurgeScanKey(a, b purgeScanKey) int {
 const purgeFinishBatchSize = 32
 const purgeFinishBudgetBytes = 128 * 1024
 
-func (s *Store) finishPurge(ctx context.Context, cleanedThrough uint64) (bool, error) {
+func (s *Store) finishPurge(ctx context.Context, cleanedThrough uint64, pendingDelivery []DeliveryBlock) (bool, error) {
 	if budget := resourcebudget.FromContext(ctx, s.budget); budget != nil {
 		var rel func()
 		var bErr error
@@ -2521,7 +2521,7 @@ func (s *Store) finishPurge(ctx context.Context, cleanedThrough uint64) (bool, e
 		var held bool
 		if err := s.view(ctx, func(q queryer) error {
 			var err error
-			held, err = s.deliveryBlocks(ctx, q, item.id, item.barrierDelEpoch)
+			held, err = s.deliveryBlocks(ctx, q, item.id, item.barrierDelEpoch, pendingDelivery)
 			return err
 		}); err != nil {
 			restoreSweepState()
@@ -2655,7 +2655,7 @@ func (s *Store) finishPurge(ctx context.Context, cleanedThrough uint64) (bool, e
 				remainingBlocked = true
 				continue
 			}
-			held, err := s.deliveryBlocks(ctx, tx, item.id, item.barrierDelEpoch)
+			held, err := s.deliveryBlocks(ctx, tx, item.id, item.barrierDelEpoch, pendingDelivery)
 			if err != nil {
 				return err
 			}

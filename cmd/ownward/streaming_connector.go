@@ -50,10 +50,10 @@ func configureStreamingConnector(transport *connectorTransport, result *mcp.Init
 	return scope, nil
 }
 
-func runConnectorIO(ctx context.Context, proxy *mcp.Server, scope *rpcstream.Scope, input io.ReadCloser, output io.WriteCloser, stopOrganization ...func()) error {
+func runConnectorIO(ctx context.Context, proxy *mcp.Server, scope *rpcstream.Scope, input io.ReadCloser, output io.WriteCloser, beforeClose ...func()) error {
 	// 执行器先停止并释放凭据，再关闭共享通道、回收工作目录。
 	defer func() {
-		for _, stop := range stopOrganization {
+		for _, stop := range beforeClose {
 			stop()
 		}
 		if scope != nil {

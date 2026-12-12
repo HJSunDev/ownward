@@ -7,6 +7,9 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
+
+	"github.com/HJSunDev/ownward/internal/streamjson"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -21,10 +24,16 @@ type IO struct {
 }
 
 func (t *IO) Connect(ctx context.Context) (mcp.Connection, error) {
+	// One goroutine reads complete stdio frames serially.
+	releaseInput, ok := t.Scope.Budget.TryAcquire(streamjson.FrameScratchBytes)
+	if !ok {
+		return nil, errors.New("无法取得标准输入帧工作区")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	read, feed := io.Pipe()
 	received, write := io.Pipe()
 	var once sync.Once
+	var frame sync.Mutex
 	closeAll := func() {
 		once.Do(func() {
 			cancel()
@@ -41,6 +50,7 @@ func (t *IO) Connect(ctx context.Context) (mcp.Connection, error) {
 	}
 	go func() { <-ctx.Done(); closeAll() }()
 	go func() {
+		defer releaseInput()
 		defer feed.Close()
 		reader := bufio.NewReaderSize(t.Reader, EnvelopeBytes)
 		for {
@@ -48,8 +58,20 @@ func (t *IO) Connect(ctx context.Context) (mcp.Connection, error) {
 				feed.CloseWithError(err)
 				return
 			}
-			data, _, err := t.Scope.Project(ctx, &lineReader{r: reader})
+			data, _, err := t.Scope.project(ctx, &lineReader{r: reader}, time.Now())
 			if err != nil {
+				var refused *rejectedCall
+				if errors.As(err, &refused) && ctx.Err() == nil {
+					frame.Lock()
+					err = failedFrame(t.Writer, refused.id, "本次调用无法受理，请核对参数或稍后重试")
+					if err == nil {
+						_, err = t.Writer.Write([]byte{'\n'})
+					}
+					frame.Unlock()
+					if err == nil {
+						continue
+					}
+				}
 				feed.CloseWithError(err)
 				return
 			}
@@ -90,14 +112,35 @@ func (t *IO) Connect(ctx context.Context) (mcp.Connection, error) {
 				}
 				t.Scope.mu.Unlock()
 			}
+			frame.Lock()
 			if call != nil {
-				err = call.Expand(ctx, t.Writer, line[:len(line)-1])
-				call.Close()
+				w := &frameWriter{WriteCloser: t.Writer}
+				// ReadSlice 包含分隔符。展开和原样透传都由下方统一结束这一帧。
+				err = call.Expand(ctx, w, line[:len(line)-1])
+				if err != nil && !w.started && ctx.Err() == nil {
+					err = failedFrame(t.Writer, call.ID, "结果交付前已失效或清理受阻，请核对当前状态")
+				}
 			} else {
 				_, err = t.Writer.Write(line)
 			}
 			if err == nil && call != nil {
+				confirm := call.semanticPageReceipt() != ""
+				if confirm {
+					t.Scope.pageWrite.Lock()
+				}
 				_, err = t.Writer.Write([]byte{'\n'})
+				if confirm {
+					if err == nil {
+						settle, end := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+						_ = call.confirmDelivered(settle)
+						end()
+					}
+					t.Scope.pageWrite.Unlock()
+				}
+			}
+			frame.Unlock()
+			if call != nil {
+				call.Close()
 			}
 			if err != nil {
 				closeAll()
@@ -111,6 +154,13 @@ func (t *IO) Connect(ctx context.Context) (mcp.Connection, error) {
 	}
 	return connection, err
 }
+
+type frameWriter struct {
+	io.WriteCloser
+	started bool
+}
+
+func (w *frameWriter) Write(b []byte) (int, error) { w.started = true; return w.WriteCloser.Write(b) }
 
 type closeReader struct {
 	io.Reader

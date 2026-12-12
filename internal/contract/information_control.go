@@ -136,10 +136,17 @@ func (r PurgeReceipt) Terminal() bool {
 	return r.State == "completed"
 }
 
+type DeliveryJobs struct {
+	Assets []string `json:"assets"`
+	Lease  string   `json:"lease,omitempty"`
+}
+
 type DeliveryLeaseRequest struct {
-	Action  string `json:"action,omitempty"`
-	Token   string `json:"token,omitempty"`
-	LeaseID string `json:"lease_id,omitempty"`
+	AccessStamp       string        `json:"access_stamp,omitempty"`
+	Jobs              *DeliveryJobs `json:"jobs,omitempty"`
+	PurgeInputTargets []string      `json:"purge_input_targets,omitempty"`
+	Action            string        `json:"action,omitempty"`
+	LeaseID           string        `json:"lease_id,omitempty"`
 }
 
 type DeliveryLeaseResponse struct {

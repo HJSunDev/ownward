@@ -540,6 +540,7 @@ func OpenDeployment(ctx context.Context, root string, options DeploymentOptions)
 		}
 	}
 	opts := options.Options
+	opts.deliveryRoot = root
 	opts.lease, opts.paused = borrowedLock{}, true
 	s, err := Open(ctx, path, opts)
 	if err != nil {

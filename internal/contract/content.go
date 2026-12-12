@@ -21,12 +21,20 @@ type StreamRequest struct {
 	Arguments ContentSource
 }
 
+// AcquireDelivery 在交付端直接登记已捕获的来源。跨进程只传登记 ID。
+type AcquireDelivery func(context.Context) (DeliveryLeaseResponse, error)
+
 // StreamResult 的正文已经脱离数据库事务，Close 回收本次交付材料。
 type StreamResult struct {
-	Value         ContentSource
-	Check         func(context.Context) error
-	Close         func() error
-	DeliveryToken string
+	// PageReceipt may be handed between trusted transports. ConfirmPage is
+	// called only after complete delivery, never during validity checks or cleanup.
+	AccessStamp     string
+	PageReceipt     string
+	ConfirmPage     func(context.Context) error
+	Value           ContentSource
+	Check           func(context.Context) error
+	Close           func() error
+	AcquireDelivery AcquireDelivery
 	// Retain binds a transport copy to the same delivery authority. The returned
 	// release closes that copy; invalidation closes all retained copies.
 	Retain func(func() error) (func() error, error)

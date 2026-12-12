@@ -880,7 +880,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 		<-embedDone
 	}()
 
-	return s.buildVerifiedRetrieval(ctx, true, func(ctx context.Context, w io.Writer) error {
+	return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
 		cursorStamp, e := s.Store.SearchCursorStamp(ctx)
 		if e != nil {
 			return e
@@ -1490,7 +1490,7 @@ func (s *StreamingAssets) navigateTool(ctx context.Context, args streamjson.Node
 	if len(input.Start) == 0 {
 		return nil, errors.New("关系导航至少需要一个起点")
 	}
-	return s.buildVerifiedRetrieval(ctx, true, func(ctx context.Context, w io.Writer) error {
+	return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
 		generation, _, e := s.Store.Generation(ctx)
 		if errors.Is(e, sql.ErrNoRows) {
 			generation = ""

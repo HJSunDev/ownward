@@ -9,7 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/HJSunDev/ownward/internal/contract"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/streamjson"
@@ -18,7 +23,6 @@ import (
 )
 
 const EnvelopeBytes = 64 * 1024
-const DeliveryBasisHeader = "X-Ownward-Delivery-Basis"
 const inputField = "_ownward_local_input"
 const outputField = "_ownward_local_output"
 
@@ -46,19 +50,35 @@ func sameRPCIdentity(a, b json.RawMessage) bool {
 
 // Scope 只属于一个已认证连接。引用不包含文件路径，不能跨连接解析。
 type Scope struct {
+	pageWrite        sync.Mutex
 	Dir              string
 	Budget           *resourcebudget.Budget
 	DiskBytes        int64
 	Disk             *resourcebudget.Disk
-	VerifyDelivery   func(ctx context.Context, tool, deliveryToken string) error
+	Delivery         func(context.Context, contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error)
+	PinDelivery      MaterialPin
 	RetryCall        func(ctx context.Context, call *Call) error
 	BeforeExpandHook func(tool string)
 	mu               sync.Mutex
+	drained          func()
 	calls            map[string]*Call
 	closed           bool
 }
 
+type outputGate struct {
+	sync.Mutex
+	pinned bool
+}
+
+const accessStampHeader = "X-Ownward-Access-Stamp"
+
 type Call struct {
+	accessStamp   string
+	forwarded     bool
+	jobs          *contract.DeliveryJobs
+	pageDelivered bool
+	pageReceipt   string
+	confirmPage   func(context.Context) error
 	ctx           context.Context
 	cancel        context.CancelFunc
 	Scope         *Scope
@@ -68,25 +88,70 @@ type Call struct {
 	input, output *streamjson.Document
 	outputNode    streamjson.Node
 	token         string
-	deliveryToken string
+	acquire       contract.AcquireDelivery
+	hold          *deliveryHold
+	outputGate    *outputGate
+	lostOutput    bool
+	workDeadline  time.Time
 	check         func() error
 	serverRetry   func(context.Context) error
-	once          sync.Once
+	inputClose    func() error
+	retryingClose bool
 	mu            sync.Mutex
 	closed        bool
 	releaseOutput func() error
 }
 
-func (c *Call) SetDeliveryToken(token string) {
-	c.mu.Lock()
-	c.deliveryToken = token
-	c.mu.Unlock()
-}
-
-func (c *Call) DeliveryToken() string {
+// FinishResult 只在原件成功释放后移交输出和确认权。
+func (c *Call) FinishResult(r *contract.StreamResult, buildErr error) error {
+	resourcebudget.CloseInto(&buildErr, r.Close)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.deliveryToken
+	if buildErr != nil {
+		if e := c.discardOutputLocked(); e != nil {
+			c.scheduleCleanupLocked()
+			return errors.Join(buildErr, e)
+		}
+		return buildErr
+	}
+	c.pageDelivered = false
+	c.pageReceipt, c.confirmPage = r.PageReceipt, r.ConfirmPage
+	c.acquire, c.accessStamp = r.AcquireDelivery, r.AccessStamp
+	return nil
+}
+func (c *Call) semanticPageReceipt() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.pageDelivered {
+		return ""
+	}
+	return c.pageReceipt
+}
+func (c *Call) confirmDelivered(ctx context.Context) error {
+	c.mu.Lock()
+	fn := c.confirmPage
+	c.confirmPage = nil
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return nil
+}
+
+// OwnedArguments 借用已解析并由调用方负责持有、登记和关闭的参数。
+type OwnedArguments struct{ streamjson.RawSource }
+
+func (c *Call) Execute(ctx context.Context, service contract.StreamingProduct) (*contract.StreamResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errors.New("调用已经关闭")
+	}
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	return service.ExecuteStream(work, contract.StreamRequest{Operation: c.Tool, Arguments: OwnedArguments{streamjson.RawSource{Node: c.Arguments}}})
 }
 
 func (c *Call) InputReference() map[string]string {
@@ -101,14 +166,18 @@ func (c *Call) SetServerRetry(fn func(context.Context) error) {
 
 func RepeatableReadTool(name string) bool {
 	switch name {
-	case "ownward_rules", "ownward_status", "ownward_check", "ownward_read", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read":
+	case "ownward_rules", "ownward_check", "ownward_read", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read":
 		return true
 	}
 	return false
 }
 
 func New(dir string, budget *resourcebudget.Budget, diskBytes int64) *Scope {
-	return &Scope{Dir: dir, Budget: budget, DiskBytes: diskBytes, Disk: resourcebudget.NewDisk(diskBytes), calls: map[string]*Call{}}
+	return newScope(dir, budget, resourcebudget.NewDisk(diskBytes))
+}
+
+func newScope(dir string, budget *resourcebudget.Budget, disk *resourcebudget.Disk) *Scope {
+	return &Scope{Dir: dir, Budget: budget, DiskBytes: disk.Limit(), Disk: disk, calls: map[string]*Call{}}
 }
 
 func (s *Scope) Close() error {
@@ -119,31 +188,92 @@ func (s *Scope) Close() error {
 		calls = append(calls, c)
 	}
 	s.mu.Unlock()
+	var err error
 	for _, c := range calls {
-		c.Close()
+		err = errors.Join(err, c.Close())
+	}
+	s.releaseDrained()
+	return err
+}
+
+func (s *Scope) releaseDrained() {
+	s.mu.Lock()
+	var done func()
+	if s.closed && len(s.calls) == 0 {
+		done, s.drained = s.drained, nil
+	}
+	s.mu.Unlock()
+	if done != nil {
+		done()
+	}
+}
+
+func (c *Call) closeInputLocked() error {
+	if c.inputClose != nil {
+		if err := c.inputClose(); err != nil {
+			return err
+		}
+		c.inputClose = nil
+		return nil
+	}
+	if c.input != nil {
+		return c.input.Close()
 	}
 	return nil
 }
-func (c *Call) Close() {
-	c.once.Do(func() {
-		c.cancel()
+
+func (c *Call) Close() error {
+	c.cancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	err := c.disposeLocked()
+	if err != nil {
+		c.scheduleCleanupLocked()
+	}
+	return err
+}
+func (c *Call) scheduleCleanupLocked() {
+	if c.retryingClose {
+		return
+	}
+	c.retryingClose = true
+	go resourcebudget.RetryClose(func() error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.closed = true
-		c.Scope.mu.Lock()
-		delete(c.Scope.calls, c.token)
-		c.Scope.mu.Unlock()
-		if c.output != nil {
-			if c.releaseOutput != nil {
-				c.releaseOutput()
-			} else {
-				c.output.Close()
-			}
+		err := c.disposeLocked()
+		if err == nil {
+			c.retryingClose = false
 		}
-		if c.input != nil {
-			c.input.Close()
-		}
+		return err
 	})
+}
+
+func (c *Call) disposeLocked() error {
+	if err := errors.Join(c.closeInputLocked(), c.discardOutputLocked()); err != nil {
+		return err
+	}
+	if !c.closed {
+		return nil
+	}
+	c.Scope.mu.Lock()
+	if c.Scope.calls[c.token] == c {
+		delete(c.Scope.calls, c.token)
+	}
+	c.Scope.mu.Unlock()
+	c.Scope.releaseDrained()
+	return nil
+}
+
+func (c *Call) retainPurgeInput() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errors.New("调用已经关闭")
+	}
+	var err error
+	c.inputClose, err = OwnInput(c.ctx, c.Tool, c.input, c.Arguments, c.Scope.Delivery, c.Scope.PinDelivery, func() { _ = c.Close() })
+	return err
 }
 
 type limitBuffer struct{ bytes.Buffer }
@@ -167,20 +297,43 @@ func literal(v any) func(io.Writer) error {
 
 // Project 在外部字节进入 SDK 前执行。外部同名字段始终作为原参数保存，不能取得内部引用。
 func (s *Scope) Project(ctx context.Context, r io.Reader) ([]byte, *Call, error) {
-	ctx = resourcebudget.WithDisk(ctx, s.Disk)
-	ctx, cancel := context.WithCancel(ctx)
+	arrival := time.Now()
+	release, ok := s.Budget.TryAcquire(streamjson.FrameScratchBytes)
+	if !ok {
+		return nil, nil, errInputBusy
+	}
+	defer release()
+	return s.project(ctx, r, arrival)
+}
+
+func (s *Scope) project(ctx context.Context, r io.Reader, arrival time.Time) ([]byte, *Call, error) {
+	d, err := streamjson.ParseFrame(resourcebudget.WithDisk(ctx, s.Disk), s.Dir, r, s.Budget, s.DiskBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.projectDocument(ctx, d, arrival, nil)
+}
+
+// The ticket is already reserved. Classify the complete frame once, then wait
+// with this tool's clock before constructing its SDK envelope.
+type rejectedCall struct {
+	id    json.RawMessage
+	cause error
+}
+
+func (e *rejectedCall) Error() string { return e.cause.Error() }
+func (e *rejectedCall) Unwrap() error { return e.cause }
+
+func (s *Scope) projectDocument(parent context.Context, d *streamjson.Document, arrival time.Time, ticket *callTicket) (body []byte, projected *Call, failure error) {
+	ctx, cancel := context.WithCancel(resourcebudget.WithDisk(parent, s.Disk))
 	kept := false
 	defer func() {
 		if !kept {
 			cancel()
 		}
 	}()
-	d, err := streamjson.Parse(ctx, s.Dir, r, s.Budget, s.DiskBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	fail := func(e error) ([]byte, *Call, error) { d.Close(); return nil, nil, e }
-	root := d.Root()
+	fail := func(e error) ([]byte, *Call, error) { return nil, nil, errors.Join(e, CloseInput(d.Close)) }
+	root := d.RootContext(ctx)
 	method, ok, err := root.Field("method")
 	if err != nil {
 		return fail(err)
@@ -193,6 +346,9 @@ func (s *Scope) Project(ctx context.Context, r io.Reader) ([]byte, *Call, error)
 		}
 	}
 	if name != "tools/call" {
+		if err := ticket.wait(ctx); err != nil {
+			return fail(err)
+		}
 		var b limitBuffer
 		if err = root.Copy(&b); err != nil {
 			return fail(err)
@@ -200,6 +356,24 @@ func (s *Scope) Project(ctx context.Context, r io.Reader) ([]byte, *Call, error)
 		d.Close()
 		return b.Bytes(), nil, nil
 	}
+	id, ok, err := root.Field("id")
+	if err != nil || !ok {
+		return fail(errors.New("工具调用缺少RPC身份"))
+	}
+	var rpcID json.RawMessage
+	if err = id.DecodeSmall(&rpcID, 1024); err != nil {
+		return fail(err)
+	}
+	if _, err = rpcIdentity(rpcID); err != nil {
+		return fail(err)
+	}
+
+	// 已取得完整帧和合法身份，后续拒绝只作用于这一笔调用。
+	defer func() {
+		if failure != nil {
+			failure = &rejectedCall{id: rpcID, cause: failure}
+		}
+	}()
 	params, ok, err := root.Field("params")
 	if err != nil || !ok {
 		return fail(errors.New("缺少工具参数"))
@@ -213,6 +387,9 @@ func (s *Scope) Project(ctx context.Context, r io.Reader) ([]byte, *Call, error)
 		return fail(err)
 	}
 	if !StorageTool(name) {
+		if err := ticket.wait(ctx); err != nil {
+			return fail(err)
+		}
 		var b limitBuffer
 		if err = root.Copy(&b); err != nil {
 			return fail(err)
@@ -224,53 +401,65 @@ func (s *Scope) Project(ctx context.Context, r io.Reader) ([]byte, *Call, error)
 	if err != nil || !ok || args.Kind != '{' {
 		return fail(errors.New("工具参数必须为对象"))
 	}
-	id, ok, err := root.Field("id")
-	if err != nil || !ok {
-		return fail(errors.New("工具调用缺少RPC身份"))
-	}
-	var rpcID json.RawMessage
-	if err = id.DecodeSmall(&rpcID, 1024); err != nil {
-		return fail(err)
-	}
-	if _, err = rpcIdentity(rpcID); err != nil {
-		return fail(err)
-	}
 	var random [32]byte
 	if _, err = rand.Read(random[:]); err != nil {
 		return fail(err)
 	}
 	c := &Call{ctx: ctx, cancel: cancel, Scope: s, Tool: name, ID: rpcID, Arguments: args, input: d, token: hex.EncodeToString(random[:])}
+	if name == "ownward_evidence_search" {
+		c.workDeadline = arrival.Add(contract.EvidenceSearchTimeout)
+	}
+	s.mu.Lock()
+	if s.closed || len(s.calls) >= 32 {
+		s.mu.Unlock()
+		return fail(errors.New("连接已关闭或在途调用超过工作区容量"))
+	}
+	for _, active := range s.calls {
+		if sameRPCIdentity(active.ID, c.ID) {
+			s.mu.Unlock()
+			return fail(errors.New("RPC调用身份重复"))
+		}
+	}
+	s.calls[c.token] = c
+	s.mu.Unlock()
+	kept = true
+	registeredFailure := func(e error) ([]byte, *Call, error) { return nil, nil, errors.Join(e, c.Close()) }
+	if err := c.retainPurgeInput(); err != nil {
+		return registeredFailure(err)
+	}
+	wait, end := c.WorkContext(ctx)
+	defer end()
+	if err := ticket.wait(wait); err != nil {
+		return registeredFailure(err)
+	}
 	var b limitBuffer
 	err = root.Object(&b, map[string]func(io.Writer) error{"params": func(w io.Writer) error {
 		return params.Object(w, map[string]func(io.Writer) error{"arguments": literal(map[string]string{inputField: c.token})})
 	}})
 	if err != nil {
-		return fail(err)
+		return registeredFailure(err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || len(s.calls) >= 32 {
-		return fail(errors.New("连接已关闭或在途调用超过工作区容量"))
-	}
-	for _, active := range s.calls {
-		if sameRPCIdentity(active.ID, c.ID) {
-			return fail(errors.New("RPC调用身份重复"))
-		}
-	}
-	s.calls[c.token] = c
-	kept = true
 	return b.Bytes(), c, nil
 }
 
 func StorageTool(name string) bool {
 	switch name {
-	case "ownward_rules", "ownward_status", "ownward_check", "ownward_create", "ownward_create_batch", "ownward_read", "ownward_update", "ownward_curate", "ownward_purge", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read", "ownward_semantic_jobs", "ownward_semantic_work", "ownward_semantic_submit", "ownward_semantic_submit_batch":
+	case "ownward_rules", "ownward_check", "ownward_create", "ownward_create_batch", "ownward_read", "ownward_update", "ownward_curate", "ownward_purge", "ownward_search", "ownward_navigate", "ownward_evidence_search", "ownward_evidence_read", "ownward_semantic_jobs", "ownward_semantic_work", "ownward_semantic_submit", "ownward_semantic_submit_batch":
 		return true
 	}
 	return false
 }
 
 func (c *Call) Context() context.Context { return c.ctx }
+
+// WorkContext bounds automatic work across all attempts of this RPC. The
+// admitted output and its lease keep their transport lifetime.
+func (c *Call) WorkContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.workDeadline.IsZero() {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, c.workDeadline)
+}
 
 func (s *Scope) Resolve(tool string, args json.RawMessage) (*Call, error) {
 	var ref map[string]string
@@ -286,21 +475,17 @@ func (s *Scope) Resolve(tool string, args json.RawMessage) (*Call, error) {
 	return c, nil
 }
 
-func (c *Call) Digest(ctx context.Context) (string, error) {
-	return CanonicalCallDigest(ctx, c.Tool, c.Arguments)
-}
-
 func CanonicalCallDigest(ctx context.Context, tool string, args streamjson.Node) (string, error) {
 	h := sha256.New()
 	io.WriteString(h, tool+":")
 	switch tool {
 	case "ownward_create", "ownward_update", "ownward_curate", "ownward_purge":
-		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true, "organization_mode": true}, nil); err != nil {
+		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true}, nil); err != nil {
 			return "", err
 		}
 	case "ownward_create_batch":
-		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true, "organization_mode": true}, map[string]map[string]bool{
-			"items": {"client_operation_id": true, "organization_mode": true},
+		if err := writeCanonicalFilteredObject(ctx, h, args, map[string]bool{"client_operation_id": true}, map[string]map[string]bool{
+			"items": {"client_operation_id": true},
 		}); err != nil {
 			return "", err
 		}
@@ -412,7 +597,7 @@ func writeCanonicalFilteredObject(ctx context.Context, w io.Writer, n streamjson
 }
 
 // Result 的 write 必须在返回前关闭数据库快照。check 在真实网络交付前再次核对权限与来源。
-func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check func() error, retain ...func(func() error) (func() error, error)) (*mcp.CallToolResult, error) {
+func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check func() error, retain ...func(func() error) (func() error, error)) (res *mcp.CallToolResult, failure error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -422,20 +607,15 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 	if c.closed {
 		return nil, errors.New("调用已经关闭")
 	}
-	if c.output != nil {
-		if c.releaseOutput != nil {
-			_ = c.releaseOutput()
-		} else {
-			_ = c.output.Close()
-		}
-		c.releaseOutput = nil
-		c.output = nil
-		c.check = nil
+	if e := c.discardOutputLocked(); e != nil {
+		return nil, e
 	}
 	// Register before any copied bytes exist. Invalidation cancels construction
 	// and waits for its cleanup, so forgetting cannot complete between Build
 	// and the later publication of c.output.
 	var materialMu sync.Mutex
+	var frame outputGate
+	var releasing atomic.Bool
 	var d *streamjson.Document
 	var release func() error
 	started, invalid := false, false
@@ -449,11 +629,20 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 		if wait {
 			<-finished
 		}
+		frame.Lock()
+		defer frame.Unlock()
+		// 已准入的帧由持有租约的调用负责关，后台回收无需等待网络。
+		if frame.pinned {
+			return nil
+		}
 		var err error
 		if d != nil {
 			err = d.Close()
 		}
-		return errors.Join(err, c.input.Close())
+		if !releasing.Load() {
+			return errors.Join(err, c.input.Close())
+		}
+		return err
 	}
 	if len(retain) > 0 && retain[0] != nil {
 		var err error
@@ -465,7 +654,7 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 	kept := false
 	defer func() {
 		if !kept && release != nil {
-			release()
+			resourcebudget.CloseInto(&failure, release)
 		}
 	}()
 	materialMu.Lock()
@@ -482,10 +671,17 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {
-		d.Close()
+		resourcebudget.CloseInto(&err, d.Close)
 		return nil, err
 	}
-	c.releaseOutput = release
+	if release != nil {
+		c.releaseOutput = func() error {
+			releasing.Store(true)
+			defer releasing.Store(false)
+			return release()
+		}
+	}
+	c.outputGate = &frame
 	c.output = d
 	c.outputNode = d.RootContext(c.ctx)
 	c.check = check
@@ -493,62 +689,110 @@ func (c *Call) Result(ctx context.Context, write func(io.Writer) error, check fu
 	return &mcp.CallToolResult{StructuredContent: map[string]string{outputField: c.token}, Content: []mcp.Content{&mcp.TextContent{Text: c.token}}}, nil
 }
 
-// OutputHeader reads bounded metadata fields from the projected output node
-// without materializing large streamed payloads into an inline envelope.
-func (c *Call) OutputHeader(decode func(streamjson.Node) error) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return false, errors.New("调用已经关闭")
+func (c *Call) discardOutputLocked() error {
+	c.pageReceipt, c.confirmPage = "", nil
+	var err error
+	if c.releaseOutput != nil {
+		err = c.releaseOutput()
 	}
-	if c.output == nil {
-		return false, nil
+	if err == nil && c.output != nil {
+		err = c.output.Close()
 	}
-	return true, decode(c.outputNode)
-}
-
-// ReplaceResult swaps the projected output document after host-side confirmation
-// while keeping the SDK envelope bounded to a single local output token.
-func (c *Call) ReplaceResult(ctx context.Context, write func(io.Writer) error) (*mcp.CallToolResult, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return nil, errors.New("调用已经关闭")
-	}
-	d, err := streamjson.Build(resourcebudget.WithDisk(ctx, c.Scope.Disk), c.Scope.Dir, c.Scope.Budget, c.Scope.DiskBytes, write)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err = ctx.Err(); err != nil {
-		d.Close()
-		return nil, err
-	}
-	if c.output != nil {
-		if c.releaseOutput != nil {
-			_ = c.releaseOutput()
-		} else {
-			_ = c.output.Close()
-		}
-	}
-	c.releaseOutput = nil
-	c.output = d
-	c.outputNode = d.RootContext(c.ctx)
-	c.check = nil
-	return &mcp.CallToolResult{StructuredContent: map[string]string{outputField: c.token}, Content: []mcp.Content{&mcp.TextContent{Text: c.token}}}, nil
-}
-
-func (c *Call) verifyOutputLocked(ctx context.Context) error {
-	if c.check != nil {
-		if err := c.check(); err != nil {
-			return err
-		}
-	}
-	if c.deliveryToken != "" && c.Scope != nil && c.Scope.VerifyDelivery != nil {
-		if err := c.Scope.VerifyDelivery(ctx, c.Tool, c.deliveryToken); err != nil {
-			return err
-		}
+	c.output, c.releaseOutput, c.check, c.outputGate = nil, nil, nil, nil
+	c.outputNode = streamjson.Node{}
+	c.acquire = nil
+	c.jobs = nil
+	c.accessStamp, c.forwarded = "", false
+	if c.hold != nil {
+		c.hold.finish()
+		c.hold = nil
 	}
 	return nil
+}
+func (c *Call) expireOutput(h *deliveryHold) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hold == h {
+		c.lostOutput = true
+		c.cancel()
+		if err := c.disposeLocked(); err != nil {
+			c.scheduleCleanupLocked()
+		}
+	}
+}
+
+func (c *Call) admitOutputLocked(ctx context.Context) (func(), error) {
+	unlock := func() {}
+	if c.outputGate != nil {
+		c.outputGate.Lock()
+		unlock = c.outputGate.Unlock
+	}
+	var err error
+	if err = ctx.Err(); err == nil && c.check != nil {
+		err = c.check()
+	}
+	if err == nil && c.hold != nil {
+		err = c.hold.verify(ctx, c.jobs)
+	} else if err == nil && c.forwarded && (c.jobs != nil || c.accessStamp != "") {
+		var checked contract.DeliveryLeaseResponse
+		checked, err = c.Scope.Delivery(ctx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseReverify, Jobs: c.jobs, AccessStamp: c.accessStamp})
+		if err == nil && !checked.OK {
+			err = errors.New("当前交付资格已失效")
+		}
+	} else if err == nil && c.acquire != nil {
+		if c.Scope.Delivery == nil {
+			err = errors.New("缺少交付授权")
+		} else {
+			var grant contract.DeliveryLeaseResponse
+			grant, err = c.acquire(ctx)
+			if err == nil {
+				if !grant.OK || grant.LeaseID == "" {
+					err = errors.New("未取得交付登记")
+				} else {
+					c.hold, err = keepDelivery(ctx, c.Scope.Delivery, grant, c.expireOutput, c.Scope.PinDelivery)
+					if err != nil {
+						// 这是本次新授予，须在本地输出排空之后归还。接收对端转交失败不走此路径。
+						release := c.releaseOutput
+						c.releaseOutput = func() error {
+							if release != nil {
+								if e := release(); e != nil {
+									return e
+								}
+							}
+							if e := c.output.Close(); e != nil {
+								return e
+							}
+							return releaseGrant(ctx, c.Scope.Delivery, grant.LeaseID)
+						}
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if c.outputGate != nil && c.hold != nil && c.hold.pin != nil {
+		c.outputGate.pinned = true
+		unlock()
+		return func() {}, nil
+	}
+	return unlock, nil
+}
+func staleFrame(w io.Writer, id json.RawMessage) error {
+	return failedFrame(w, id, "资料在交付前已变化，请重新取得依据")
+}
+func failedFrame(w io.Writer, id json.RawMessage, message string) error {
+	data, e := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": message}}}})
+	if e != nil {
+		return e
+	}
+	_, e = w.Write(data)
+	return e
 }
 
 // Expand 仅展开本调用产生的结果；文本与结构化结果分别编码，不复制完整正文。
@@ -561,6 +805,13 @@ func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
 	if c.closed {
 		return errors.New("调用已经关闭")
 	}
+	// A confirmed purge receipt no longer needs its request, including on
+	// replay. Dispose of the local selectors before exposing the receipt.
+	if c.Tool == "ownward_purge" {
+		if err := c.closeInputLocked(); err != nil {
+			return err
+		}
+	}
 	if len(envelope) > EnvelopeBytes {
 		return errors.New("SDK返回信封超过64KiB")
 	}
@@ -572,6 +823,9 @@ func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
 		return errors.New("结果RPC身份不匹配")
 	}
 	if c.output == nil {
+		if c.lostOutput {
+			return staleFrame(w, c.ID)
+		}
 		_, err := w.Write(envelope)
 		return err
 	}
@@ -594,46 +848,60 @@ func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
 	if json.Unmarshal(result.Content[0], &first) != nil || first.Text != c.token {
 		return errors.New("正文投影顺序不匹配")
 	}
-	if err := c.verifyOutputLocked(ctx); err != nil {
-		if c.Scope != nil && c.Scope.RetryCall != nil && RepeatableReadTool(c.Tool) {
-			stabilized := false
-			for attempt := 0; attempt < 3; attempt++ {
-				c.mu.Unlock()
-				rErr := c.Scope.RetryCall(ctx, c)
-				if rErr == nil && c.Scope.BeforeExpandHook != nil {
-					c.Scope.BeforeExpandHook(c.Tool)
-				}
-				c.mu.Lock()
-				if c.closed {
-					return errors.New("调用已经关闭")
-				}
-				if rErr == nil && c.output != nil && c.verifyOutputLocked(ctx) == nil {
-					stabilized = true
-					break
-				}
+	work, cancel := c.WorkContext(ctx)
+	defer cancel()
+	var unlock func()
+	for attempt := 0; ; attempt++ {
+		var err error
+		unlock, err = c.admitOutputLocked(work)
+		if err == nil {
+			break
+		}
+		// 原资格已失效的控制响应不能在同一调用内换用新资格。
+		if c.accessStamp != "" || attempt >= 2 || work.Err() != nil || !RepeatableReadTool(c.Tool) || (c.serverRetry == nil && c.Scope.RetryCall == nil) {
+			if e := errors.Join(c.closeInputLocked(), c.discardOutputLocked()); e != nil {
+				c.scheduleCleanupLocked()
 			}
-			if !stabilized {
-				errPayload, _ := json.Marshal(map[string]any{
-					"content": []map[string]any{{"type": "text", "text": "资料在交付前连续变化，请重试检索"}},
-					"isError": true,
-				})
-				if _, wErr := io.WriteString(w, `{"jsonrpc":"2.0","id":`); wErr != nil {
-					return wErr
-				}
-				if _, wErr := w.Write(c.ID); wErr != nil {
-					return wErr
-				}
-				if _, wErr := io.WriteString(w, `,"result":`); wErr != nil {
-					return wErr
-				}
-				if _, wErr := w.Write(errPayload); wErr != nil {
-					return wErr
-				}
-				_, wErr := io.WriteString(w, `}`)
-				return wErr
-			}
+			return staleFrame(w, c.ID)
+		}
+		serverRetry := c.serverRetry
+		c.mu.Unlock()
+		if serverRetry != nil {
+			err = serverRetry(work)
 		} else {
-			return err
+			err = c.Scope.RetryCall(work, c)
+		}
+		if err == nil && c.Scope.BeforeExpandHook != nil {
+			c.Scope.BeforeExpandHook(c.Tool)
+		}
+		c.mu.Lock()
+		if c.closed {
+			return errors.New("调用已经关闭")
+		}
+		if err != nil || c.output == nil {
+			if e := errors.Join(c.closeInputLocked(), c.discardOutputLocked()); e != nil {
+				c.scheduleCleanupLocked()
+			}
+			return staleFrame(w, c.ID)
+		}
+	}
+	defer unlock()
+	if out, ok := w.(*deliveryWriter); ok && out.relay && c.accessStamp != "" {
+		out.Header().Set(accessStampHeader, c.accessStamp)
+	}
+	if c.hold != nil {
+		h := c.hold
+		stop := context.AfterFunc(h.lost, func() {
+			if out, ok := w.(*deliveryWriter); ok {
+				_ = http.NewResponseController(out.ResponseWriter).SetWriteDeadline(time.Now())
+			} else if closer, ok := w.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		})
+		defer stop()
+		if out, ok := w.(*deliveryWriter); ok && out.relay {
+			out.Header().Set(DeliveryLeaseHeader, h.id)
+			defer func() { h.transferred = out.started }()
 		}
 	}
 	if _, err := io.WriteString(w, `{"jsonrpc":"2.0","id":`); err != nil {
@@ -701,5 +969,6 @@ func (c *Call) Expand(ctx context.Context, w io.Writer, envelope []byte) error {
 		}
 	}
 	_, err := io.WriteString(w, "}}")
+	c.pageDelivered = err == nil
 	return err
 }

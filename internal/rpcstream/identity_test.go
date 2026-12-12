@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -29,7 +29,7 @@ func TestEscapedRPCIdentity(t *testing.T) {
 		return call.Result(ctx, func(w io.Writer) error { _, err := io.WriteString(w, `{"content":"retained"}`); return err }, nil)
 	})
 	next := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
-	bridge := HTTP(next, t.TempDir(), b, 32*resourcebudget.MiB)
+	bridge := HTTP(next, t.TempDir(), b, resourcebudget.NewDisk(32*resourcebudget.MiB), 64)
 	server.AddReceivingMiddleware(bridge.Middleware)
 	host := httptest.NewServer(bridge)
 	defer host.Close()

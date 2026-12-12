@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -23,8 +27,11 @@ var errUpstreamUnavailable = errors.New("共享内核连接暂不可用")
 type hostConnector struct {
 	organization         *organizationHost
 	organizationExecutor contract.OrganizationExecutor
-	routeMu              sync.RWMutex
 	mu                   sync.Mutex
+	semantic             bool
+	routeMu              sync.RWMutex
+	reconnectMu          sync.Mutex
+	uses                 map[*mcp.ClientSession]*sessionUse
 	descriptor           *sharedMCPDescriptor
 	session              *mcp.ClientSession
 	dataDir              string
@@ -53,6 +60,13 @@ func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, data
 	return h, nil
 }
 
+func (h *hostConnector) relayEndpoint(d *sharedMCPDescriptor) string {
+	if h.semantic {
+		return endpointPath(d.Endpoint, rpcstream.SemanticRelayPath)
+	}
+	return endpointPath(d.Endpoint, rpcstream.ProductRelayPath)
+}
+
 func (h *hostConnector) currentSession(fallback *mcp.ClientSession) *mcp.ClientSession {
 	h.routeMu.RLock()
 	s := h.session
@@ -69,58 +83,156 @@ func (h *hostConnector) currentDescriptor() *sharedMCPDescriptor {
 	return h.descriptor
 }
 
+type sessionUse struct {
+	count   int
+	retired bool
+}
+
+func disconnected(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	for _, e := range []error{io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe, net.ErrClosed, mcp.ErrConnectionClosed, syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EPIPE} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	var errno syscall.Errno
+	if runtime.GOOS == "windows" && errors.As(err, &errno) {
+		switch errno {
+		case 109, 232, 10053, 10054, 10061:
+			return true
+		}
+	}
+	return false
+}
+
+func (h *hostConnector) useSession(fallback *mcp.ClientSession) (*mcp.ClientSession, func()) {
+	h.routeMu.Lock()
+	s := h.session
+	if s == nil {
+		s = fallback
+	}
+	if s == nil {
+		h.routeMu.Unlock()
+		return nil, func() {}
+	}
+	if h.uses == nil {
+		h.uses = make(map[*mcp.ClientSession]*sessionUse)
+	}
+	u := h.uses[s]
+	if u == nil {
+		u = &sessionUse{}
+		h.uses[s] = u
+	}
+	u.count++
+	h.routeMu.Unlock()
+	return s, func() {
+		h.routeMu.Lock()
+		u.count--
+		closeNow := u.count == 0 && u.retired
+		if u.count == 0 {
+			delete(h.uses, s)
+		}
+		h.routeMu.Unlock()
+		if closeNow {
+			_ = s.Close()
+		}
+	}
+}
+
 func (h *hostConnector) reconnectSession(ctx context.Context, failed *mcp.ClientSession) (*mcp.ClientSession, error) {
+	h.reconnectMu.Lock()
+	defer h.reconnectMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	h.routeMu.Lock()
-	defer h.routeMu.Unlock()
-	if h.session != nil && failed != nil && h.session != failed {
-		return h.session, nil
+	if current := h.currentSession(nil); current != nil && failed != nil && current != failed {
+		return current, nil
 	}
+	d := h.currentDescriptor()
 	if h.dataDir != "" && h.compositionIdentity != "" {
-		if nextDesc, err := ensureSharedMCPService(ctx, h.dataDir, h.binaryVersion, h.compositionIdentity, h.stderr); err == nil && nextDesc != nil {
-			h.descriptor = nextDesc
+		replacement, err := ensureSharedMCPService(ctx, h.dataDir, h.binaryVersion, h.compositionIdentity, h.stderr)
+		if err != nil {
+			return nil, err
 		}
+		d = replacement
 	}
-	target := h.session
-	if err := h.reconnectLocal(ctx, &target); err != nil {
+	if d == nil || d.Endpoint == "" {
+		return nil, errUpstreamUnavailable
+	}
+	var base http.RoundTripper = bearerTransport{token: d.BearerToken, base: http.DefaultTransport}
+	if h.streaming != nil {
+		tr := &connectorTransport{base: base}
+		tr.scope.Store(h.streaming)
+		base = tr
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-connect-or-start", Version: version}, nil)
+	next, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: h.relayEndpoint(d), HTTPClient: &http.Client{Transport: base, Timeout: 2 * time.Minute}, MaxRetries: 1, DisableStandaloneSSE: true}, nil)
+	if err != nil {
 		return nil, err
 	}
-	h.session = target
-	return target, nil
+	h.routeMu.Lock()
+	old := h.session
+	h.descriptor, h.session = d, next
+	if use := h.uses[old]; use != nil {
+		use.retired = true
+		old = nil
+	}
+	h.routeMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return next, nil
+}
+
+func (h *hostConnector) forward(ctx context.Context, fallback *mcp.ClientSession, p *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	s, done := h.useSession(fallback)
+	if s == nil {
+		return nil, errUpstreamUnavailable
+	}
+	result, err := s.CallTool(ctx, p)
+	done()
+	if !disconnected(err) || ctx.Err() != nil {
+		return result, err
+	}
+	next, err := h.reconnectSession(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	next, done = h.useSession(next)
+	defer done()
+	return next.CallTool(ctx, p)
+}
+
+// Management requests reconnect only when the transport itself disconnected.
+// A valid rejection or busy response leaves other operations on this session intact.
+func (h *hostConnector) controlWithReconnect(ctx context.Context, path string, input, output any) error {
+	old := h.currentSession(nil)
+	err := h.controlCall(ctx, path, input, output)
+	if !disconnected(err) || ctx.Err() != nil {
+		return err
+	}
+	if _, e := h.reconnectSession(ctx, old); e != nil {
+		return e
+	}
+	return h.controlCall(ctx, path, input, output)
 }
 
 func (h *hostConnector) bindStreamDelivery(scope *rpcstream.Scope) {
 	if scope == nil {
 		return
 	}
-	scope.VerifyDelivery = func(ctx context.Context, _ string, deliveryToken string) error {
-		if deliveryToken == "" {
-			return nil
-		}
-		err := h.controlCall(ctx, "verify-delivery", map[string]string{"token": deliveryToken}, nil)
-		if err != nil && ctx.Err() == nil {
-			var ce *controlError
-			if !errors.As(err, &ce) {
-				if _, rErr := h.reconnectSession(ctx, h.currentSession(nil)); rErr == nil {
-					err = h.controlCall(ctx, "verify-delivery", map[string]string{"token": deliveryToken}, nil)
-				}
-			}
-		}
-		return err
+	scope.Delivery = func(ctx context.Context, req contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error) {
+		var out contract.DeliveryLeaseResponse
+		err := h.controlWithReconnect(ctx, "verify-delivery", req, &out)
+		return out, err
+	}
+	scope.PinDelivery = func(ctx context.Context, id string) (io.Closer, error) {
+		return boundedstore.PinConnectorMaterial(h.dataDir, id)
 	}
 	scope.RetryCall = func(ctx context.Context, call *rpcstream.Call) error {
-		sess := h.currentSession(nil)
-		if sess == nil {
-			return errUpstreamUnavailable
-		}
-		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: call.Tool, Arguments: call.InputReference()})
-		if err != nil && ctx.Err() == nil {
-			if next, rErr := h.reconnectSession(ctx, sess); rErr == nil {
-				res, err = next.CallTool(ctx, &mcp.CallToolParams{Name: call.Tool, Arguments: call.InputReference()})
-			}
-		}
+		res, err := h.forward(ctx, nil, &mcp.CallToolParams{Name: call.Tool, Arguments: call.InputReference()})
 		if err != nil {
 			return err
 		}
@@ -129,23 +241,6 @@ func (h *hostConnector) bindStreamDelivery(scope *rpcstream.Scope) {
 		}
 		return nil
 	}
-}
-
-func (h *hostConnector) call(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
-	active := h.currentSession(session)
-	if request.Params.Name == "ownward_rules" {
-		res, err := active.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-		if err != nil && ctx.Err() == nil {
-			if next, rErr := h.reconnectSession(ctx, active); rErr == nil {
-				return next.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-			}
-		}
-		return res, err
-	}
-	if request.Params.Name == "ownward_status" && h.organization != nil {
-		return h.organization.statusRequest(ctx, request, active)
-	}
-	return h.callProduct(ctx, request, active)
 }
 
 func (h *hostConnector) controlCall(ctx context.Context, path string, input, output any) error {
@@ -163,7 +258,7 @@ func (h *hostConnector) controlCall(ctx context.Context, path string, input, out
 			return err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, desc.Endpoint+controlPrefix+path, bytes.NewReader(data))
+	request, err := http.NewRequestWithContext(ctx, method, endpointPath(desc.Endpoint, controlPrefix+path), bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -219,4 +314,21 @@ func decodeTool(result *mcp.CallToolResult, out any) error {
 		}
 	}
 	return errors.New("工具未返回结构化回执")
+}
+
+func (h *hostConnector) call(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
+	active := h.currentSession(session)
+	if request.Params.Name == "ownward_rules" {
+		res, err := active.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
+		if err != nil && ctx.Err() == nil {
+			if next, rErr := h.reconnectSession(ctx, active); rErr == nil {
+				return next.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
+			}
+		}
+		return res, err
+	}
+	if request.Params.Name == "ownward_status" && h.organization != nil {
+		return h.organization.statusRequest(ctx, request, active)
+	}
+	return h.callProduct(ctx, request, active)
 }

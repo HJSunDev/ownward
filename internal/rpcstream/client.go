@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/HJSunDev/ownward/internal/contract"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/streamjson"
@@ -65,6 +68,15 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
+	// A host may submit immediately after reading the prior frame delimiter.
+	// Let the completed frame's acknowledgement settle before its next semantic call.
+	if strings.HasPrefix(call.Tool, "ownward_semantic_") {
+		t.Scope.pageWrite.Lock()
+		t.Scope.pageWrite.Unlock()
+	}
+	if call.Tool == "ownward_semantic_work" {
+		request.Header.Set(pageRelayHeader, "1")
+	}
 	call.mu.Lock()
 	defer call.mu.Unlock()
 	if call.closed {
@@ -100,31 +112,55 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if writeErr != nil {
-		response.Body.Close()
-		return nil, writeErr
-	}
 	if response.StatusCode != http.StatusOK {
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, EnvelopeBytes+1))
 		response.Body.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		if len(body) > EnvelopeBytes {
-			return nil, errors.New("HTTP错误信息超过信封预算")
+		// Once the service has answered, a local upload/diagnostic-body
+		// failure cannot turn its decision into a retryable disconnect.
+		if readErr != nil || len(body) > EnvelopeBytes {
+			body = []byte(http.StatusText(response.StatusCode))
 		}
 		response.Body = io.NopCloser(bytes.NewReader(body))
 		return response, nil
 	}
+	if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+		response.Body.Close()
+		return nil, fmt.Errorf("本地请求编码未完成: %v", writeErr)
+	}
+	var received *deliveryHold
+	if id := response.Header.Get(DeliveryLeaseHeader); id != "" {
+		if t.Scope.Delivery == nil {
+			response.Body.Close()
+			return nil, errors.New("无法接管交付登记")
+		}
+		received, err = keepDelivery(req.Context(), t.Scope.Delivery, contract.DeliveryLeaseResponse{LeaseID: id}, func(h *deliveryHold) { cancel(); call.expireOutput(h) }, t.Scope.PinDelivery)
+		if err != nil {
+			response.Body.Close()
+			return nil, err
+		}
+
+	}
 	result, err := streamjson.ParseSized(req.Context(), t.Scope.Dir, response.Body, 192*1024, 256*1024, t.Scope.Budget, t.Scope.DiskBytes)
 	response.Body.Close()
 	if err != nil {
+		if received != nil {
+			received.finish()
+		}
 		return nil, err
 	}
 	keep := false
 	defer func() {
 		if !keep {
-			result.Close()
+			incoming := received
+			_ = CloseInput(func() error {
+				if err := result.Close(); err != nil {
+					return err
+				}
+				if incoming != nil {
+					incoming.finish()
+				}
+				return nil
+			})
 		}
 	}()
 	id, ok, err := result.Root().Field("id")
@@ -157,17 +193,48 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, err
 			}
 		} else {
-			if call.output != nil {
-				if call.releaseOutput != nil {
-					_ = call.releaseOutput()
-					call.releaseOutput = nil
-				} else {
-					_ = call.output.Close()
-				}
+			// The new lease is already renewing while the new body is parsed.
+			// Close the old material before releasing its lease.
+			if e = call.discardOutputLocked(); e != nil {
+				return nil, e
 			}
+			jobs, e := call.relayJobs(structured)
+			if e != nil {
+				return nil, e
+			}
+			stamp := response.Header.Get(accessStampHeader)
+			if (jobs != nil || stamp != "") && call.Scope.Delivery == nil {
+				return nil, errors.New("缺少作业核验入口")
+			}
+			call.jobs = jobs
+			call.forwarded, call.accessStamp = true, stamp
 			call.output = result
 			call.outputNode = structured
-			call.deliveryToken = response.Header.Get(DeliveryBasisHeader)
+			call.hold, received = received, nil
+			call.lostOutput = false
+			call.pageReceipt, call.confirmPage = "", nil
+			if ticket := response.Trailer.Get(pageReceiptTrailer); ticket != "" && call.Tool == "ownward_semantic_work" {
+				call.pageReceipt = ticket
+				call.confirmPage = func(ackCtx context.Context) error {
+					ack, er := http.NewRequestWithContext(ackCtx, http.MethodPost, req.URL.String(), strings.NewReader(ticket))
+					if er != nil {
+						return er
+					}
+					ack.Header.Set("Content-Type", pageAckMediaType)
+					if auth := req.Header.Get("Authorization"); auth != "" {
+						ack.Header.Set("Authorization", auth)
+					}
+					reply, er := next.RoundTrip(ack)
+					if er != nil {
+						return er
+					}
+					defer reply.Body.Close()
+					if reply.StatusCode != http.StatusNoContent {
+						return errors.New("semantic page receipt not accepted")
+					}
+					return nil
+				}
+			}
 			keep = true
 			err = result.Root().Object(&compact, map[string]func(io.Writer) error{"result": func(out io.Writer) error {
 				return value.Object(out, map[string]func(io.Writer) error{"structuredContent": literal(map[string]string{outputField: call.token}), "content": literal([]map[string]string{{"type": "text", "text": call.token}})})
@@ -181,6 +248,58 @@ func (t *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	response.ContentLength = int64(compact.Len())
 	response.Header.Del("Content-Length")
 	return response, nil
+}
+
+// 只读取最终响应中的有界身份，跳过未装入工作包的请求项。
+func (c *Call) relayJobs(out streamjson.Node) (*contract.DeliveryJobs, error) {
+	switch c.Tool {
+	case "ownward_semantic_jobs":
+		var result contract.OrganizationJobResult
+		if e := out.DecodeSmall(&result, 4096); e != nil {
+			return nil, e
+		}
+		if v := result.Claim; v != nil {
+			return &contract.DeliveryJobs{Assets: []string{v.AssetID}, Lease: v.Lease}, nil
+		}
+	case "ownward_semantic_work":
+		work, ok, err := out.Field("work")
+		if err != nil || !ok || work.Count == 0 {
+			return nil, err
+		}
+		if work.Kind != '[' || work.Count > 20 {
+			return nil, errors.New("无效的语义工作包")
+		}
+		jobs := &contract.DeliveryJobs{}
+		if lease, has, err := c.Arguments.Field("lease"); err != nil {
+			return nil, err
+		} else if has && lease.Kind != 'n' {
+			if jobs.Lease, err = lease.String(256); err != nil {
+				return nil, err
+			}
+		}
+		it := work.Children()
+		for i := int64(0); i < work.Count; i++ {
+			row, e := it.Next()
+			if e != nil {
+				return nil, e
+			}
+			asset, has, e := row.Field("asset")
+			if e != nil || !has {
+				return nil, errors.New("语义工作缺少来源")
+			}
+			n, has, e := asset.Field("id")
+			if e != nil || !has {
+				return nil, errors.New("语义工作缺少来源身份")
+			}
+			id, e := n.String(256)
+			if e != nil {
+				return nil, e
+			}
+			jobs.Assets = append(jobs.Assets, id)
+		}
+		return jobs, nil
+	}
+	return nil, nil
 }
 
 func inlineControlTool(name string) bool {

@@ -846,7 +846,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	_, _ = f.store.HandleDeliveryLease(context.Background(), contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseRelease,
 		LeaseID: lease.LeaseID,
-	}, nil)
+	})
 	for {
 		st, sErr := f.store.Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: holdPurge.OperationID})
 		if sErr != nil {

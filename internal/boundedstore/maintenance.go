@@ -140,6 +140,7 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 	// An execution helping with reclaim may itself own delivery material.
 	// Only an independent drain can confirm all copies predating a barrier.
 	var cleanedThrough uint64
+	var pendingDelivery []DeliveryBlock
 	if !foregroundOwned {
 		if err := s.view(workContext(ctx, maintenanceWork), func(q queryer) error {
 			return q.QueryRowContext(ctx, "SELECT coalesce(max(barrier_del_epoch),0) FROM purge_operations WHERE state='cleaning'").Scan(&cleanedThrough)
@@ -147,9 +148,7 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		if cleanedThrough > 0 {
-			if err := s.runRelatedCleanup(); err != nil {
-				return false, err
-			}
+			pendingDelivery = s.runRelatedCleanup()
 		}
 	}
 	budget := resourcebudget.FromContext(ctx, s.budget)
@@ -226,14 +225,20 @@ func (s *Store) Maintain(ctx context.Context) (bool, error) {
 		admittedWork = false
 		s.workAdmission.release(maintenanceWork)
 	}
-	if more, e = s.maintainVectors(ctx); e != nil || more {
+	if more, e = s.maintainVectors(ctx, cleanedThrough != 0); e != nil || more {
 		return more, e
 	}
 	if more, e = s.cleanLexicalWorkspaces(ctx); e != nil || more {
 		return more, e
 	}
-	if more, e = s.finishPurge(ctx, cleanedThrough); e != nil || more {
+	if more, e = s.finishPurge(ctx, cleanedThrough, pendingDelivery); e != nil || more {
 		return more, e
+	}
+	if cleanedThrough != 0 {
+		pending, err := s.HasPendingPurge(ctx)
+		if err != nil || !pending {
+			return !pending, err
+		}
 	}
 	if more, e = s.cleanCopies(ctx, false); e != nil || more {
 		return more, e

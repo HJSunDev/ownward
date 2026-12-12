@@ -17,19 +17,14 @@ import (
 )
 
 func (s *StreamingAssets) buildRetrieval(ctx context.Context, build func(context.Context, io.Writer) error) (*contract.StreamResult, error) {
-	return s.buildVerifiedRetrieval(ctx, true, build)
-}
-
-func (s *StreamingAssets) buildVerifiedRetrieval(ctx context.Context, retryOnDrift bool, build func(context.Context, io.Writer) error) (*contract.StreamResult, error) {
-	maxAttempts := 1
-	if retryOnDrift {
-		maxAttempts = 3
-	}
+	s.deliveryMu.RLock()
+	defer s.deliveryMu.RUnlock()
+	const maxAttempts = 3
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var doc *streamjson.Document
 		var stamp boundedstore.RetrievalStamp
-		collector := boundedstore.NewDeliveryCollector()
+		collector := boundedstore.NewDeliveryCollector(ctx, s.Scratch)
 		snapRootCtx := boundedstore.WithDeliveryCollector(resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.Budget)), collector)
 		err := s.Store.WithSnapshot(snapRootCtx, func(snapCtx context.Context) error {
 			var err error
@@ -40,34 +35,60 @@ func (s *StreamingAssets) buildVerifiedRetrieval(ctx context.Context, retryOnDri
 			doc, err = streamjson.BuildSized(snapCtx, s.Scratch, 192*1024, 256*1024, resourcebudget.FromContext(snapCtx, s.Budget), s.DiskBytes, func(w io.Writer) error { return build(snapCtx, w) })
 			return err
 		})
-		if err != nil {
+		basis, basisErr := collector.Basis(stamp)
+		if err = errors.Join(err, basisErr); err != nil {
+			closeErr := resourcebudget.CloseOwned(basis.Close)
+			if doc != nil {
+				closeErr = errors.Join(closeErr, resourcebudget.CloseOwned(doc.Close))
+			}
+			if closeErr != nil {
+				return nil, errors.Join(err, closeErr)
+			}
+			if errors.Is(err, boundedstore.ErrSnapshotInterrupted) && ctx.Err() == nil && attempt+1 < maxAttempts {
+				lastErr = err
+				continue
+			}
 			return nil, err
 		}
-		basis := collector.Basis(stamp, true)
-		if authErr := s.Store.AuthorizeDeliveryBasis(ctx, basis); authErr != nil {
-			_ = doc.Close()
+		scope, authErr := s.Store.PrepareDelivery(ctx, basis)
+		if authErr != nil {
+			if e := resourcebudget.CloseOwned(func() error { return errors.Join(doc.Close(), basis.Close()) }); e != nil {
+				return nil, errors.Join(authErr, e)
+			}
 			lastErr = authErr
-			if retryOnDrift && attempt+1 < maxAttempts && ctx.Err() == nil {
+			if attempt+1 < maxAttempts && ctx.Err() == nil {
 				continue
 			}
 			return nil, authErr
 		}
-		check := func(delivery context.Context) error {
+		bound := func(delivery context.Context) (context.Context, func()) {
 			checking, cancel := context.WithCancel(context.WithoutCancel(ctx))
-			defer cancel()
 			stop := context.AfterFunc(delivery, cancel)
-			defer stop()
+			return checking, func() { stop(); cancel() }
+		}
+		check := func(delivery context.Context) error {
+			checking, done := bound(delivery)
+			defer done()
 			if err := delivery.Err(); err != nil {
 				return err
 			}
 			return s.Store.AuthorizeDeliveryBasis(checking, basis)
 		}
-		return &contract.StreamResult{
-			Value:         streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))},
-			Check:         check,
-			Close:         doc.Close,
-			DeliveryToken: encodeDeliveryBasisToken(basis),
-		}, nil
+		result := &contract.StreamResult{
+			Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))},
+			Check: check,
+			Close: doc.Close,
+			AcquireDelivery: func(delivery context.Context) (contract.DeliveryLeaseResponse, error) {
+				if err := delivery.Err(); err != nil {
+					return contract.DeliveryLeaseResponse{}, err
+				}
+				access, done := bound(delivery)
+				defer done()
+				return s.Store.AdmitDelivery(access, scope)
+			},
+		}
+		s.trackResult(result, scope)
+		return result, nil
 	}
 	return nil, lastErr
 }

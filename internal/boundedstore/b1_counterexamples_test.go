@@ -921,7 +921,7 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expanded, err := s1.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseReverify, LeaseID: original.LeaseID}, nil)
+	expanded, err := s1.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseReverify, LeaseID: original.LeaseID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -979,7 +979,7 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	renewResp, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseRenew,
 		LeaseID: saved.LeaseID,
-	}, nil)
+	})
 	if err != nil || !renewResp.OK || renewResp.LeaseID != saved.LeaseID || renewResp.GrantedDelEpoch != saved.GrantedDelEpoch {
 		t.Fatalf("renew surviving connector lease failed: %+v %v", renewResp, err)
 	}
@@ -1002,8 +1002,6 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	if _, err := s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseReverify,
 		LeaseID: saved.LeaseID,
-	}, func(string) (DeliveryBasis, error) {
-		return DeliveryBasis{Epochs: map[string]uint64{"asset-target": 0}}, nil
 	}); err == nil {
 		t.Fatal("expected reverify on purged asset-target to fail")
 	}
@@ -1020,7 +1018,7 @@ func TestB1StartupObservationWindowAndFourActionDeliveryLease(t *testing.T) {
 	_, _ = s2.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseRelease,
 		LeaseID: saved.LeaseID,
-	}, nil)
+	})
 	if purgeRec.BarrierDeletionEpoch < 2 {
 		t.Fatalf("expected BarrierDeletionEpoch >= 2, got %d", purgeRec.BarrierDeletionEpoch)
 	}
@@ -1408,7 +1406,7 @@ func TestB1R2UnrelatedReceiptsRestoreInterruptedStageShapeGateMultiPurgeAndLease
 	if ok, sErr := s.TryBeginShutdown(ctx); ok || !errors.Is(sErr, contract.ErrPurgeCleanupDeferred) {
 		t.Fatalf("expected TryBeginShutdown to refuse while recA cleaning, got ok=%v err=%v", ok, sErr)
 	}
-	_, _ = s.HandleDeliveryLease(authCtx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseRelease, LeaseID: leaseA.LeaseID}, nil)
+	_, _ = s.HandleDeliveryLease(authCtx, contract.DeliveryLeaseRequest{Action: contract.DeliveryLeaseRelease, LeaseID: leaseA.LeaseID})
 	drainTest(t, s)
 	if ok, sErr := s.TryBeginShutdown(ctx); !ok || sErr != nil {
 		t.Fatalf("expected TryBeginShutdown to succeed after recA completed, got ok=%v err=%v", ok, sErr)
@@ -1828,7 +1826,7 @@ func TestB1R3BoundedStreamingSpanRedactOwnedRestoreAndPaginatedFinishPurge(t *te
 	_, _ = sPage.HandleDeliveryLease(authPage, contract.DeliveryLeaseRequest{
 		Action:  contract.DeliveryLeaseRelease,
 		LeaseID: leaseBlocked.LeaseID,
-	}, nil)
+	})
 	if err := sPage.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -2617,4 +2615,76 @@ SELECT printf('%s-%08d',?,i),'["system","principal","cancelled-update"]','ready'
 	}); err != nil || remChunks != 0 {
 		t.Fatalf("expected 0 content_chunks remaining for scrubbed in-flight payload, got %d err=%v", remChunks, err)
 	}
+}
+
+func TestLostHeartbeatDoesNotReleaseLiveCopies(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	path := filepath.Join(root, "data.sqlite")
+	opts := Options{Budget: testCompatBudget(t), PauseMaintenance: true}
+	db, err := Open(ctx, path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := db.PublishAccess(ctx, AccessHeader{System: "held", Revision: 1, DeletionEpoch: 1}, 0); e != nil {
+		t.Fatal(e)
+	}
+	for _, id := range []string{"first", "other"} {
+		publishTestAsset(t, db, id, "shared pattern")
+	}
+	grant, err := acquireTestDelivery(ctx, db, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := db.PinDelivery(ctx, grant.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := PinConnectorMaterial(root, grant.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	defer peer.Close()
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.DeliveryEndpointReady()
+	erase := func(id string) string {
+		r, err := db.Purge(ctx, contract.PurgeRequest{Action: "execute", Scope: "asset", Targets: []contract.PurgeTarget{{ID: id, ExpectedRevision: 1}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.OperationID
+	}
+	first, other := erase("first"), erase("other")
+	db.advanceClockForTest(25 * time.Second)
+	check := func(op, want string) {
+		t.Helper()
+		if err := db.DrainMaintenance(ctx); err != nil {
+			t.Fatal(err)
+		}
+		r, e := db.Purge(ctx, contract.PurgeRequest{Action: "status", OperationID: op})
+		if e != nil || r.State != want {
+			t.Fatal(want, r, e)
+		}
+	}
+	check(first, "cleaning")
+	check(other, "completed")
+	if _, err = db.HandleDeliveryLease(ctx, contract.DeliveryLeaseRequest{Action: "renew", LeaseID: grant.LeaseID}); err == nil {
+		t.Fatal("expired identity revived")
+	}
+	if e := local.Close(); e != nil {
+		t.Fatal(e)
+	}
+	check(first, "cleaning")
+	if e := peer.Close(); e != nil {
+		t.Fatal(e)
+	}
+	check(first, "completed")
 }

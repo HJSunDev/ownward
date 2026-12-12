@@ -13,6 +13,8 @@ var ErrSearchSnapshotChanged = errors.New("检索快照或排序模式已变化�
 
 // OrganizationState is the stable product-level view of derived organization.
 // It deliberately exposes neither the derived store nor a kernel implementation.
+const EvidenceSearchTimeout = 8 * time.Second
+
 type OrganizationState struct {
 	ExecutionIdentity string `json:"execution_identity,omitempty"`
 	Relations         string `json:"relations,omitempty"`

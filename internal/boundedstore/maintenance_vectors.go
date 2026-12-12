@@ -53,7 +53,7 @@ func (s *Store) isVectorSpacePackEligible(ctx context.Context, space string) (bo
 	return false, snapSeq, nil
 }
 
-func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
+func (s *Store) maintainVectors(ctx context.Context, delayPack bool) (bool, error) {
 	var kind, id string
 	e := s.view(ctx, func(q queryer) error {
 		return q.QueryRowContext(ctx, "SELECT kind,id FROM derived_reclaim WHERE kind IN ('vector_filter','vector_pack') ORDER BY kind,id LIMIT 1").Scan(&kind, &id)
@@ -96,6 +96,10 @@ func (s *Store) maintainVectors(ctx context.Context) (bool, error) {
 			return e
 		})
 		return true, e
+	}
+	// 弃用过滤块已在上方处理。剩余向量仍可经 delta 查询，重新装块不占用擦除收尾所需的额度。
+	if delayPack {
+		return false, nil
 	}
 	eligible, _, e := s.isVectorSpacePackEligible(ctx, id)
 	if e != nil {
