@@ -112,9 +112,9 @@ func OpenVerifiedManaged(bundle Bundle, startWarm bool) (*Managed, error) {
 		closeErr := m.Close()
 		return nil, errors.Join(err, closeErr)
 	}
-	m.mu.Lock()
+	// 权重已核验。启动协程只读路径，首次推理在 ensureRunning 等待就绪，
+	// 此处无需持启动锁阻塞开库和查询准备。
 	m.bundle.verified = true
-	m.mu.Unlock()
 	return m, nil
 }
 
@@ -255,6 +255,19 @@ func (m *Managed) embedDocuments(ctx context.Context, values []string, backgroun
 		inputs[index] = m.bundle.Manifest.Space.DocumentPrefix + value
 	}
 	return m.embed(ctx, inputs, background)
+}
+
+// EmbedQueries schedules a bounded clause batch within the evidence request's
+// shared deadline. Ordinary single-query search retains its warm latency bound.
+func (m *Managed) EmbedQueries(ctx context.Context, values []string) ([][]float32, error) {
+	if len(values) > 4 {
+		return nil, errors.New("一次取证至多计算四个查询窗")
+	}
+	inputs := make([]string, len(values))
+	for i, v := range values {
+		inputs[i] = m.bundle.Manifest.Space.QueryPrefix + v
+	}
+	return m.embed(ctx, inputs, false)
 }
 
 func (m *Managed) EmbedQuery(ctx context.Context, value string) ([]float32, error) {

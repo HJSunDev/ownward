@@ -257,10 +257,12 @@ func (s *StreamingAssets) Search(ctx context.Context, v contract.SearchInput) ([
 }
 
 func (s *StreamingAssets) SearchEvidence(ctx context.Context, v contract.EvidenceSearchInput) ([]domain.EvidenceReference, error) {
-	out, e := streamValue[struct {
-		Evidence []domain.EvidenceReference `json:"evidence"`
-	}](ctx, s, "ownward_evidence_search", map[string]any{"source_id": v.SourceID, "query": v.Query, "limit": v.Limit})
-	return out.Evidence, e
+	page, e := s.SearchEvidencePage(ctx, v)
+	return page.Evidence, e
+}
+
+func (s *StreamingAssets) SearchEvidencePage(ctx context.Context, v contract.EvidenceSearchInput) (contract.EvidenceSearchPage, error) {
+	return streamValue[contract.EvidenceSearchPage](ctx, s, "ownward_evidence_search", v)
 }
 
 func (s *StreamingAssets) Navigate(ctx context.Context, ids, types []string, depth, limit int) (contract.NavigationResult, error) {

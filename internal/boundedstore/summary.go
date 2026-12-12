@@ -15,38 +15,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/domain"
 )
 
-// EvidenceSummary applies the existing sentence/fragment placement to disk
-// ranges. Candidate sentences are sorted on disk, not retained with the source.
-func (s *Store) EvidenceSummary(ctx context.Context, id, query, summary string, refs []domain.EvidenceReference) (string, error) {
-	return s.EvidenceSummarySource(ctx, id, StringSource(query), summary, refs)
-}
-func (s *Store) EvidenceSummarySource(ctx context.Context, id string, query contract.ContentSource, summary string, refs []domain.EvidenceReference) (string, error) {
-	result := summary
-	if len(refs) == 0 {
-		return result, nil
-	}
-	e := s.WithSnapshot(ctx, func(ctx context.Context) error {
-		m, e := s.ReadAssetMeta(ctx, id, 0)
-		if e != nil {
-			return e
-		}
-		text, e := s.spoolContent(ctx, m)
-		if e != nil {
-			return e
-		}
-		defer text.close()
-		scorer, e := s.SourceScorer(ctx, query, func(visit func(string) error) error {
-			return derived.WalkEvidenceRanges(id, m.Revision, io.NewSectionReader(text.readerAt(), 0, text.size), func(u derived.EvidenceUnit) error { return visit(u.Content) })
-		})
-		if e != nil {
-			return e
-		}
-		result, e = s.evidenceSummaryWithSpooled(ctx, m, text, scorer, summary, refs)
-		return e
-	})
-	return result, e
-}
-
 func (s *Store) evidenceSummaryWithSpooled(ctx context.Context, m contract.AssetMeta, text textFile, scorer TextScorer, summary string, refs []domain.EvidenceReference) (string, error) {
 	id := m.ID
 	result := summary

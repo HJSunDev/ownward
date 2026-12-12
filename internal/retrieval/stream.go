@@ -8,6 +8,12 @@ import (
 	"unicode/utf8"
 )
 
+// WordRune reports whether adjoining runes can form one hashed word.
+func WordRune(r rune) bool { return !isCJK(r) && (unicode.IsLetter(r) || unicode.IsDigit(r)) }
+
+// CJKPair reports whether the tokenizer emits the pair across a source boundary.
+func CJKPair(a, b rune) bool { return isCJK(a) && isCJK(b) }
+
 // VisitTermDigests keeps even a single unbroken word bounded. Corpus postings
 // use the digest; tokenization, case folding and CJK pairs match tokenize.
 func VisitTermDigests(r io.Reader, visit func([32]byte) error) error {

@@ -136,7 +136,7 @@ func (s *StreamingAssets) cleanDeliveryMaterials(all bool) error {
 
 func (s *StreamingAssets) drainMaterials(all bool) ([]boundedstore.DeliveryBlock, error) {
 	var pending []boundedstore.DeliveryBlock
-
+	s.cleanLocators(all)
 	// 只在构造快照结果到登记交接期间串行化。
 	s.deliveryMu.Lock()
 	s.materialMu.Lock()

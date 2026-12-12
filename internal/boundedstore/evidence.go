@@ -354,6 +354,119 @@ func (s *Store) RankEvidenceSource(ctx context.Context, generation, id string, q
 	return refs, e
 }
 
+// unitFieldReader exposes one space-delimited document to the scorer. A single
+// charged decoder services every field, including repeated names and roles.
+type unitFieldReader struct {
+	ctx     context.Context
+	unit    semanticstream.Unit
+	buffer  *bufio.Reader
+	field   int
+	current io.ReadCloser
+}
+
+func (r *unitFieldReader) closeField() error {
+	if r.current == nil {
+		return nil
+	}
+	err := r.current.Close()
+	r.current = nil
+	return err
+}
+func (r *unitFieldReader) Close() error {
+	r.field = 2 + 2*len(r.unit.Mentions)
+	return r.closeField()
+}
+func (r *unitFieldReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return 0, errors.Join(err, r.Close())
+		}
+		if r.current == nil {
+			i := r.field
+			if i >= 2+2*len(r.unit.Mentions) {
+				return 0, io.EOF
+			}
+			var t semanticstream.Text
+			switch {
+			case i == 0:
+				t = r.unit.Statement
+			case i == 1:
+				t = r.unit.Selector.Exact
+			case i%2 == 0:
+				t = r.unit.Mentions[(i-2)/2].Name
+			default:
+				t = r.unit.Mentions[(i-2)/2].Role
+			}
+			var err error
+			r.current, err = t.OpenBuffered(r.ctx, r.buffer)
+			if err != nil {
+				return 0, err
+			}
+			r.field++
+			if i > 0 {
+				p[0] = ' '
+				return 1, nil
+			}
+		}
+		n, err := r.current.Read(p)
+		if err == nil {
+			return n, nil
+		}
+		if err != io.EOF {
+			return n, errors.Join(err, r.Close())
+		}
+		if err = r.closeField(); err != nil || n > 0 {
+			return n, err
+		}
+	}
+}
+
+func (s *Store) unitClueScore(ctx context.Context, p UnitProjection, scorer TextScorer) (float64, error) {
+	const decoderBytes = 4096
+	release, err := resourcebudget.FromContext(ctx, s.budget).Acquire(ctx, decoderBytes, false)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	var score float64
+	err = s.WithUnit(ctx, p, func(unit semanticstream.Unit) error {
+		fields := unitFieldReader{ctx: ctx, unit: unit, buffer: bufio.NewReaderSize(nil, decoderBytes)}
+		var e error
+		score, e = scorer.ScoreReader(&fields)
+		return errors.Join(e, fields.Close())
+	})
+	return score, err
+}
+
+// VisitMatchingUnitSpans yields all known source positions from the active
+// organization. Their coordinates are independent of model input stripes.
+func (s *Store) VisitMatchingUnitSpans(ctx context.Context, gen, id string, query contract.ContentSource, visit func(GraphSpan, float64) error) error {
+	return s.WithSnapshot(ctx, func(ctx context.Context) error {
+		scorer, err := s.SourceScorer(ctx, query, nil)
+		if err != nil {
+			return err
+		}
+		return s.VisitUnits(ctx, gen, id, func(p UnitProjection) error {
+			score, err := s.unitClueScore(ctx, p, scorer)
+			if err != nil || score <= 0 {
+				return err
+			}
+			if err = visit(p.Span, score); err != nil {
+				return err
+			}
+			for _, span := range p.Context {
+				if err = visit(span, score); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}
+
 func (s *Store) rankEvidenceWithSpooled(ctx context.Context, generation string, m contract.AssetMeta, text textFile, scorer TextScorer, walk func(func(derived.EvidenceUnit) error) error, limit int) ([]domain.EvidenceReference, error) {
 	id := m.ID
 	var refs []domain.EvidenceReference
@@ -437,27 +550,9 @@ func (s *Store) rankEvidenceWithSpooled(ctx context.Context, generation string, 
 				}
 			}
 			if !scoredFast {
-				if err := s.WithUnit(ctx, p, func(unit semanticstream.Unit) error {
-					terms := []semanticstream.Text{unit.Statement, unit.Selector.Exact}
-					for _, m := range unit.Mentions {
-						terms = append(terms, m.Name, m.Role)
-					}
-					readers := []io.Reader{}
-					for i, t := range terms {
-						r, e := t.Open(ctx)
-						if e != nil {
-							return e
-						}
-						defer r.Close()
-						if i > 0 {
-							readers = append(readers, strings.NewReader(" "))
-						}
-						readers = append(readers, r)
-					}
-					var sErr error
-					score, sErr = scorer.ScoreReader(io.MultiReader(readers...))
-					return sErr
-				}); err != nil {
+				var err error
+				score, err = s.unitClueScore(ctx, p, scorer)
+				if err != nil {
 					return err
 				}
 			}

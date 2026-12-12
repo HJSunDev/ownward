@@ -32,6 +32,14 @@ func (t Text) Open(ctx context.Context) (io.ReadCloser, error) {
 	}
 	return t.Source.Open(ctx)
 }
+
+// OpenBuffered reuses the caller's decoder buffer for a stored field.
+func (t Text) OpenBuffered(ctx context.Context, b *bufio.Reader) (io.ReadCloser, error) {
+	if ref, ok := t.Source.(streamjson.TextReference); ok {
+		return ref.OpenBuffered(ctx, b)
+	}
+	return t.Open(ctx)
+}
 func (t Text) Empty(ctx context.Context) (bool, error) {
 	r, e := t.Open(ctx)
 	if e != nil {

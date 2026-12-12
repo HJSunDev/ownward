@@ -29,6 +29,7 @@ func marshalDerivedRecordBytes(rec derived.Record) ([]byte, error) {
 
 // StreamingAssets 是新存储格式的资产执行端口；存储格式交付前不切换旧用户资料。
 type StreamingAssets struct {
+	locators         locatorPool
 	Store            *boundedstore.Store
 	Budget           *resourcebudget.Budget
 	Scratch          string
@@ -198,6 +199,11 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 	}
 	// 一次任务先取得完整工作区，内部阶段再使用子预算，避免多个任务各占一部分后互相等待。
 	workspace := int64(4 * resourcebudget.MiB)
+	// 篇内定位不再暂存整篇。512 KiB 定位、两份 448 KiB 结果缓冲和 128 KiB 输入
+	// 可以在 2 MiB 内同时存活，避免多个等候者耗尽普通配额并驱逐正在复用的向量。
+	if request.Operation == "ownward_evidence_search" {
+		workspace = 2 * resourcebudget.MiB
+	}
 	var done func()
 	if isOrganizationWorker(ctx) && (request.Operation == "ownward_semantic_work" || request.Operation == "ownward_semantic_submit") {
 		// Vector search reserves 2 MiB while the request and source fields are live.
@@ -207,7 +213,7 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 		if ready, ok := s.Budget.TryAcquire(workspace); ok {
 			done = ready
 		} else {
-
+			s.dropIdleLocator()
 			done, err = s.Budget.Acquire(ctx, workspace, false)
 		}
 	}

@@ -7,7 +7,6 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
-	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
@@ -91,42 +90,7 @@ func (s *StreamingAssets) buildRetrieval(ctx context.Context, build func(context
 
 func (s *StreamingAssets) evidenceTool(ctx context.Context, operation string, args streamjson.Node) (*contract.StreamResult, error) {
 	if operation == "ownward_evidence_search" {
-		query, e := queryField(ctx, args)
-		if e != nil {
-			return nil, e
-		}
-		id, e := fieldString(args, "source_id", 256)
-		if e != nil {
-			return nil, e
-		}
-		limit, e := integerField(args, "limit")
-		if e != nil {
-			return nil, e
-		}
-		if limit == 0 {
-			limit = 3
-		}
-		if limit < 1 || limit > 8 {
-			return nil, errors.New("证据数量必须介于一和八之间")
-		}
-		return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
-			stamp, e := s.Store.RetrievalStamp(ctx)
-			if e != nil {
-				return e
-			}
-			if id != "" {
-				if _, mErr := s.Store.ReadAssetMeta(ctx, id, 0); mErr != nil && !errors.Is(mErr, boundedstore.ErrNotFound) {
-					return mErr
-				}
-			}
-			refs, e := s.Store.RankEvidenceSource(ctx, stamp.Generation, id, query, limit)
-			if e != nil {
-				return e
-			}
-			return writeJSON(w, struct {
-				Evidence []domain.EvidenceReference `json:"evidence"`
-			}{refs})
-		})
+		return s.searchEvidencePage(ctx, args)
 	}
 	return s.readEvidencePage(ctx, args)
 }
