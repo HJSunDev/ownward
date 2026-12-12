@@ -590,12 +590,12 @@ func writePreservedSelectorSourcesStreamJSON(
 // ExtractMinimalSelector extracts a minimal unambiguous {exact, prefix, suffix}
 // selector for [startRune, endRune) from src using bounded buffered files and
 // exponential UTF-8 window expansion without any exact-length or context-length cap.
-func ExtractMinimalSelector(ctx context.Context, src contract.ContentSource, startRune, endRune int64) (domain.TextSelector, error) {
+func ExtractMinimalSelector(ctx context.Context, src contract.ContentSource, startRune, endRune int64) (result domain.TextSelector, failure error) {
 	bodyFile, bodyLen, err := copySourceToBufferedFile(ctx, "", resourcebudget.FromContext(ctx, nil), src, ChunkBytes)
 	if err != nil {
 		return domain.TextSelector{}, err
 	}
-	defer bodyFile.Close()
+	defer resourcebudget.CloseInto(&failure, bodyFile.Close)
 	exactStartByte, exactEndByte, err := locateRuneSpanBytes(ctx, bodyFile, bodyLen, startRune, endRune)
 	if err != nil {
 		return domain.TextSelector{}, err
@@ -747,20 +747,17 @@ func copySourceToBufferedFile(ctx context.Context, scratchDir string, budget *re
 	}
 	copyBuf, rel, err := acquireWorkBuffer(ctx, ChunkBytes)
 	if err != nil {
-		_ = f.Close()
-		return nil, 0, err
+		return nil, 0, errors.Join(err, resourcebudget.CloseOwned(f.Close))
 	}
 	defer rel()
 	r, err := src.Open(ctx)
 	if err != nil {
-		_ = f.Close()
-		return nil, 0, err
+		return nil, 0, errors.Join(err, resourcebudget.CloseOwned(f.Close))
 	}
 	n, err := io.CopyBuffer(f, r, copyBuf)
 	_ = r.Close()
 	if err != nil {
-		_ = f.Close()
-		return nil, 0, err
+		return nil, 0, errors.Join(err, resourcebudget.CloseOwned(f.Close))
 	}
 	return f, n, nil
 }
@@ -804,22 +801,22 @@ func matchSourcesOnBufferedBodyOpts(
 	bodyLen int64,
 	prefSrc, exactSrc, suffSrc contract.ContentSource,
 	needRunes bool,
-) (patternMatch, error) {
+) (result patternMatch, failure error) {
 	prefFile, prefLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, prefSrc, 8192)
 	if err != nil {
 		return patternMatch{}, err
 	}
-	defer prefFile.Close()
+	defer resourcebudget.CloseInto(&failure, prefFile.Close)
 	exactFile, exactLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, exactSrc, 8192)
 	if err != nil {
 		return patternMatch{}, err
 	}
-	defer exactFile.Close()
+	defer resourcebudget.CloseInto(&failure, exactFile.Close)
 	suffFile, suffLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, suffSrc, 8192)
 	if err != nil {
 		return patternMatch{}, err
 	}
-	defer suffFile.Close()
+	defer resourcebudget.CloseInto(&failure, suffFile.Close)
 	return matchBufferedFilePatternOpts(
 		ctx,
 		bodyFile,
@@ -840,12 +837,12 @@ func streamMatchSources(
 	budget *resourcebudget.Budget,
 	haystackSrc contract.ContentSource,
 	prefSrc, exactSrc, suffSrc contract.ContentSource,
-) (patternMatch, error) {
+) (result patternMatch, failure error) {
 	bodyFile, bodyLen, err := copySourceToBufferedFile(ctx, scratchDir, budget, haystackSrc, ChunkBytes)
 	if err != nil {
 		return patternMatch{}, err
 	}
-	defer bodyFile.Close()
+	defer resourcebudget.CloseInto(&failure, bodyFile.Close)
 	return matchSourcesOnBufferedBody(ctx, scratchDir, budget, bodyFile, bodyLen, prefSrc, exactSrc, suffSrc)
 }
 
@@ -893,7 +890,16 @@ func RewriteDetailsStreamForSplices(
 	oldDetails io.Reader,
 	splices []byteSplice,
 	dropOnOverlap bool,
-) (*streamjson.Document, *ExplicitLinkStream, error) {
+) (doc *streamjson.Document, links *ExplicitLinkStream, failure error) {
+	defer func() {
+		if failure != nil {
+			if doc != nil {
+				resourcebudget.CloseInto(&failure, doc.Close)
+			}
+			resourcebudget.CloseInto(&failure, links.Close)
+			doc, links = nil, nil
+		}
+	}()
 	if scratchDir == "" {
 		scratchDir = os.TempDir()
 	}
@@ -908,7 +914,7 @@ func RewriteDetailsStreamForSplices(
 	if err != nil {
 		return nil, nil, err
 	}
-	defer oldDoc.Close()
+	defer resourcebudget.CloseInto(&failure, oldDoc.Close)
 
 	root := oldDoc.Root()
 	var contextsNode, relationsNode, sourceNode streamjson.Node
@@ -934,12 +940,20 @@ func RewriteDetailsStreamForSplices(
 	}
 	var oldBodyFile, newBodyFile *resourcebudget.File
 	var oldBodyLen, newBodyLen int64
+	oldPatch, oldBorrowed := oldContent.(patchFile)
+	newPatch, newBorrowed := newContent.(patchFile)
+	if oldBorrowed {
+		oldBodyFile, oldBodyLen = oldPatch.f, oldPatch.size
+	}
+	if newBorrowed {
+		newBodyFile, newBodyLen = newPatch.f, newPatch.size
+	}
 	defer func() {
-		if oldBodyFile != nil {
-			_ = oldBodyFile.Close()
+		if oldBodyFile != nil && !oldBorrowed {
+			resourcebudget.CloseInto(&failure, oldBodyFile.Close)
 		}
-		if newBodyFile != nil {
-			_ = newBodyFile.Close()
+		if newBodyFile != nil && !newBorrowed {
+			resourcebudget.CloseInto(&failure, newBodyFile.Close)
 		}
 	}()
 	ensureOldBody := func() error {
@@ -1178,16 +1192,10 @@ func RewriteDetailsStreamForSplices(
 		_, err := io.WriteString(w, "}")
 		return err
 	})
-	if err != nil {
-		_ = linkStream.Close()
-		return nil, nil, err
+	if err == nil {
+		err = linkStream.Reset()
 	}
-	if err := linkStream.Reset(); err != nil {
-		_ = newDoc.Close()
-		_ = linkStream.Close()
-		return nil, nil, err
-	}
-	return newDoc, linkStream, nil
+	return newDoc, linkStream, err
 }
 
 func resolveSpanRedactSplices(ctx context.Context, src contract.ContentSource, spans []contract.PurgeSpan) ([]byteSplice, error) {
@@ -1594,7 +1602,7 @@ func cascadeCurrentQualifiers(ctx context.Context, tx *sql.Tx, source, oldPayloa
 		return e
 	}
 	if _, e := tx.ExecContext(ctx, `UPDATE organization_execution
- SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0
+ SET request_id='',token='',expires=0,attempts=0,max_attempts=0,tokens_used=0,max_tokens=0,uncertain_state=0,last_block_reason='',covered_end_rune=0
  WHERE asset IN (`+distinctTargetsSQL+`)`, args...); e != nil {
 		return e
 	}

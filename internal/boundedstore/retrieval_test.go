@@ -302,3 +302,11 @@ func TestPersistentNavigationAndDependencyValidity(t *testing.T) {
 		t.Fatal("stale navigation continuation accepted")
 	}
 }
+
+func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
+	link, err := normalizeExplicitLink(link)
+	if err != nil {
+		return err
+	}
+	return s.stageLinkBatch(ctx, payload, []ExplicitLink{link})
+}

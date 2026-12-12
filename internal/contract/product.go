@@ -52,7 +52,15 @@ type CreateInput struct {
 	Source    domain.Source
 }
 
+type TextPatch struct {
+	Selector    *domain.TextSelector `json:"selector,omitempty"`
+	StartRune   *int64               `json:"start_rune,omitempty"`
+	EndRune     *int64               `json:"end_rune,omitempty"`
+	Replacement string               `json:"replacement"`
+}
+
 type UpdateInput struct {
+	Patches           []TextPatch
 	ClientOperationID string
 
 	ID               string

@@ -54,7 +54,8 @@ type EvidenceSearchInput = contract.EvidenceSearchInput
 type EvidenceSearchOutput = contract.EvidenceSearchPage
 
 type UpdateInput struct {
-	ClientOperationID string `json:"client_operation_id,omitempty" jsonschema:"可选显式跨进程写幂等标识；重发同一标识与相同参数将精确重放原回执，同键异参将被拒绝"`
+	Patches           []contract.TextPatch `json:"patches,omitempty" jsonschema:"按唯一原文或字符区间替换 1 至 16 处；与 content 互斥"`
+	ClientOperationID string               `json:"client_operation_id,omitempty" jsonschema:"可选显式跨进程写幂等标识；重发同一标识与相同参数将精确重放原回执，同键异参将被拒绝"`
 
 	Relations        *[]domain.ExplicitRelation `json:"explicit_relations,omitempty" jsonschema:"完整明确关系列表；同资料附加说明以 qualifies 指向自身并提供 selector。"`
 	ID               string                     `json:"id" jsonschema:"稳定的信息标识"`

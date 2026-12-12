@@ -94,6 +94,9 @@ func (s *StreamingAssets) CreateBatch(ctx context.Context, v []contract.CreateIn
 
 func (s *StreamingAssets) Update(ctx context.Context, v contract.UpdateInput) (contract.MutationResult, error) {
 	input := map[string]any{"id": v.ID, "expected_revision": v.ExpectedRevision}
+	if v.Patches != nil {
+		input["patches"] = v.Patches
+	}
 	if strings.TrimSpace(v.ClientOperationID) != "" {
 		input["client_operation_id"] = strings.TrimSpace(v.ClientOperationID)
 	}

@@ -20,233 +20,222 @@ func writeJSON(w io.Writer, value any) error {
 	_, err = w.Write(b)
 	return err
 }
-func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamjson.Node, id string, content contract.ContentSource, selfAlias bool) (*streamjson.Document, *streamjson.Document, error) {
+func (s *StreamingAssets) details(ctx context.Context, fields map[string]streamjson.Node, id string, content contract.ContentSource, selfAlias bool, links *boundedstore.ExplicitLinkStream) (*streamjson.Document, error) {
 	set, err := s.Store.NewWorkSet(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer set.Close()
-	var details *streamjson.Document
-	links, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(linkOut io.Writer) error {
-		if _, err := io.WriteString(linkOut, "["); err != nil {
+	return streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
+		if _, err := io.WriteString(w, "{"); err != nil {
 			return err
 		}
-		linkFirst := true
-		var e error
-		details, e = streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
-			if _, err := io.WriteString(w, "{"); err != nil {
-				return err
+		first := true
+		if contexts, ok := fields["contexts"]; ok && contexts.Kind != 'n' {
+			if contexts.Kind != '[' {
+				return errors.New("场景必须为数组")
 			}
-			first := true
-			if contexts, ok := fields["contexts"]; ok && contexts.Kind != 'n' {
-				if contexts.Kind != '[' {
-					return errors.New("场景必须为数组")
+			if contexts.Count > 0 {
+				if _, err := io.WriteString(w, `"contexts":[`); err != nil {
+					return err
 				}
-				if contexts.Count > 0 {
-					if _, err := io.WriteString(w, `"contexts":[`); err != nil {
+				first = false
+				itemFirst := true
+				cursor := contexts.Children()
+				for {
+					item, err := cursor.Next()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
 						return err
 					}
-					first = false
-					itemFirst := true
-					cursor := contexts.Children()
-					for {
-						item, err := cursor.Next()
-						if err == io.EOF {
-							break
-						}
-						if err != nil {
-							return err
-						}
-						key, ok, err := item.Field("key")
-						if err != nil || !ok {
-							return errors.New("场景缺少键")
-						}
-						value, ok, err := item.Field("value")
-						if err != nil || !ok {
-							return errors.New("场景缺少值")
-						}
-						k, err := key.Trimmed(ctx)
-						if err != nil {
-							return err
-						}
-						v, err := value.Trimmed(ctx)
-						if err != nil {
-							return err
-						}
-						if k.Length == 0 || v.Length == 0 {
-							return errors.New("场景键和值均不能为空")
-						}
-						hash, err := streamjson.FoldedPairDigest(ctx, k, v)
-						if err != nil {
-							return err
-						}
-						add, err := set.Add(ctx, hash)
-						if err != nil {
-							return err
-						}
-						if !add {
-							continue
-						}
-						if !itemFirst {
-							if _, err = io.WriteString(w, ","); err != nil {
-								return err
-							}
-						}
-						itemFirst = false
-						if _, err = io.WriteString(w, `{"key":`); err != nil {
-							return err
-						}
-						if err = k.WriteJSON(ctx, w); err != nil {
-							return err
-						}
-						if _, err = io.WriteString(w, `,"value":`); err != nil {
-							return err
-						}
-						if err = v.WriteJSON(ctx, w); err != nil {
-							return err
-						}
-						if _, err = io.WriteString(w, "}"); err != nil {
+					key, ok, err := item.Field("key")
+					if err != nil || !ok {
+						return errors.New("场景缺少键")
+					}
+					value, ok, err := item.Field("value")
+					if err != nil || !ok {
+						return errors.New("场景缺少值")
+					}
+					k, err := key.Trimmed(ctx)
+					if err != nil {
+						return err
+					}
+					v, err := value.Trimmed(ctx)
+					if err != nil {
+						return err
+					}
+					if k.Length == 0 || v.Length == 0 {
+						return errors.New("场景键和值均不能为空")
+					}
+					hash, err := streamjson.FoldedPairDigest(ctx, k, v)
+					if err != nil {
+						return err
+					}
+					add, err := set.Add(ctx, hash)
+					if err != nil {
+						return err
+					}
+					if !add {
+						continue
+					}
+					if !itemFirst {
+						if _, err = io.WriteString(w, ","); err != nil {
 							return err
 						}
 					}
-					if _, err := io.WriteString(w, "]"); err != nil {
+					itemFirst = false
+					if _, err = io.WriteString(w, `{"key":`); err != nil {
+						return err
+					}
+					if err = k.WriteJSON(ctx, w); err != nil {
+						return err
+					}
+					if _, err = io.WriteString(w, `,"value":`); err != nil {
+						return err
+					}
+					if err = v.WriteJSON(ctx, w); err != nil {
+						return err
+					}
+					if _, err = io.WriteString(w, "}"); err != nil {
 						return err
 					}
 				}
-			}
-			if relations, ok := fields["explicit_relations"]; ok && relations.Kind != 'n' {
-				if relations.Kind != '[' {
-					return errors.New("明确关系必须为数组")
-				}
-				if relations.Count > 0 {
-					if !first {
-						if _, err := io.WriteString(w, ","); err != nil {
-							return err
-						}
-					}
-					first = false
-					if _, err := io.WriteString(w, `"explicit_relations":[`); err != nil {
-						return err
-					}
-					cursor := relations.Children()
-					ordinal := int64(0)
-					for {
-						item, err := cursor.Next()
-						if err == io.EOF {
-							break
-						}
-						if err != nil {
-							return err
-						}
-						link, selector, err := boundedstore.ParseExplicitLink(ctx, item, id, selfAlias, ordinal)
-						if err != nil {
-							return err
-						}
-						selected := selector.Kind != 0
-						if selected {
-							if !link.Qualifies {
-								return errors.New("原文定位仅用于明确说明")
-							}
-							exact, _, err := selector.Field("exact")
-							if err != nil {
-								return err
-							}
-							var prefix, suffix contract.ContentSource = boundedstore.StringSource(""), boundedstore.StringSource("")
-							if p, ok, e := selector.Field("prefix"); e != nil {
-								return e
-							} else if ok {
-								prefix = p
-							}
-							if p, ok, e := selector.Field("suffix"); e != nil {
-								return e
-							} else if ok {
-								suffix = p
-							}
-							link.StartRune, link.EndRune, err = streamjson.ResolveSelector(ctx, s.Scratch, content, prefix, exact, suffix)
-							if err != nil {
-								return err
-							}
-						}
-						if ordinal > 0 {
-							if _, err = io.WriteString(w, ","); err != nil {
-								return err
-							}
-						}
-						if _, err = io.WriteString(w, `{"type":`); err != nil {
-							return err
-						}
-						if err = writeJSON(w, link.Type); err != nil {
-							return err
-						}
-						if _, err = io.WriteString(w, `,"target_id":`); err != nil {
-							return err
-						}
-						if err = writeJSON(w, link.Target); err != nil {
-							return err
-						}
-						if selected {
-							if _, err = io.WriteString(w, `,"selector":`); err != nil {
-								return err
-							}
-							if err = writeStringFields(ctx, w, selector, "exact", "prefix", "suffix"); err != nil {
-								return err
-							}
-						}
-						if _, err = io.WriteString(w, "}"); err != nil {
-							return err
-						}
-						if !linkFirst {
-							if _, err = io.WriteString(linkOut, ","); err != nil {
-								return err
-							}
-						}
-						linkFirst = false
-						if err = writeJSON(linkOut, link); err != nil {
-							return err
-						}
-						ordinal++
-					}
-					if _, err := io.WriteString(w, "]"); err != nil {
-						return err
-					}
-				}
-			}
-			if !first {
-				if _, err := io.WriteString(w, ","); err != nil {
+				if _, err := io.WriteString(w, "]"); err != nil {
 					return err
 				}
 			}
-			if _, err := io.WriteString(w, `"source":`); err != nil {
-				return err
-			}
-			if source, ok := fields["source"]; ok && source.Kind != 'n' {
-				if source.Kind != '{' {
-					return errors.New("来源必须为对象")
-				}
-				if err := writeStringFields(ctx, w, source, "actor", "ref"); err != nil {
-					return err
-				}
-			} else {
-				if _, err := io.WriteString(w, "{}"); err != nil {
-					return err
-				}
-			}
-			_, err := io.WriteString(w, "}")
-			return err
-		})
-		if e != nil {
-			return e
 		}
-		_, e = io.WriteString(linkOut, "]")
-		return e
+		if relations, ok := fields["explicit_relations"]; links.Count() > 0 && ok {
+			if relations.Count > 0 {
+				if !first {
+					if _, err := io.WriteString(w, ","); err != nil {
+						return err
+					}
+				}
+				first = false
+				if _, err := io.WriteString(w, `"explicit_relations":`); err != nil {
+					return err
+				}
+				if err := relations.Copy(w); err != nil {
+					return err
+				}
+			}
+		} else if ok && relations.Kind != 'n' {
+			if relations.Kind != '[' {
+				return errors.New("明确关系必须为数组")
+			}
+			if relations.Count > 0 {
+				if !first {
+					if _, err := io.WriteString(w, ","); err != nil {
+						return err
+					}
+				}
+				first = false
+				if _, err := io.WriteString(w, `"explicit_relations":[`); err != nil {
+					return err
+				}
+				cursor := relations.Children()
+				ordinal := int64(0)
+				for {
+					item, err := cursor.Next()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						return err
+					}
+					link, selector, err := boundedstore.ParseExplicitLink(ctx, item, id, selfAlias, ordinal)
+					if err != nil {
+						return err
+					}
+					selected := selector.Kind != 0
+					if selected {
+						if !link.Qualifies {
+							return errors.New("原文定位仅用于明确说明")
+						}
+						exact, _, err := selector.Field("exact")
+						if err != nil {
+							return err
+						}
+						var prefix, suffix contract.ContentSource = boundedstore.StringSource(""), boundedstore.StringSource("")
+						if p, ok, e := selector.Field("prefix"); e != nil {
+							return e
+						} else if ok {
+							prefix = p
+						}
+						if p, ok, e := selector.Field("suffix"); e != nil {
+							return e
+						} else if ok {
+							suffix = p
+						}
+						link.StartRune, link.EndRune, err = streamjson.ResolveSelector(ctx, s.Scratch, content, prefix, exact, suffix)
+						if err != nil {
+							return err
+						}
+					}
+					if ordinal > 0 {
+						if _, err = io.WriteString(w, ","); err != nil {
+							return err
+						}
+					}
+					if _, err = io.WriteString(w, `{"type":`); err != nil {
+						return err
+					}
+					if err = writeJSON(w, link.Type); err != nil {
+						return err
+					}
+					if _, err = io.WriteString(w, `,"target_id":`); err != nil {
+						return err
+					}
+					if err = writeJSON(w, link.Target); err != nil {
+						return err
+					}
+					if selected {
+						if _, err = io.WriteString(w, `,"selector":`); err != nil {
+							return err
+						}
+						if err = writeStringFields(ctx, w, selector, "exact", "prefix", "suffix"); err != nil {
+							return err
+						}
+					}
+					if _, err = io.WriteString(w, "}"); err != nil {
+						return err
+					}
+					if err = links.Append(ctx, link); err != nil {
+						return err
+					}
+					ordinal++
+				}
+				if _, err := io.WriteString(w, "]"); err != nil {
+					return err
+				}
+			}
+		}
+		if !first {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(w, `"source":`); err != nil {
+			return err
+		}
+		if source, ok := fields["source"]; ok && source.Kind != 'n' {
+			if source.Kind != '{' {
+				return errors.New("来源必须为对象")
+			}
+			if err := writeStringFields(ctx, w, source, "actor", "ref"); err != nil {
+				return err
+			}
+		} else {
+			if _, err := io.WriteString(w, "{}"); err != nil {
+				return err
+			}
+		}
+		_, err := io.WriteString(w, "}")
+		return err
 	})
-	if err != nil {
-		if details != nil {
-			details.Close()
-		}
-		return nil, nil, err
-	}
-	return details, links, nil
 }
 
 // 保持权威结构的字段顺序和 omitempty 规则，依据身份不因传输实现改变。

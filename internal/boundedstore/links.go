@@ -277,12 +277,7 @@ func (s *ExplicitLinkStream) Close() error {
 	return nil
 }
 
-func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
-	var err error
-	link, err = normalizeExplicitLink(link)
-	if err != nil {
-		return err
-	}
+func (s *Store) stageLinkBatch(ctx context.Context, payload Staged, items []ExplicitLink) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
 		var state, owner string
 		if err := tx.QueryRowContext(ctx, "SELECT state,operation FROM payloads WHERE id=?", payload.ID).Scan(&state, &owner); err != nil {
@@ -291,9 +286,17 @@ func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink
 		if state != "ready" || owner != payload.Operation {
 			return errors.New("关系暂存已经失效")
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)",
-			payload.ID, link.Ordinal, link.Target, link.Type, link.Qualifies, link.StartRune, link.EndRune)
-		return err
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)")
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, link := range items {
+			if _, err := stmt.ExecContext(ctx, payload.ID, link.Ordinal, link.Target, link.Type, link.Qualifies, link.StartRune, link.EndRune); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -305,42 +308,16 @@ func (s *Store) StageLinksStream(ctx context.Context, payload Staged, stream *Ex
 		return err
 	}
 	batch := make([]ExplicitLink, 0, explicitLinkStageBatchSize)
-	flushBatch := func(items []ExplicitLink) error {
-		return s.write(ctx, func(tx *sql.Tx) error {
-			var state, owner string
-			if err := tx.QueryRowContext(ctx, "SELECT state,operation FROM payloads WHERE id=?", payload.ID).Scan(&state, &owner); err != nil {
-				return err
-			}
-			if state != "ready" || owner != payload.Operation {
-				return errors.New("关系暂存已经失效")
-			}
-			stmt, err := tx.PrepareContext(ctx, "INSERT INTO explicit_links(payload,ordinal,target,rel_type,qualifies,start_rune,end_rune) VALUES(?,?,?,?,?,?,?)")
-			if err != nil {
-				return err
-			}
-			defer stmt.Close()
-			for _, link := range items {
-				if _, err := stmt.ExecContext(ctx, payload.ID, link.Ordinal, link.Target, link.Type, link.Qualifies, link.StartRune, link.EndRune); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
 	for {
 		link, ok, err := stream.Next(ctx)
 		if err != nil {
 			return err
 		}
 		if ok {
-			link, err = normalizeExplicitLink(link)
-			if err != nil {
-				return err
-			}
 			batch = append(batch, link)
 		}
 		if len(batch) >= explicitLinkStageBatchSize || (!ok && len(batch) > 0) {
-			if err := flushBatch(batch); err != nil {
+			if err := s.stageLinkBatch(ctx, payload, batch); err != nil {
 				return err
 			}
 			batch = batch[:0]

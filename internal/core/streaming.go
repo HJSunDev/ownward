@@ -454,15 +454,12 @@ func (p currentPart) Open(ctx context.Context) (io.ReadCloser, error) {
 	return p.store.OpenContent(ctx, p.id, p.revision)
 }
 
-func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIdentity, input streamjson.Node, update bool) (boundedstore.AssetWrite, error) {
-	var out boundedstore.AssetWrite
-	// Historical organization_mode is compatibly ignored; foreground writes
-	// always commit deterministically and defer model/vector work off the hot path.
-	if modeNode, ok, e := input.Field("organization_mode"); e != nil {
-		return out, e
-	} else if ok && modeNode.Kind != 'n' && modeNode.Kind != '"' {
-		return out, errors.New("organization_mode 必须为字符串")
-	}
+func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIdentity, input streamjson.Node, update bool) (out boundedstore.AssetWrite, failure error) {
+	defer func() {
+		if failure != nil && out.Payload.ID != "" {
+			failure = errors.Join(failure, s.Store.Abandon(context.WithoutCancel(ctx), out.Payload))
+		}
+	}()
 	out.DeferOrganization = true
 	now := time.Now().UTC()
 	id, err := newID(now)
@@ -512,25 +509,15 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 		if err != nil {
 			return out, err
 		}
-		defer old.Close()
+		defer resourcebudget.CloseInto(&failure, old.Close)
 
 	}
 	changed := false
-	if kind, ok, e := input.Field("kind"); e != nil {
-		return out, e
-	} else if ok && kind.Kind != 'n' {
-		value, e := kind.String(128)
-		if e != nil {
-			return out, e
-		}
-		if value != "" || update {
-			out.Meta.Kind, e = domain.ParseKind(value)
-			if e != nil {
-				return out, e
-			}
-		}
-		changed = true
+	patches, hasPatches, err := input.Field("patches")
+	if err != nil {
+		return out, err
 	}
+	var patched *boundedstore.PatchedText
 	var content contract.ContentSource
 	if n, ok, e := input.Field("content"); e != nil {
 		return out, e
@@ -538,8 +525,21 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 		if n.Kind != '"' {
 			return out, errors.New("正文必须为字符串")
 		}
+		if hasPatches {
+			return out, errors.New("content 与 patches 互斥")
+		}
 		content = n
 		changed = true
+	} else if hasPatches {
+		if !update {
+			return out, errors.New("只有更新可使用 patches")
+		}
+		patched, err = boundedstore.PreparePatches(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, s.Store.RetainedContent(id, out.ExpectedRevision), patches)
+		if err != nil {
+			return out, err
+		}
+		defer resourcebudget.CloseInto(&failure, patched.Close)
+		content, changed, out.Submitted = patched, true, patched.Ranges
 	} else if update {
 		content = s.Store.RetainedContent(id, out.ExpectedRevision)
 	} else {
@@ -563,12 +563,39 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	if update && !changed {
 		return out, errors.New("更新内容不能为空")
 	}
-	details, links, err := s.details(ctx, fields, id, content, !update)
+	var links *boundedstore.ExplicitLinkStream
+	defer func() { resourcebudget.CloseInto(&failure, links.Close) }()
+	if patched != nil {
+		replacementList, replaced, e := input.Field("explicit_relations")
+		if e != nil {
+			return out, e
+		}
+		if (!replaced || replacementList.Kind == 'n') && fields["explicit_relations"].Count > 0 {
+			rewritten, records, e := patched.RewriteRelations(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), id, old.Root().Raw())
+			if e != nil {
+				return out, e
+			}
+			defer resourcebudget.CloseInto(&failure, rewritten.Close)
+			links = records
+
+			relations, _, e := rewritten.Root().Field("explicit_relations")
+			if e != nil {
+				return out, e
+			}
+			fields["explicit_relations"] = relations
+		}
+	}
+	if links == nil && fields["explicit_relations"].Count > 0 {
+		links, err = boundedstore.NewExplicitLinkStream(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget))
+		if err != nil {
+			return out, err
+		}
+	}
+	details, err := s.details(ctx, fields, id, content, !update, links)
 	if err != nil {
 		return out, err
 	}
-	defer details.Close()
-	defer links.Close()
+	defer resourcebudget.CloseInto(&failure, details.Close)
 	key, err := boundedstore.OperationKey(op)
 	if err != nil {
 		return out, err
@@ -577,30 +604,9 @@ func (s *StreamingAssets) prepare(ctx context.Context, op contract.OperationIden
 	if err != nil {
 		return out, err
 	}
-	complete := false
-	defer func() {
-		if !complete {
-			_ = s.Store.Abandon(context.WithoutCancel(ctx), out.Payload)
-		}
-	}()
-	cursor := links.Root().Children()
-	for {
-		node, e := cursor.Next()
-		if e == io.EOF {
-			break
-		}
-		if e != nil {
-			return out, e
-		}
-		var link boundedstore.ExplicitLink
-		if e = node.DecodeSmall(&link, 4096); e != nil {
-			return out, e
-		}
-		if e = s.Store.StageLink(ctx, out.Payload, link); e != nil {
-			return out, e
-		}
+	if err := s.Store.StageLinksStream(ctx, out.Payload, links); err != nil {
+		return out, err
 	}
-	complete = true
 	return out, nil
 }
 
