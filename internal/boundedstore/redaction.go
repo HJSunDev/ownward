@@ -39,12 +39,14 @@ type redactPlan struct {
 	needles           []redactNeedle
 }
 
-func (p *redactPlan) close() {
+func (p *redactPlan) close() error {
+	var err error
 	for _, v := range []*redactVersion{p.current, p.original} {
 		if v != nil && v.file != nil {
-			_ = v.file.Close()
+			err = errors.Join(err, v.file.Close())
 		}
 	}
+	return err
 }
 func affectedVersions(mask int) []string {
 	var names []string
@@ -105,7 +107,7 @@ func (s *Store) planRedaction(ctx context.Context, t contract.PurgeTarget) (p *r
 	plan := &redactPlan{target: t, staged: ps}
 	defer func() {
 		if err != nil {
-			plan.close()
+			resourcebudget.CloseInto(&err, plan.close)
 		}
 	}()
 	load := func(original bool) (*redactVersion, error) {
@@ -284,7 +286,7 @@ func resolveCounterpart(ctx context.Context, v *redactVersion, n redactNeedle, s
 	return nil
 }
 
-func (s *Store) stageRedaction(ctx context.Context, key string, p *redactPlan, original bool, needles []redactNeedle) error {
+func (s *Store) stageRedaction(ctx context.Context, key string, p *redactPlan, original bool, needles []redactNeedle) (failure error) {
 	v := p.current
 	if original {
 		v = p.original
@@ -305,7 +307,7 @@ func (s *Store) stageRedaction(ctx context.Context, key string, p *redactPlan, o
 	if err != nil {
 		return err
 	}
-	defer body.Close()
+	defer resourcebudget.CloseInto(&failure, body.Close)
 	newVersion := &redactVersion{file: body, size: size}
 	// Only edits create new matches. Confine each scan to the bytes whose
 	// provenance can intersect an insertion or straddle a deletion junction.
@@ -345,8 +347,9 @@ func (s *Store) stageRedaction(ctx context.Context, key string, p *redactPlan, o
 	if err != nil {
 		return err
 	}
-	defer doc.Close()
-	defer links.Close()
+	defer func() {
+		failure = errors.Join(failure, resourcebudget.CloseOwned(func() error { return errors.Join(doc.Close(), links.Close()) }))
+	}()
 	staged, err := s.stageForAsset(ctx, key, p.target.ID, p.staged.oldSourceEpoch, newVersion, streamjson.RawSource{Node: doc.Root()}, true)
 	if err != nil {
 		return err
@@ -366,13 +369,17 @@ func (s *Store) stageRedaction(ctx context.Context, key string, p *redactPlan, o
 	return nil
 }
 
-func (s *Store) prepareRedactions(ctx context.Context, key string, targets []contract.PurgeTarget, staged map[string]*preStagedRedact) error {
+func (s *Store) prepareRedactions(ctx context.Context, key string, targets []contract.PurgeTarget, staged map[string]*preStagedRedact) (failure error) {
 	plans := make([]*redactPlan, 0, len(targets))
 	var needles []redactNeedle
 	defer func() {
-		for _, p := range plans {
-			p.close()
-		}
+		failure = errors.Join(failure, resourcebudget.CloseOwned(func() error {
+			var err error
+			for _, p := range plans {
+				err = errors.Join(err, p.close())
+			}
+			return err
+		}))
 	}()
 	for i, t := range targets {
 		p, err := s.planRedaction(ctx, t)

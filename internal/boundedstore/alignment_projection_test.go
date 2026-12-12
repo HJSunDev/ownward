@@ -17,8 +17,34 @@ import (
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
+	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
+
+func TestLinkStreamFirstCloseFailurePreserved(t *testing.T) {
+	ctx := context.Background()
+	budget := testCompatBudget(t)
+	links, err := NewExplicitLinkStream(ctx, t.TempDir(), budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 512; i++ {
+		if err := links.Append(ctx, ExplicitLink{Ordinal: int64(i), Target: "fixture", Type: "supports"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := links.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if err := links.file.File.Close(); err != nil {
+		t.Fatal(err)
+	}
+	failure := io.ErrUnexpectedEOF
+	resourcebudget.CloseInto(&failure, links.Close)
+	if !errors.Is(failure, io.ErrUnexpectedEOF) || !errors.Is(failure, os.ErrClosed) || !links.closed || budget.Used() != 0 {
+		t.Fatal(failure, links.closed, budget.Used())
+	}
+}
 
 func TestAlignmentLeaseLargeClosureRestartsByID(t *testing.T) {
 	ctx := context.Background()

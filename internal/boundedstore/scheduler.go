@@ -286,11 +286,33 @@ const (
 
 type readConnection struct {
 	*sql.Conn
-	ctx context.Context
+	ctx               context.Context
+	settleTransaction func()
 }
 
 func (c *readConnection) BeginTx(_ context.Context, o *sql.TxOptions) (*sql.Tx, error) {
-	return c.Conn.BeginTx(c.ctx, o)
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Own the cancellation rollback. database/sql marks a transaction done
+	// before the driver finishes ROLLBACK; another caller must not reuse this
+	// pinned connection until that driver operation has actually returned.
+	tx, err := c.Conn.BeginTx(context.WithoutCancel(c.ctx), o)
+	if err != nil {
+		return nil, err
+	}
+	finished := make(chan struct{})
+	stop := context.AfterFunc(c.ctx, func() {
+		defer close(finished)
+		_ = tx.Rollback()
+	})
+	c.settleTransaction = func() {
+		if !stop() {
+			<-finished
+		}
+		_ = tx.Rollback()
+	}
+	return tx, nil
 }
 func (c *readConnection) QueryContext(_ context.Context, q string, a ...any) (*sql.Rows, error) {
 	return c.Conn.QueryContext(c.ctx, q, a...)

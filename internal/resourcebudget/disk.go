@@ -7,7 +7,34 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
+
+// CloseOwned 用于最后一名持有者退出前关闭可重复关闭的临时材料。
+// 未排空前仍由原持有者保护，成功重试也要将首次错误返回给调用者。
+func CloseOwned(closeMaterial func() error) error {
+	err := closeMaterial()
+	if err != nil {
+		RetryClose(closeMaterial)
+	}
+	return err
+}
+
+// CloseInto 将最后一份临时材料的首错交回所属操作，保留已有失败。
+func CloseInto(failure *error, closeMaterial func() error) {
+	if err := CloseOwned(closeMaterial); err != nil {
+		*failure = errors.Join(*failure, err)
+	}
+}
+
+func RetryClose(closeMaterial func() error) {
+	for delay := 100 * time.Millisecond; ; delay = min(5*time.Second, delay*2) {
+		time.Sleep(delay)
+		if closeMaterial() == nil {
+			return
+		}
+	}
+}
 
 // Disk 为同一服务的暂存文件共享额度；空间不足在写入前失败，不等待自己释放空间。
 type Disk struct {
@@ -50,6 +77,7 @@ func WithDisk(ctx context.Context, d *Disk) context.Context {
 	return context.WithValue(ctx, diskKey{}, d)
 }
 func DiskFromContext(ctx context.Context) *Disk { d, _ := ctx.Value(diskKey{}).(*Disk); return d }
+func (d *Disk) Limit() int64                    { return d.limit }
 func (d *Disk) Used() int64                     { d.mu.Lock(); defer d.mu.Unlock(); return d.used }
 func (d *Disk) reserve(n int64) error {
 	d.mu.Lock()
@@ -72,8 +100,7 @@ type File struct {
 	dir, prefix   string
 	release       func()
 	closed        bool
-	once          sync.Once
-	err           error
+	closeFailed   bool
 }
 
 // BufferedTempFile keeps at most 8 KiB of temporary data in an admitted buffer.
@@ -322,19 +349,24 @@ func (f *File) Close() error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.once.Do(func() {
-		f.closed = true
-		if f.File != nil {
-			f.err = f.File.Close()
+	if f.closed {
+		return nil
+	}
+	if f.File != nil {
+		// 首次错误交给持有者。只有确认句柄已关闭后才能归还预算。
+		if e := f.File.Close(); e != nil && !(f.closeFailed && errors.Is(e, os.ErrClosed)) {
+			f.closeFailed = true
+			return e
 		}
-		f.buffer = nil
-		if f.release != nil {
-			f.release()
-			f.release = nil
-		}
-		f.disk.mu.Lock()
-		f.disk.used -= f.size
-		f.disk.mu.Unlock()
-	})
-	return f.err
+	}
+	f.closed = true
+	f.buffer = nil
+	if f.release != nil {
+		f.release()
+		f.release = nil
+	}
+	f.disk.mu.Lock()
+	f.disk.used -= f.size
+	f.disk.mu.Unlock()
+	return nil
 }

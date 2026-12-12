@@ -265,15 +265,17 @@ func (s *ExplicitLinkStream) Close() error {
 	if s == nil || s.closed {
 		return nil
 	}
+	if err := s.file.Close(); err != nil {
+		return err
+	}
 	s.closed = true
 	s.bw = nil
 	s.br = nil
-	err := s.file.Close()
 	if s.bufRel != nil {
 		s.bufRel()
 		s.bufRel = nil
 	}
-	return err
+	return nil
 }
 
 func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {

@@ -27,12 +27,22 @@ func (r TextReference) Open(ctx context.Context) (io.ReadCloser, error) {
 	return (Node{d: r.document, Kind: '"', Start: r.start, End: r.end}).Open(ctx)
 }
 
+// OpenBuffered borrows a reader for this field's lifetime. Its owner can reset
+// the same buffer for another field once the returned decoder has been closed.
+func (r TextReference) OpenBuffered(ctx context.Context, buffer *bufio.Reader) (io.ReadCloser, error) {
+	buffer.Reset(io.NewSectionReader(r.document.data, r.start, r.end-r.start))
+	return newTextReader(ctx, buffer)
+}
+
 // Open 逐字符解码JSON字符串，跨缓冲边界保持与标准JSON解码一致。
 func (n Node) Open(ctx context.Context) (io.ReadCloser, error) {
 	if n.Kind != '"' {
 		return nil, errors.New("正文必须为字符串")
 	}
-	r := bufio.NewReaderSize(n.Raw(), BufferBytes)
+	return newTextReader(ctx, bufio.NewReaderSize(n.Raw(), BufferBytes))
+}
+
+func newTextReader(ctx context.Context, r *bufio.Reader) (io.ReadCloser, error) {
 	if _, err := r.ReadByte(); err != nil {
 		return nil, err
 	}

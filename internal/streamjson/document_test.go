@@ -69,6 +69,28 @@ func TestRejectInvalidAndDuplicateFields(t *testing.T) {
 		}
 	}
 }
+
+func TestClosingSpillRetriesOnlyUnconfirmedMaterial(t *testing.T) {
+	b, _ := resourcebudget.New(2<<20, 1<<15)
+	disk := resourcebudget.NewDisk(1 << 20)
+	ctx := resourcebudget.WithDisk(context.Background(), disk)
+	d, e := ParseHTTPFrame(ctx, t.TempDir(), strings.NewReader(`{"test":1}`), b, 1<<20, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = d.data.File.Close(); e != nil {
+		t.Fatal(e)
+	}
+	if e = d.Close(); e == nil || disk.Used() == 0 {
+		t.Fatal("first error or charge lost", e, disk.Used())
+	}
+	if e = d.Close(); e != nil || disk.Used() != 0 {
+		t.Fatal("could not settle closed handle", e, disk.Used())
+	}
+	if e = d.Close(); e != nil || disk.Used() != 0 {
+		t.Fatal("close not idempotent")
+	}
+}
 func TestStreamingArrayAndCleanup(t *testing.T) {
 	d := parseTest(t, "["+strings.Repeat(`{"n":1},`, 10000)+`{"n":2}]`)
 	c := d.Root().Children()

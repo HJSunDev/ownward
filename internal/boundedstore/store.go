@@ -891,8 +891,12 @@ func (s *Store) reader(ctx context.Context) (*readConnection, func(), error) {
 			s.activeReaders[c] = readerLease{cancel: cancel, control: classOf(ctx) == controlWork}
 			s.readerMu.Unlock()
 			var once sync.Once
-			return &readConnection{c, readCtx}, func() {
+			reader := &readConnection{Conn: c, ctx: readCtx}
+			return reader, func() {
 				once.Do(func() {
+					if reader.settleTransaction != nil {
+						reader.settleTransaction()
+					}
 					cancel()
 					s.readerMu.Lock()
 					delete(s.activeReaders, c)

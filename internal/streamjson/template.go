@@ -3,6 +3,7 @@ package streamjson
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -25,8 +26,7 @@ func BuildSized(ctx context.Context, dir string, dataBufBytes, indexBufBytes int
 		return nil, err
 	}
 	if writerErr != nil {
-		d.Close()
-		return nil, writerErr
+		return nil, errors.Join(writerErr, resourcebudget.CloseOwned(d.Close))
 	}
 	return d, nil
 }

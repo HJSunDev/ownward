@@ -25,14 +25,12 @@ func ResolveSelector(ctx context.Context, dir string, content contract.ContentSo
 		}
 		r, e := source.Open(ctx)
 		if e != nil {
-			f.Close()
-			return nil, 0, e
+			return nil, 0, errors.Join(e, resourcebudget.CloseOwned(f.Close))
 		}
 		n, e := io.CopyBuffer(f, contextReader{ctx, r}, make([]byte, BufferBytes))
 		r.Close()
 		if e != nil {
-			f.Close()
-			return nil, 0, e
+			return nil, 0, errors.Join(e, resourcebudget.CloseOwned(f.Close))
 		}
 		return f, n, nil
 	}
@@ -40,22 +38,22 @@ func ResolveSelector(ctx context.Context, dir string, content contract.ContentSo
 	if err != nil {
 		return 0, 0, err
 	}
-	defer func() { body.Close() }()
+	defer resourcebudget.CloseInto(&err, body.Close)
 	p, plen, err := makeFile(prefix, 8192)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer func() { p.Close() }()
+	defer resourcebudget.CloseInto(&err, p.Close)
 	e, elen, err := makeFile(exact, 8192)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer func() { e.Close() }()
+	defer resourcebudget.CloseInto(&err, e.Close)
 	s, slen, err := makeFile(suffix, 8192)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer func() { s.Close() }()
+	defer resourcebudget.CloseInto(&err, s.Close)
 	if elen == 0 {
 		return 0, 0, ErrSelectorMismatch
 	}

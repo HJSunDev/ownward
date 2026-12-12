@@ -258,20 +258,50 @@ func (b *streamedBody) lineBoundsAround(boundary int) (int, int, bool, error) {
 }
 
 type streamingTexts struct {
+	maxBodies int
+	order     []string
 	ctx       context.Context
 	s         *StreamingAssets
 	bodies    map[string]*streamedBody
 	revisions map[string]uint64
 }
 
-func (t *streamingTexts) close() {
+func (t *streamingTexts) close() error {
+	var err error
 	for _, b := range t.bodies {
-		b.file.Close()
+		resourcebudget.CloseInto(&err, b.file.Close)
 	}
+	return err
 }
 func (t *streamingTexts) body(id string) (*streamedBody, error) {
-	if b := t.bodies[id]; b != nil {
-		return b, nil
+	if cached := t.bodies[id]; cached != nil {
+		if t.maxBodies > 0 {
+			for i, k := range t.order {
+				if k == id {
+					t.order = append(t.order[:i], t.order[i+1:]...)
+					break
+				}
+			}
+		}
+		if cached.meta.Revision == t.revisions[id] {
+			if t.maxBodies > 0 {
+				t.order = append(t.order, id)
+			}
+			return cached, nil
+		}
+		if err := resourcebudget.CloseOwned(cached.file.Close); err != nil {
+			return nil, err
+		}
+		delete(t.bodies, id)
+	}
+	if t.maxBodies > 0 && len(t.order) >= t.maxBodies {
+		old := t.order[0]
+		t.order = t.order[1:]
+		if err := resourcebudget.CloseOwned(t.bodies[old].file.Close); err != nil {
+			return nil, err
+		}
+		delete(t.bodies, old)
+		delete(t.revisions, old)
 	}
 	revision, ok := t.revisions[id]
 	if !ok {
@@ -287,14 +317,14 @@ func (t *streamingTexts) body(id string) (*streamedBody, error) {
 	}
 	r, e := t.s.Store.OpenContent(t.ctx, id, revision)
 	if e != nil {
-		f.Close()
+		resourcebudget.CloseInto(&e, f.Close)
 		return nil, e
 	}
 	indexer := newRuneCheckpointWriter(f)
 	n, e := io.CopyBuffer(indexer, r, make([]byte, streamjson.BufferBytes))
 	r.Close()
 	if e != nil {
-		f.Close()
+		resourcebudget.CloseInto(&e, f.Close)
 		return nil, e
 	}
 	indexer.finish()
@@ -305,6 +335,9 @@ func (t *streamingTexts) body(id string) (*streamedBody, error) {
 		meta:        m,
 		stride:      indexer.stride,
 		checkpoints: indexer.checkpoints,
+	}
+	if t.maxBodies > 0 {
+		t.order = append(t.order, id)
 	}
 	t.bodies[id] = b
 	return b, nil

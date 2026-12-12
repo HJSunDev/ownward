@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"strconv"
-	"sync"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 )
@@ -25,9 +24,6 @@ type Document struct {
 	ctx         context.Context
 	root        Node
 	next        int64
-	release     func()
-	once        sync.Once
-	err         error
 }
 
 type Node struct {
@@ -38,31 +34,60 @@ type Node struct {
 }
 
 func Parse(ctx context.Context, dir string, input io.Reader, budget *resourcebudget.Budget, maxBytes int64) (*Document, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
 	return ParseSized(ctx, dir, input, BufferBytes, BufferBytes, budget, maxBytes)
 }
 
+// FrameScratchBytes covers the copy buffer and scanner of one admitted RPC.
+// Optional in-memory document storage still charges the ordinary budget.
+const FrameScratchBytes = 8 * 1024
+
+func ParseFrame(ctx context.Context, dir string, input io.Reader, budget *resourcebudget.Budget, maxBytes int64) (*Document, error) {
+	return parseDocument(ctx, dir, input, BufferBytes, BufferBytes, FrameScratchBytes/2, budget, maxBytes)
+}
+
+// ParseHTTPFrame uses the scratch already charged to the bridge. A waiting
+// product call keeps its document and index on the shared temporary disk.
+const HTTPFrameScratch = 4 * 1024
+const WaitingFrameScratch = 512
+
+func ParseHTTPFrame(ctx context.Context, dir string, input io.Reader, budget *resourcebudget.Budget, maxBytes int64, waiting bool) (*Document, error) {
+	if waiting {
+		return parseDocument(ctx, dir, input, 0, 0, WaitingFrameScratch/2, budget, maxBytes)
+	}
+	return parseDocument(ctx, dir, input, BufferBytes, BufferBytes/2, HTTPFrameScratch/2, budget, maxBytes)
+}
+
 func ParseSized(ctx context.Context, dir string, input io.Reader, dataBufBytes, indexBufBytes int, budget *resourcebudget.Budget, maxBytes int64) (*Document, error) {
+	return parseDocument(ctx, dir, input, dataBufBytes, indexBufBytes, 0, budget, maxBytes)
+}
+
+func parseDocument(ctx context.Context, dir string, input io.Reader, dataBufBytes, indexBufBytes, prepaidBuffer int, budget *resourcebudget.Budget, maxBytes int64) (*Document, error) {
 	if budget == nil || maxBytes <= 0 {
 		return nil, errors.New("缺少协议工作区或磁盘预算")
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	dataBufBytes = max(256, min(maxSizedBufBytes, dataBufBytes))
-	indexBufBytes = max(256, min(maxSizedBufBytes, indexBufBytes))
-	release, err := budget.Acquire(ctx, int64(dataBufBytes+indexBufBytes), false)
-	if err != nil {
-		return nil, err
+	if prepaidBuffer == 0 || dataBufBytes > 0 {
+		dataBufBytes = max(256, min(maxSizedBufBytes, dataBufBytes))
 	}
-	defer release()
+	if prepaidBuffer == 0 || indexBufBytes > 0 {
+		indexBufBytes = max(256, min(maxSizedBufBytes, indexBufBytes))
+	}
+	var err error
+	release := func() {}
+	if prepaidBuffer == 0 {
+		release, err = budget.Acquire(ctx, int64(dataBufBytes+indexBufBytes), false)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	if resourcebudget.DiskFromContext(ctx) == nil {
 		ctx = resourcebudget.WithDisk(ctx, resourcebudget.NewDisk(maxBytes))
 	}
-	d := &Document{ctx: ctx, release: release}
-	fail := func(err error) (*Document, error) { d.Close(); return nil, err }
+	d := &Document{ctx: ctx}
+	fail := func(err error) (*Document, error) { return nil, errors.Join(err, resourcebudget.CloseOwned(d.Close)) }
 	d.data, err = resourcebudget.BufferedTempFileSized(ctx, dir, "rpc-body-", dataBufBytes, maxBytes, budget)
 	if err != nil {
 		return fail(err)
@@ -72,7 +97,10 @@ func ParseSized(ctx context.Context, dir string, input io.Reader, dataBufBytes, 
 		return fail(err)
 	}
 	copyBufBytes := max(512, min(BufferBytes, dataBufBytes))
-	n, err := io.CopyBuffer(d.data, io.LimitReader(contextReader{ctx, input}, maxBytes+1), make([]byte, copyBufBytes))
+	if prepaidBuffer > 0 {
+		copyBufBytes = prepaidBuffer
+	}
+	n, err := io.CopyBuffer(struct{ io.Writer }{d.data}, io.LimitReader(contextReader{ctx, input}, maxBytes+1), make([]byte, copyBufBytes))
 	if err != nil {
 		return fail(err)
 	}
@@ -80,6 +108,9 @@ func ParseSized(ctx context.Context, dir string, input io.Reader, dataBufBytes, 
 		return fail(errors.New("协议暂存超过可用磁盘额度"))
 	}
 	readBufBytes := int(max(int64(256), min(int64(BufferBytes), n+1)))
+	if prepaidBuffer > 0 {
+		readBufBytes = min(readBufBytes, prepaidBuffer)
+	}
 	parser := parser{d: d, r: bufio.NewReaderSize(io.NewSectionReader(d.data, 0, n), readBufBytes)}
 	d.root, err = parser.value(0)
 	if err != nil {
@@ -110,24 +141,16 @@ func (d *Document) Root() Node { return d.root }
 
 // RootContext 的读取寿命由材料拥有者控制，不随生成材料的子任务结束。
 // 文件的关闭仍只由原 Document 负责。
-func (d *Document) RootContext(ctx context.Context) Node {
-	view := &Document{data: d.data, index: d.index, ctx: ctx}
-	n := d.root
-	n.d = view
+func (d *Document) RootContext(ctx context.Context) Node { return d.root.WithContext(ctx) }
+
+// WithContext 只替换读取期限。节点和原文件仍归创建者持有。
+func (n Node) WithContext(ctx context.Context) Node {
+	n.d = &Document{data: n.d.data, index: n.d.index, ctx: ctx}
 	return n
 }
 func (d *Document) Close() error {
-	d.once.Do(func() {
-		for _, f := range []*resourcebudget.File{d.index, d.data} {
-			if f != nil {
-				d.err = errors.Join(d.err, f.Close())
-			}
-		}
-		if d.release != nil {
-			d.release()
-		}
-	})
-	return d.err
+	// 两份文件分别保证幂等。失败的文件保留实际关闭责任。
+	return errors.Join(d.index.Close(), d.data.Close())
 }
 func (d *Document) save(n Node) error {
 	var b [nodeBytes]byte
@@ -139,6 +162,9 @@ func (d *Document) save(n Node) error {
 	return err
 }
 func (d *Document) node(position int64) (Node, error) {
+	if err := d.ctx.Err(); err != nil {
+		return Node{}, err
+	}
 	var b [nodeBytes]byte
 	n := Node{d: d, position: position}
 	if _, err := d.index.ReadAt(b[:], position); err != nil {
@@ -159,6 +185,9 @@ func (n Node) Copy(w io.Writer) error {
 	return err
 }
 func (n Node) DecodeSmall(dst any, limit int64) error {
+	if err := n.d.ctx.Err(); err != nil {
+		return err
+	}
 	if n.End-n.Start > limit {
 		return errors.New("字段超过内存解码预算")
 	}

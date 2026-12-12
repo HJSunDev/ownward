@@ -171,10 +171,6 @@ func (s *Store) stagePart(ctx context.Context, id string, part int, source contr
 	return count, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func (s *Store) queueReclaim(ctx context.Context, id, reason string) error {
-	return s.queueReclaimForAsset(ctx, id, reason, "")
-}
-
 func (s *Store) queueReclaimForAsset(ctx context.Context, id, reason, assetID string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch)
