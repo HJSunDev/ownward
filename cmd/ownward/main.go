@@ -239,6 +239,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		debug.FreeOSMemory()
 		if st := runtime.Streaming(); st != nil {
 			st.StartShortVectorWorker()
+			stopWorker, e := startOrganizationWorker(ctx, st)
+			if e != nil {
+				fmt.Fprintln(stderr, "可选组织执行器未启动：", e)
+			} else {
+				defer stopWorker()
+			}
 		}
 		resolvedBearer := ""
 		if token != nil {

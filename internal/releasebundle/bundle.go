@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HJSunDev/ownward/internal/codexplugin"
 	"github.com/HJSunDev/ownward/internal/embedding"
 )
 
@@ -159,11 +158,6 @@ func Assemble(options Options) (Manifest, error) {
 	}
 	if err := copyFile(readme, filepath.Join(temporary, "README.md"), 0o644); err != nil {
 		return Manifest{}, err
-	}
-	if options.TargetOS == "windows" {
-		if err := codexplugin.Write(temporary); err != nil {
-			return Manifest{}, err
-		}
 	}
 	files, err := fileManifest(temporary)
 	if err != nil {

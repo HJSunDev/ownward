@@ -34,10 +34,13 @@ type OrganizationExecutorDescriptor struct {
 // OrganizationTask carries opaque, kernel-produced semantic work. The
 // runtime never interprets its contents.
 type OrganizationTask struct {
-	AssetID    string
-	Revision   uint64
-	Generation string
-	Work       []byte
+	AssetID     string
+	Revision    uint64
+	Generation  string
+	MaxTokens   int64
+	Work        ContentSource
+	Correction  string
+	TokenBudget int64
 }
 
 type OrganizationUsage struct {

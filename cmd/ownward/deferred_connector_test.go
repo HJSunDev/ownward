@@ -24,7 +24,7 @@ func TestConnectorToolDiscoveryFitsEnvelope(t *testing.T) {
 	service := mcpserver.NewStreamingStorage(nil, "review", t.TempDir(), budget, 32*resourcebudget.MiB) // Same formal tool set as productServer; no tool handler is invoked.
 	httpService := httptest.NewServer(service.HTTPHandler())
 	defer httpService.Close()
-	upstream, e := mcp.NewClient(&mcp.Implementation{Name: "review"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpService.URL, DisableStandaloneSSE: true}, nil)
+	upstream, e := mcp.NewClient(&mcp.Implementation{Name: "review"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpService.URL + "/mcp", DisableStandaloneSSE: true}, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -41,8 +41,7 @@ func TestConnectorToolDiscoveryFitsEnvelope(t *testing.T) {
 	t.Run("formal_local_and_remote_proxy", func(t *testing.T) {
 		proxy := newConnectorServer("test", upstream.InitializeResult())
 		for _, tool := range tools {
-			copy := connectorTool(tool)
-			proxy.AddTool(&copy, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			proxy.AddTool(tool, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return &mcp.CallToolResult{}, nil
 			})
 		}
@@ -75,9 +74,12 @@ func TestConnectorToolDiscoveryFitsEnvelope(t *testing.T) {
 		}
 		defer session.Close()
 		count := 0
-		for _, e := range session.Tools(local, nil) {
+		for tool, e := range session.Tools(local, nil) {
 			if e != nil {
 				t.Fatalf("tool discovery failed after %d tools: %v", count, e)
+			}
+			if tool.OutputSchema == nil {
+				t.Fatalf("stdio omitted the public output schema for %s", tool.Name)
 			}
 			count++
 		}

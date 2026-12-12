@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/HJSunDev/ownward/internal/contract"
 	"io"
 	"net"
 	"net/http"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
-	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -25,22 +25,19 @@ var errUpstreamUnavailable = errors.New("共享内核连接暂不可用")
 // hostConnector bridges stdio MCP to the local loopback `mcp-http` daemon.
 // It strictly holds ONLY `mcp-service.json` (`bearer_token`), never loading `mcp-control.json`.
 type hostConnector struct {
-	organization         *organizationHost
-	organizationExecutor contract.OrganizationExecutor
-	mu                   sync.Mutex
-	semantic             bool
-	routeMu              sync.RWMutex
-	reconnectMu          sync.Mutex
-	uses                 map[*mcp.ClientSession]*sessionUse
-	descriptor           *sharedMCPDescriptor
-	session              *mcp.ClientSession
-	dataDir              string
-	binaryVersion        string
-	compositionIdentity  string
-	stderr               io.Writer
-	system               string
-	streaming            *rpcstream.Scope
-	controlHTTP          *http.Client
+	semantic            bool
+	routeMu             sync.RWMutex
+	reconnectMu         sync.Mutex
+	uses                map[*mcp.ClientSession]*sessionUse
+	descriptor          *sharedMCPDescriptor
+	session             *mcp.ClientSession
+	dataDir             string
+	binaryVersion       string
+	compositionIdentity string
+	stderr              io.Writer
+	system              string
+	streaming           *rpcstream.Scope
+	controlHTTP         *http.Client
 }
 
 func newHostConnector(ctx context.Context, descriptor *sharedMCPDescriptor, dataDir string) (*hostConnector, error) {
@@ -314,21 +311,4 @@ func decodeTool(result *mcp.CallToolResult, out any) error {
 		}
 	}
 	return errors.New("工具未返回结构化回执")
-}
-
-func (h *hostConnector) call(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
-	active := h.currentSession(session)
-	if request.Params.Name == "ownward_rules" {
-		res, err := active.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-		if err != nil && ctx.Err() == nil {
-			if next, rErr := h.reconnectSession(ctx, active); rErr == nil {
-				return next.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-			}
-		}
-		return res, err
-	}
-	if request.Params.Name == "ownward_status" && h.organization != nil {
-		return h.organization.statusRequest(ctx, request, active)
-	}
-	return h.callProduct(ctx, request, active)
 }

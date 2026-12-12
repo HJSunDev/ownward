@@ -22,6 +22,9 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
+	"github.com/HJSunDev/ownward/internal/core"
+	"github.com/HJSunDev/ownward/internal/organization"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -48,13 +51,14 @@ type sharedMCPServiceStatus struct {
 }
 
 type sharedMCPDescriptor struct {
-	Schema          string `json:"schema"`
-	PID             int    `json:"pid"`
-	Endpoint        string `json:"endpoint"`
-	BearerToken     string `json:"bearer_token"`
-	ServiceIdentity string `json:"service_identity"`
-	DataIdentity    string `json:"data_identity"`
-	StartedAt       string `json:"started_at"`
+	SemanticEndpoint string `json:"semantic_endpoint,omitempty"`
+	Schema           string `json:"schema"`
+	PID              int    `json:"pid"`
+	Endpoint         string `json:"endpoint"`
+	BearerToken      string `json:"bearer_token"`
+	ServiceIdentity  string `json:"service_identity"`
+	DataIdentity     string `json:"data_identity"`
+	StartedAt        string `json:"started_at"`
 }
 
 type sharedMCPControlDescriptor struct {
@@ -134,13 +138,14 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	if err != nil {
 		return err
 	}
+
 	host.binaryVersion = binaryVersion
 	host.compositionIdentity = compositionIdentity
 	host.stderr = stderr
 	transport := &connectorTransport{base: bearerTransport{token: descriptor.BearerToken, base: http.DefaultTransport}}
 	httpClient := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-connect-or-start", Version: binaryVersion}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: descriptor.Endpoint, HTTPClient: httpClient, MaxRetries: 1, DisableStandaloneSSE: true}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: host.relayEndpoint(descriptor), HTTPClient: httpClient, MaxRetries: 1, DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		return fmt.Errorf("连接共享 Ownward 内核失败: %w", err)
 	}
@@ -160,56 +165,27 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	}
 	host.streaming = streamScope
 	host.bindStreamDelivery(streamScope)
-	var organizationTools []*mcp.Tool
+	proxy := newConnectorServer(binaryVersion, initialize)
 	for tool, toolErr := range session.Tools(ctx, nil) {
 		if toolErr != nil {
 			return fmt.Errorf("读取共享 Ownward 工具契约失败: %w", toolErr)
 		}
-		copyOfTool := connectorTool(tool)
-		organizationTools = append(organizationTools, &copyOfTool)
-	}
-	stopOrganization := host.attachOrganization(ctx, initialize, organizationTools, func(ctx context.Context, name string, args any) (*mcp.CallToolResult, error) {
-		return organizationToolCall(ctx, streamScope, host.currentSession(session), name, args)
-	})
-	defer stopOrganization()
-	proxy := newConnectorServer(binaryVersion, initialize, host.organizationExecutor)
-	for _, tool := range organizationTools {
-		copyOfTool := *tool
-		proxy.AddTool(&copyOfTool, func(callContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return host.call(callContext, request, host.currentSession(session))
+		proxy.AddTool(tool, func(callContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return host.callProduct(callContext, request, session)
 		})
 	}
-	if err := runConnectorIO(ctx, proxy, streamScope, os.Stdin, os.Stdout, stopOrganization); err != nil {
+	if err := runConnectorIO(ctx, proxy, streamScope, os.Stdin, os.Stdout); err != nil {
 		return fmt.Errorf("共享 Ownward stdio 连接器结束: %w", err)
 	}
 	return nil
 }
 
-func newConnectorServer(version string, result *mcp.InitializeResult, executors ...contract.OrganizationExecutor) *mcp.Server {
+func newConnectorServer(version string, result *mcp.InitializeResult) *mcp.Server {
 	instructions := ""
 	if result != nil {
 		instructions = result.Instructions
 	}
-	return mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 64, Instructions: instructions, Capabilities: organizationProxyCapabilities(result, executors...)})
-}
-
-func connectorTool(tool *mcp.Tool) mcp.Tool {
-	copy := *tool
-	copy.OutputSchema = nil
-	return copy
-}
-
-func organizationProxyCapabilities(result *mcp.InitializeResult, executors ...contract.OrganizationExecutor) *mcp.ServerCapabilities {
-	out := &mcp.ServerCapabilities{}
-	if len(executors) == 0 || executors[0] == nil {
-		return out
-	}
-	if result != nil && result.Capabilities != nil {
-		if capability, ok := result.Capabilities.Experimental["ownward.deferred-organization"]; ok {
-			out.Experimental = map[string]any{"ownward.deferred-organization": capability}
-		}
-	}
-	return out
+	return mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 1, Instructions: instructions, Capabilities: &mcp.ServerCapabilities{}})
 }
 
 func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, compositionIdentity string, stderr io.Writer) (*sharedMCPDescriptor, error) {
@@ -426,6 +402,9 @@ func parseSharedMCPDescriptorBytes(data []byte) (*sharedMCPDescriptor, error) {
 	if err := validateLoopbackEndpoint(descriptor.Endpoint); err != nil {
 		return nil, err
 	}
+	if descriptor.SemanticEndpoint != "" && descriptor.SemanticEndpoint != endpointPath(descriptor.Endpoint, rpcstream.SemanticPath) {
+		return nil, errors.New("语义端点与服务身份不一致")
+	}
 	return &descriptor, nil
 }
 
@@ -443,6 +422,15 @@ func parseSharedMCPControlDescriptorBytes(data []byte) (*sharedMCPControlDescrip
 		return nil, err
 	}
 	return &descriptor, nil
+}
+
+func endpointPath(endpoint, path string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return ""
+	}
+	u.Path, u.RawPath, u.RawQuery, u.Fragment = path, "", "", ""
+	return u.String()
 }
 
 func validateLoopbackEndpoint(endpoint string) error {
@@ -591,7 +579,7 @@ func removeControlDescriptorIfDead(path string, deadService *sharedMCPDescriptor
 func probeSharedMCPStatus(parent context.Context, descriptor *sharedMCPDescriptor) (sharedMCPServiceStatus, error) {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, descriptor.Endpoint+sharedMCPStatusPath, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointPath(descriptor.Endpoint, sharedMCPStatusPath), nil)
 	if err != nil {
 		return sharedMCPServiceStatus{}, err
 	}
@@ -643,7 +631,7 @@ func (e *shutdownConflictError) Error() string {
 func shutdownSharedMCPWithControl(parent context.Context, endpoint, controlToken string) error {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+sharedMCPShutdownPath, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath(endpoint, sharedMCPShutdownPath), nil)
 	if err != nil {
 		return err
 	}
@@ -729,11 +717,11 @@ func atomicWriteSharedControlDescriptor(path string, descriptor *sharedMCPContro
 	return atomicWriteProtectedJSON(path, ".mcp-control-*.tmp", descriptor)
 }
 
-func endpointPath(endpoint, path string) string {
-	u, err := url.Parse(endpoint)
+func startOrganizationWorker(ctx context.Context, kernel *core.StreamingAssets) (func(), error) {
+	executor, err := organization.FromEnvironment()
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	u.Path, u.RawPath, u.RawQuery, u.Fragment = path, "", "", ""
-	return u.String()
+	worker := organization.Runtime{Kernel: kernel, Executor: executor}
+	return worker.Start(ctx)
 }

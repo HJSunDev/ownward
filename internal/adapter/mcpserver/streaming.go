@@ -29,7 +29,7 @@ type StorageServer struct {
 
 func NewStreamingStorage(service contract.StreamingProduct, version, dir string, budget *resourcebudget.Budget, diskBytes int64) *StorageServer {
 	resourcebudget.LimitRuntime(20 * resourcebudget.MiB)
-	server := mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 1, Instructions: core.CollaborationRules, Capabilities: &mcp.ServerCapabilities{Experimental: map[string]any{"ownward.bounded-storage": map[string]any{"version": 1}, "ownward.deferred-organization": map[string]any{"version": 1, "mode": contract.DeferredOrganizationV1}}}})
+	server := mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 1, Instructions: core.CollaborationRules, Capabilities: &mcp.ServerCapabilities{Experimental: map[string]any{"ownward.bounded-storage": map[string]any{"version": 1}}}})
 	s := &StorageServer{server: server, dir: dir, budget: budget, diskBytes: diskBytes}
 	registerStream[RulesInput, RulesOutput](server, service, "ownward_rules", DescRules, true, false, true)
 	registerStream[StatusInput, StatusOutput](server, service, "ownward_status", DescStatus, true, false, true)

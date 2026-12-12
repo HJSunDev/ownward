@@ -169,9 +169,9 @@ func (f hostFixture) connect(t *testing.T, name string) (*mcp.ClientSession, *ho
 		if err != nil {
 			t.Fatal(err)
 		}
-		copyOfTool := connectorTool(tool)
+		copyOfTool := *tool
 		proxy.AddTool(&copyOfTool, func(callCtx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return h.call(callCtx, r, h.currentSession(us))
+			return h.callProduct(callCtx, r, h.currentSession(us))
 		})
 	}
 	serverRead, clientWrite := io.Pipe()

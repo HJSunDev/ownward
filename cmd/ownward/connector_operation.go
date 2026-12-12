@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,41 +43,6 @@ func isMutatingToolCall(ctx context.Context, request *mcp.CallToolRequest) bool 
 		}
 	}
 	return true
-}
-
-func mutationDigest(name string, args json.RawMessage) string {
-	var value any
-	if json.Unmarshal(args, &value) == nil {
-		if m, ok := value.(map[string]any); ok {
-			delete(m, "client_operation_id")
-			delete(m, "organization_mode")
-			if name == "ownward_create_batch" {
-				if items, ok := m["items"].([]any); ok {
-					for _, item := range items {
-						if im, ok := item.(map[string]any); ok {
-							delete(im, "client_operation_id")
-							delete(im, "organization_mode")
-						}
-					}
-				}
-			}
-			value = m
-		}
-	}
-	data, _ := json.Marshal(value)
-	sum := sha256.Sum256(append([]byte(name+":"), data...))
-	return hex.EncodeToString(sum[:])
-}
-
-func requestMutationDigest(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	if scope := rpcstream.FromContext(ctx); scope != nil && rpcstream.StorageTool(name) {
-		call, err := scope.Resolve(name, args)
-		if err != nil {
-			return "", err
-		}
-		return rpcstream.CanonicalCallDigest(ctx, call.Tool, call.Arguments)
-	}
-	return mutationDigest(name, args), nil
 }
 
 func extractRequestClientOperationID(ctx context.Context, request *mcp.CallToolRequest) (string, error) {
@@ -134,40 +98,28 @@ func connectionID() string {
 }
 
 func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRequest, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
-	active := h.currentSession(session)
-	if !isMutatingToolCall(ctx, request) {
-		res, err := active.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-		if err != nil && ctx.Err() == nil {
-			if next, rErr := h.reconnectSession(ctx, active); rErr == nil {
-				return next.CallTool(ctx, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
-			}
+	if scope := rpcstream.FromContext(ctx); scope != nil && request.Params.Name == "ownward_evidence_search" {
+		call, err := scope.Resolve(request.Params.Name, request.Params.Arguments)
+		if err != nil {
+			return nil, err
 		}
-		return res, err
+		var cancel context.CancelFunc
+		ctx, cancel = call.WorkContext(ctx)
+		defer cancel()
+	}
+	if !isMutatingToolCall(ctx, request) {
+		return h.forward(ctx, session, &mcp.CallToolParams{Name: request.Params.Name, Arguments: request.Params.Arguments})
 	}
 
 	explicitID, err := extractRequestClientOperationID(ctx, request)
 	if err != nil {
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
 	}
-	digest, err := requestMutationDigest(ctx, request.Params.Name, request.Params.Arguments)
-	if err != nil {
-		return nil, err
-	}
 	var state struct {
 		Generation uint64 `json:"generation"`
 	}
-	if err := h.controlCall(ctx, "generation", nil, &state); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if next, rErr := h.reconnectSession(ctx, active); rErr == nil {
-			active = next
-			if cErr := h.controlCall(ctx, "generation", nil, &state); cErr != nil {
-				return nil, cErr
-			}
-		} else {
-			return nil, err
-		}
+	if err := h.controlWithReconnect(ctx, "generation", nil, &state); err != nil {
+		return nil, err
 	}
 	if state.Generation == 0 {
 		return nil, errors.New("服务未提供提交接续能力")
@@ -180,7 +132,6 @@ func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRe
 		ID:         opID,
 		Generation: state.Generation,
 		Kind:       request.Params.Name,
-		Digest:     digest,
 	}
 	params := &mcp.CallToolParams{
 		Meta:      mcp.Meta{"ownward/operation": op.ID, "ownward/generation": op.Generation},
@@ -188,25 +139,5 @@ func (h *hostConnector) callProduct(ctx context.Context, request *mcp.CallToolRe
 		Arguments: request.Params.Arguments,
 	}
 	opCtx := contract.WithOperation(ctx, op)
-	result, err := active.CallTool(opCtx, params)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		next, rErr := h.reconnectSession(ctx, active)
-		if rErr != nil {
-			return nil, errUpstreamUnavailable
-		}
-		result, err = next.CallTool(opCtx, params)
-		if err != nil {
-			return nil, errUpstreamUnavailable
-		}
-	}
-	if result != nil && !result.IsError && h.organization != nil {
-		select {
-		case h.organization.wake <- struct{}{}:
-		default:
-		}
-	}
-	return result, nil
+	return h.forward(opCtx, session, params)
 }

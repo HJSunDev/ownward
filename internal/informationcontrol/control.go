@@ -19,7 +19,6 @@ var (
 type Control struct {
 	mu        sync.Mutex
 	authority contract.ControlAuthority
-	changed   chan struct{}
 	stopping  bool
 }
 
@@ -56,28 +55,6 @@ func digest(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (c *Control) Changed() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.changed == nil {
-		c.changed = make(chan struct{})
-	}
-	return c.changed
-}
-
-func (c *Control) notifyChangedLocked() {
-	if c.changed != nil {
-		close(c.changed)
-		c.changed = make(chan struct{})
-	}
-}
-
-func (c *Control) NotifyChanged() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.notifyChangedLocked()
-}
-
 // TryBeginStop atomically runs the underlying store shutdown check under c.mu
 // (preserving the global c.mu -> Store.writeMu lock order) and seals Control
 // against admitting new operations only if no purge cleanup is pending.
@@ -100,7 +77,6 @@ func (c *Control) TryBeginStop(fn func() (bool, error)) (bool, error) {
 		}
 	}
 	c.stopping = true
-	c.notifyChangedLocked()
 	return true, nil
 }
 
