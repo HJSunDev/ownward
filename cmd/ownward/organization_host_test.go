@@ -216,10 +216,10 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 	create := func(content string) string {
 		var out mcpserver.CreateOutput
 		call("ownward_create", map[string]any{"content": content}, &out)
-		if out.Result.Organization.RequiredAction != "ownward_semantic_jobs" {
+		if out.Organization.RequiredAction != "ownward_semantic_jobs" {
 			t.Fatal("not deferred", out)
 		}
-		return out.Result.Information.ID
+		return out.ID
 	}
 	wait := func(label string, f func() bool) {
 		t.Helper()
@@ -289,7 +289,7 @@ func testOrganizationFormalConnector(t *testing.T, vectorFailure bool) {
 	before := time.Now()
 	var raw mcpserver.ReadOutput
 	call("ownward_read", map[string]any{"id": good}, &raw)
-	if raw.Information.Content != "项目星河负责人是李明。" || time.Since(before) > time.Second {
+	if raw.Content != "项目星河负责人是李明。" || time.Since(before) > time.Second {
 		t.Fatal("foreground blocked by model request", time.Since(before))
 	}
 	stop()

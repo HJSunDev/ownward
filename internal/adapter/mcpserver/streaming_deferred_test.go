@@ -25,7 +25,7 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	v := &countedDeferredVector{}
 	f := newStreamReplayFixture(t, v)
 	foundJobs := false
-	for tool, err := range f.session.Tools(f.ctx, nil) {
+	for tool, err := range f.semantic.Tools(f.ctx, nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -34,30 +34,23 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	if !foundJobs {
 		t.Fatal("organization tools missing from paginated contract")
 	}
-	create := map[string]any{"content": "项目星河负责人是李明。", "organization_mode": contract.DeferredOrganizationV1}
+	create := map[string]any{"content": "项目星河负责人是李明。"}
 	var made, replay CreateOutput
 	f.decode(f.call("ownward_create", "deferred", create), &made)
 	f.decode(f.call("ownward_create", "deferred", create), &replay)
-	id := made.Result.Information.ID
-	if id != replay.Result.Information.ID || v.calls.Load() != 0 || made.Result.Organization.RequiredAction != "ownward_semantic_jobs" {
+	id := made.ID
+	if id != replay.ID || v.calls.Load() != 0 || made.Organization.Status != "indexing" {
 		t.Fatalf("not a deferred durable receipt: %+v calls=%d", made, v.calls.Load())
 	}
 	var raw ReadOutput
 	f.decode(f.call("ownward_read", "", map[string]any{"id": id}), &raw)
-	if raw.Information.Content != create["content"] {
+	if raw.Content != create["content"] {
 		t.Fatal("original changed")
 	}
 	var search SearchOutput
 	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河"}), &search)
 	if len(search.Results) == 0 || search.Results[0].ID != id {
 		t.Fatal("raw lexical search unavailable", search)
-	}
-	if search.PendingOrganization == nil || search.PendingOrganization.Total != 1 || len(search.PendingOrganization.Assets) != 1 {
-		t.Fatalf("pending organization signal missing: %+v", search.PendingOrganization)
-	}
-	pendingAsset := search.PendingOrganization.Assets[0]
-	if pendingAsset.ID != id || pendingAsset.Status != "pending" || pendingAsset.RequiredAction != "ownward_semantic_jobs" || !strings.Contains(pendingAsset.Excerpt, "星河") || pendingAsset.Revision != 1 {
-		t.Fatalf("pending signal fields wrong: %+v", pendingAsset)
 	}
 	var claimed, retry, busy contract.OrganizationJobResult
 	args := map[string]any{"action": "claim", "request_id": "first", "asset_id": id}
@@ -81,13 +74,13 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	}
 	var work SemanticWorkOutput
 	f.decode(f.call("ownward_semantic_work", "", map[string]any{"asset_ids": []string{id}, "lease": claimed.Claim.Lease}), &work)
-	if len(work.Work) != 1 || work.Work[0].Asset.Content != raw.Information.Content {
+	if len(work.Work) != 1 || work.Work[0].Asset.Content != raw.Content {
 		t.Fatal("claimed work missing", work)
 	}
-	var pendingStatus StatusOutput
-	f.decode(f.call("ownward_status", "", map[string]any{"id": id}), &pendingStatus)
-	if pendingStatus.Organization.RequiredAction != "ownward_semantic_jobs" {
-		t.Fatal("prepared deferred work directs host to legacy protocol", pendingStatus)
+	var pendingStatus contract.InformationRead
+	f.decode(f.call("ownward_read", "", map[string]any{"id": id, "max_runes": 0}), &pendingStatus)
+	if pendingStatus.Organization.Status != "local_vector_ready" {
+		t.Fatal("prepared local vector is not reported", pendingStatus)
 	}
 	old := claimed.Claim.Lease
 	var released contract.OrganizationJobResult
@@ -119,7 +112,7 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	if !f.call("ownward_semantic_submit", "", map[string]any{"submission": altered}).IsError {
 		t.Fatal("completed receipt replay accepted a different result")
 	}
-	if accepted.Organization.Status != "ready" {
+	if accepted.Organization.Status != "organized" {
 		t.Fatal("organization did not complete", accepted)
 	}
 	beforeReplay := v.calls.Load()
@@ -134,22 +127,22 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	}
 	var settled SearchOutput
 	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河"}), &settled)
-	if settled.PendingOrganization == nil || settled.PendingOrganization.Total != 0 || len(settled.PendingOrganization.Assets) != 0 {
-		t.Fatalf("organized asset still pending: %+v", settled.PendingOrganization)
+	if len(settled.Results) == 0 {
+		t.Fatal("organized asset missing from search")
 	}
 	var updated UpdateOutput
-	f.decode(f.call("ownward_update", "correct", map[string]any{"id": id, "expected_revision": 1, "content": "项目星河负责人已改为张华。", "organization_mode": contract.DeferredOrganizationV1}), &updated)
+	f.decode(f.call("ownward_update", "correct", map[string]any{"id": id, "expected_revision": 1, "content": "项目星河负责人已改为张华。"}), &updated)
 	if !f.call("ownward_semantic_submit", "", map[string]any{"submission": sub}).IsError {
 		t.Fatal("old revision lease accepted")
 	}
 	f.decode(f.call("ownward_read", "", map[string]any{"id": id}), &raw)
-	if !strings.Contains(raw.Information.Content, "张华") {
+	if !strings.Contains(raw.Content, "张华") {
 		t.Fatal("correction not directly readable")
 	}
 	var repending SearchOutput
 	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河"}), &repending)
-	if repending.PendingOrganization == nil || repending.PendingOrganization.Total != 1 || repending.PendingOrganization.Assets[0].Revision != 2 {
-		t.Fatalf("updated asset must return to pending: %+v", repending.PendingOrganization)
+	if len(repending.Results) == 0 || repending.Results[0].Revision != 2 {
+		t.Fatal("updated revision missing")
 	}
 }
 
@@ -191,14 +184,14 @@ func TestUnifiedInstantWriteIgnoresHistoricalModeAndSupportsOnDemandOrLeasedCont
 	f := newStreamReplayFixture(t, v)
 	var out CreateBatchOutput
 	f.decode(f.call("ownward_create_batch", "mixed", map[string]any{"items": []any{
-		map[string]any{"content": "延后材料。", "organization_mode": contract.DeferredOrganizationV1},
+		map[string]any{"content": "延后材料。"},
 		map[string]any{"content": "默认材料。"},
 	}}), &out)
 	if len(out.Results) != 2 || v.calls.Load() != 0 {
 		t.Fatalf("foreground batch write must perform zero synchronous embeddings: %+v calls=%d", out, v.calls.Load())
 	}
-	if out.Results[0].Result.Organization.RequiredAction != "ownward_semantic_jobs" || out.Results[1].Result.Organization.RequiredAction != "ownward_semantic_jobs" {
-		t.Fatal("unified required_action wrong", out)
+	if out.Results[0].Result.Organization.Status != "indexing" || out.Results[1].Result.Organization.Status != "indexing" {
+		t.Fatal(out)
 	}
 	// Unclaimed items remain available for on-demand semantic_work AND leased semantic_jobs.
 	var pending SemanticWorkOutput
@@ -208,10 +201,7 @@ func TestUnifiedInstantWriteIgnoresHistoricalModeAndSupportsOnDemandOrLeasedCont
 	}
 	var pendingSignal SearchOutput
 	f.decode(f.call("ownward_search", "", map[string]any{"query": "默认"}), &pendingSignal)
-	if pendingSignal.PendingOrganization == nil || pendingSignal.PendingOrganization.Total != 1 {
-		t.Fatalf("pending signal missing for default work: %+v", pendingSignal.PendingOrganization)
-	}
-	if entry := pendingSignal.PendingOrganization.Assets[0]; entry.RequiredAction != "ownward_semantic_jobs" || entry.ID != out.Results[1].Result.Information.ID {
-		t.Fatalf("default pending entry wrong: %+v", entry)
+	if len(pendingSignal.Results) == 0 || pendingSignal.Results[0].ID != out.Results[1].Result.ID {
+		t.Fatal("default asset missing")
 	}
 }

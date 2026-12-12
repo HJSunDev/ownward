@@ -197,13 +197,13 @@ func TestUnit2LeaseUnclaimedAndReplayRaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	works, err := s.SemanticWorkFor(ctx, []string{createdA.Information.ID})
+	works, err := s.SemanticWorkFor(ctx, []string{createdA.ID})
 	if err != nil || len(works) != 1 {
 		t.Fatalf("unleased SemanticWorkFor failed: %v len=%d", err, len(works))
 	}
 	claimRes, err := s.OrganizationJobs(ctx, contract.OrganizationJobRequest{
 		Action:    "claim",
-		AssetID:   createdA.Information.ID,
+		AssetID:   createdA.ID,
 		RequestID: "claimer-1",
 	})
 	if err != nil || claimRes.Claim == nil {
@@ -212,7 +212,7 @@ func TestUnit2LeaseUnclaimedAndReplayRaces(t *testing.T) {
 	lateSub := semantics.Submission{
 		Schema:     semantics.SubmissionSchema,
 		WorkID:     works[0].ID,
-		AssetID:    createdA.Information.ID,
+		AssetID:    createdA.ID,
 		Revision:   1,
 		Capability: semantics.Capability{ID: "test", Version: "1"},
 		Status:     semantics.SubmissionComplete,
@@ -231,24 +231,28 @@ func TestUnit2LeaseUnclaimedAndReplayRaces(t *testing.T) {
 	subWithDep.ExecutionLease = claimRes.Claim.Lease
 	subWithDep.Analysis.Summary = "阿尔法依赖基准端口 5432"
 	subWithDep.InputAssets = []semantics.CandidateReference{{
-		ID:       createdB.Information.ID,
+		ID:       createdB.ID,
 		Revision: 1,
 		Basis: func() string {
-			r, e := s.ReadInformation(ctx, createdB.Information.ID)
+			r, e := s.ReadInformation(ctx, createdB.ID)
 			if e != nil {
 				t.Fatal(e)
 			}
 			return r.Basis
 		}(),
 	}}
+	if _, err := s.SubmitSemantic(ctx, subWithDep); err == nil {
+		t.Fatal("fresh claimant completed without reading")
+	}
+
 	st, err := s.SubmitSemantic(ctx, subWithDep)
-	if err != nil || st.Status != "ready" {
+	if err != nil || st.Status != "organized" {
 		t.Fatalf("leased submit failed: %v %+v", err, st)
 	}
 	// Replay while valid succeeds idempotently.
 	subReplay := subWithDep
 	subReplay.InputAssets[0].Basis = ""
-	if stReplay, err := s.SubmitSemantic(ctx, subReplay); err != nil || stReplay.Status != "ready" {
+	if stReplay, err := s.SubmitSemantic(ctx, subReplay); err != nil || stReplay.Status != "organized" {
 		t.Fatalf("valid completed lease replay failed: %v %+v", err, stReplay)
 	}
 
@@ -257,7 +261,7 @@ func TestUnit2LeaseUnclaimedAndReplayRaces(t *testing.T) {
 		Content: "更正：基准端口已迁至 5433",
 		Relations: []domain.ExplicitRelation{{
 			Type:     "qualifies",
-			TargetID: createdB.Information.ID,
+			TargetID: createdB.ID,
 		}},
 	})
 	if err != nil {
@@ -280,36 +284,37 @@ func TestUnit2LeaseUnclaimedAndReplayRaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recWorks, err := s.SemanticWorkFor(ctx, []string{createdRec.Information.ID})
+	vec.failDocs.Store(true)
+	recWorks, err := s.SemanticWorkFor(ctx, []string{createdRec.ID})
 	if err != nil || len(recWorks) != 1 {
 		t.Fatalf("recWorks failed: %v", err)
 	}
-	vec.failDocs.Store(true)
+
 	unleasedSub := semantics.Submission{
 		Schema:     semantics.SubmissionSchema,
 		WorkID:     recWorks[0].ID,
-		AssetID:    createdRec.Information.ID,
+		AssetID:    createdRec.ID,
 		Revision:   1,
 		Capability: semantics.Capability{ID: "test", Version: "1"},
 		Status:     semantics.SubmissionComplete,
 		Analysis:   semantics.Analysis{Summary: "无租约已收下语义但缺向量"},
 	}
 	pendSt, err := s.SubmitSemantic(ctx, unleasedSub)
-	if err != nil || pendSt.Status != "pending" {
+	if err != nil || pendSt.Status != "indexing" {
 		t.Fatalf("expected pending state on doc vector outage, got %v %+v", err, pendSt)
 	}
 	vec.failDocs.Store(false)
 	// Targeted unleased SemanticWorkFor recovers the missing vector without re-dispatching AI work!
-	afterWorks, err := s.SemanticWorkFor(ctx, []string{createdRec.Information.ID})
+	afterWorks, err := s.SemanticWorkFor(ctx, []string{createdRec.ID})
 	if err != nil || len(afterWorks) != 0 {
 		t.Fatalf("expected unleased SemanticWorkFor to recover vector with 0 AI redispatch, got err=%v len=%d", err, len(afterWorks))
 	}
-	nowSt, err := s.Organization(createdRec.Information.ID)
-	if err != nil || nowSt.Status != "ready" {
+	nowSt, err := s.Organization(createdRec.ID)
+	if err != nil || nowSt.Status != "organized" {
 		t.Fatalf("expected unleased vector recovery to reach ready, got %v %+v", err, nowSt)
 	}
 	// Unleased completed idempotent replay succeeds with 0 side effects; altered summary returns ErrSemanticConflict.
-	if replaySt, err := s.SubmitSemantic(ctx, unleasedSub); err != nil || replaySt.Status != "ready" {
+	if replaySt, err := s.SubmitSemantic(ctx, unleasedSub); err != nil || replaySt.Status != "organized" {
 		t.Fatalf("unleased completed replay failed: %v %+v", err, replaySt)
 	}
 	conflictSub := unleasedSub
@@ -405,7 +410,7 @@ func TestUnit2ReceiptsAcross4096AndSupersededVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create after 4096 receipts failed: %v", err)
 	}
-	if after4096.Information.ID == "" {
+	if after4096.ID == "" {
 		t.Fatal("missing asset ID after 4096")
 	}
 
@@ -413,12 +418,12 @@ func TestUnit2ReceiptsAcross4096AndSupersededVisibility(t *testing.T) {
 	replayedFirst, err := s2.Create(authCtx2, contract.CreateInput{
 		ClientOperationID: "op-first",
 		Content:           "跨 4096 边界保留的显式幂等资产",
-		OrganizationMode:  contract.DeferredOrganizationV1, // Compatibly ignored in canonical digest!
+		// Compatibly ignored in canonical digest!
 	})
 	if err != nil {
 		t.Fatalf("replay of op-first across 4096 & restart failed: %v", err)
 	}
-	if replayedFirst.Information.ID != first.Information.ID || replayedFirst.Information.Revision != 1 {
+	if replayedFirst.ID != first.ID || replayedFirst.Revision != 1 {
 		t.Fatalf("op-first created duplicate instead of replaying: got %+v want %+v", replayedFirst, first)
 	}
 
@@ -442,7 +447,7 @@ func TestUnit2ReceiptsAcross4096AndSupersededVisibility(t *testing.T) {
 	// 5. Update first asset to rev 2; replaying op-first (which committed rev 1) must report committed-but-superseded WITHOUT creating a new asset!
 	newBody := "已升级到第二版"
 	if _, err := s2.Update(authCtx2, contract.UpdateInput{
-		ID:               first.Information.ID,
+		ID:               first.ID,
 		ExpectedRevision: 1,
 		Content:          &newBody,
 	}); err != nil {
@@ -468,7 +473,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readA1, err := s.ReadInformation(ctx, a1.Information.ID)
+	readA1, err := s.ReadInformation(ctx, a1.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,11 +481,11 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pageA.VectorDegraded || len(pageA.Results) == 0 || pageA.Results[0].ID != a1.Information.ID {
+	if pageA.VectorDegraded || len(pageA.Results) == 0 || pageA.Results[0].ID != a1.ID {
 		t.Fatalf("Sample A search unexpected: %+v", pageA)
 	}
 	hitA1 := pageA.Results[0]
-	if !hitA1.UsableDirectly || hitA1.Basis != readA1.Basis || hitA1.Content != readA1.Information.Content || hitA1.Revision != 1 {
+	if !hitA1.UsableDirectly || hitA1.Basis != readA1.Basis || hitA1.Content != readA1.Content || hitA1.Revision != 1 {
 		t.Fatalf("Sample A direct delivery mismatch: hit=%+v readBasis=%q", hitA1, readA1.Basis)
 	}
 	checks, err := s.CheckInformation(ctx, []string{hitA1.Basis})
@@ -497,7 +502,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 		Content: "星河数据库端口已由 5432 切换为 5433。",
 		Relations: []domain.ExplicitRelation{{
 			Type:     "qualifies",
-			TargetID: a2.Information.ID,
+			TargetID: a2.ID,
 		}},
 	})
 	if err != nil {
@@ -513,9 +518,9 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	}
 	foundA2 := false
 	for _, item := range pageB.Results {
-		if item.ID == a2.Information.ID {
+		if item.ID == a2.ID {
 			foundA2 = true
-			if item.UsableDirectly || item.Basis != "" || len(item.Clarifications) == 0 || item.Clarifications[0].SourceID != a3.Information.ID {
+			if item.UsableDirectly || item.Basis != "" || len(item.Clarifications) == 0 || item.Clarifications[0].SourceID != a3.ID {
 				t.Fatalf("Sample B A2 must be usable_directly=false with clarification->A3 and empty basis: %+v", item)
 			}
 		}
@@ -533,7 +538,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 		Content: "昆仑集群仲裁节点联动手册 B2。",
 		Relations: []domain.ExplicitRelation{{
 			Type:     "supports",
-			TargetID: b1.Information.ID,
+			TargetID: b1.ID,
 		}},
 	})
 	if err != nil {
@@ -543,7 +548,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	if err := s.DrainShortVectors(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{b1.Information.ID, b2.Information.ID} {
+	for _, id := range []string{b1.ID, b2.ID} {
 		ws, wErr := s.SemanticWorkFor(ctx, []string{id})
 		if wErr != nil || len(ws) != 1 {
 			t.Fatalf("work for %s: %v", id, wErr)
@@ -611,23 +616,23 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	}
 
 	// Verify stateless nav3: zero SQLite writes + evidence_search + evidence_read at rune 9,500!
-	navRes, err := s.Navigate(ctx, []string{b1.Information.ID}, nil, 2, 1)
+	navRes, err := s.Navigate(ctx, []string{b1.ID}, nil, 2, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(navRes.Edges) == 0 {
 		t.Fatalf("expected navigation edge from B1<->B2, got %+v", navRes)
 	}
-	evRefs, err := s.SearchEvidence(ctx, contract.EvidenceSearchInput{SourceID: b3.Information.ID, Query: "关键熔断阈值 98.75%", Limit: 3})
+	evRefs, err := s.SearchEvidence(ctx, contract.EvidenceSearchInput{SourceID: b3.ID, Query: "关键熔断阈值 98.75%", Limit: 3})
 	if err != nil || len(evRefs) == 0 {
 		t.Fatalf("evidence_search on 18 KiB B3 failed: %v %+v", err, evRefs)
 	}
 	evRead, err := s.ReadEvidenceWithBasis(ctx, evRefs[0].ID)
-	if err != nil || !strings.Contains(evRead.Evidence.Content, "98.75%") {
+	if err != nil || !strings.Contains(evRead.Text, "98.75%") {
 		t.Fatalf("evidence_read failed to retrieve rune 9,500 threshold: %v %+v", err, evRead)
 	}
 
-	// --- Counterexample S1: 0 inline items, extreme 60-clarification item #1, srch1: pagination & mode-flip/epoch rejection ---
+	// --- Counterexample S1: 0 inline items, extreme 60-clarification item #1, srch2: pagination & mode-flip/epoch rejection ---
 	extremeTarget, err := s.Create(ctx, contract.CreateInput{
 		Content: "玄武极端定位卡主记录🎯 " + strings.Repeat("超两千字节长正文内容片段。", 160),
 		Contexts: []domain.Context{
@@ -643,7 +648,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 			Content: fmt.Sprintf("针对玄武极端主记录的外部更正说明 #%02d", i),
 			Relations: []domain.ExplicitRelation{{
 				Type:     "qualifies",
-				TargetID: extremeTarget.Information.ID,
+				TargetID: extremeTarget.ID,
 			}},
 		}); err != nil {
 			t.Fatal(err)
@@ -672,8 +677,8 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawExtreme), &s1Page1); err != nil {
 		t.Fatalf("S1 page 1 invalid JSON: %v", err)
 	}
-	if !s1Page1.Incomplete || !strings.HasPrefix(s1Page1.NextCursor, "srch1:") {
-		t.Fatalf("expected S1 page 1 incomplete with srch1: cursor, got incomplete=%v cursor=%q count=%d", s1Page1.Incomplete, s1Page1.NextCursor, len(s1Page1.Results))
+	if !s1Page1.Incomplete || !strings.HasPrefix(s1Page1.NextCursor, "srch2:") {
+		t.Fatalf("expected S1 page 1 incomplete with srch2: cursor, got incomplete=%v cursor=%q count=%d", s1Page1.Incomplete, s1Page1.NextCursor, len(s1Page1.Results))
 	}
 
 	// Also verify buildMinimalLocatorJSON directly on the 60-clarification item produces <= 4,096 units with has_unshown_clarifications=true!
@@ -681,11 +686,11 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	_ = db.WithSnapshot(ctx, func(snapCtx context.Context) error {
 		st, _ := db.RetrievalStamp(snapCtx)
 		snapGen = st.Generation
-		res, m, err := s.compactStreaming(snapCtx, snapGen, extremeTarget.Information.ID, 1.0, []string{"lexical"})
+		res, m, prefix, err := s.compactSearchRoot(snapCtx, snapGen, extremeTarget.ID, 1.0, []string{"lexical"}, 514, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		qs, err := s.inspectHitQualifiersAndBasis(snapCtx, m, 0, 0)
+		qs, err := s.inspectHitQualifiersAndBasis(snapCtx, m, prefix, 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -758,8 +763,10 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 		t.Fatalf("expected ErrSearchSnapshotChanged on lexical_only -> hybrid recovery flip, got %v", err)
 	}
 
-	// Store epoch change on continuation MUST return ErrSearchSnapshotChanged!
-	if _, err := s.Create(ctx, contract.CreateInput{Content: "触发库纪元变化的新增记录"}); err != nil {
+	// A change to the ranked asset must invalidate the original continuation.
+	replacement := "different terms for this formerly ranked document"
+	hit := s1Page1.Results[0]
+	if _, err := s.Update(ctx, contract.UpdateInput{ID: hit.ID, ExpectedRevision: hit.Revision, Content: &replacement}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.SearchPage(ctx, contract.SearchInput{
@@ -767,7 +774,7 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 		Limit:  100,
 		Cursor: s1Page1.NextCursor,
 	}); !errors.Is(err, contract.ErrSearchSnapshotChanged) {
-		t.Fatalf("expected ErrSearchSnapshotChanged after concurrent write bumped asset_epoch, got %v", err)
+		t.Fatalf("expected ErrSearchSnapshotChanged after a ranked asset changed, got %v", err)
 	}
 
 	// Verify multi-page nav3: writes ZERO rows to navigation_cursors and fits <= 64 KiB!
@@ -776,24 +783,24 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 			Content: fmt.Sprintf("导航邻接节点 #%d", i),
 			Relations: []domain.ExplicitRelation{{
 				Type:     "supports",
-				TargetID: b1.Information.ID,
+				TargetID: b1.ID,
 			}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ws, _ := s.SemanticWorkFor(ctx, []string{nb.Information.ID})
+		ws, _ := s.SemanticWorkFor(ctx, []string{nb.ID})
 		_, _ = s.SubmitSemantic(ctx, semantics.Submission{
 			Schema:     semantics.SubmissionSchema,
 			WorkID:     ws[0].ID,
-			AssetID:    nb.Information.ID,
+			AssetID:    nb.ID,
 			Revision:   1,
 			Capability: semantics.Capability{ID: "test", Version: "1"},
 			Status:     semantics.SubmissionComplete,
-			Analysis:   semantics.Analysis{Summary: nb.Information.Content},
+			Analysis:   semantics.Analysis{Summary: fmt.Sprintf("导航邻接节点 #%d", i)},
 		})
 	}
-	navPage1, err := s.Navigate(ctx, []string{b1.Information.ID}, nil, 2, 2)
+	navPage1, err := s.Navigate(ctx, []string{b1.ID}, nil, 2, 2)
 	if err != nil || !navPage1.Incomplete || !strings.HasPrefix(navPage1.Continuation, "nav3:") {
 		t.Fatalf("expected nav3: continuation on multi-edge navigate, got err=%v res=%+v", err, navPage1)
 	}
@@ -804,16 +811,28 @@ func TestUnit2SearchSamplesABC_S1_NonBMP_And_StatelessNav3(t *testing.T) {
 	if err != nil || len(navPage2.Edges) == 0 {
 		t.Fatalf("nav3 continuation failed: %v %+v", err, navPage2)
 	}
-	// Tampered nav3 token rejected; epoch change returns ErrNavigationExpired!
+	// Unrelated publication keeps the DFS position; changing its actual root invalidates it.
 	if _, err := s.Navigate(ctx, []string{navPage1.Continuation + "tampered"}, nil, 2, 2); err == nil {
-		t.Fatal("expected tampered nav3 cursor to fail")
+		t.Fatal("tampered navigation cursor accepted")
 	}
-	if _, err := s.Create(ctx, contract.CreateInput{Content: "使导航游标过期的写入"}); err != nil {
+	if _, err := s.Create(ctx, contract.CreateInput{Content: "unrelated material"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Navigate(ctx, []string{navPage1.Continuation}, nil, 2, 2); !errors.Is(err, boundedstore.ErrNavigationExpired) {
-		t.Fatalf("expected ErrNavigationExpired after epoch bump, got %v", err)
+	if next, err := s.Navigate(ctx, []string{navPage1.Continuation}, nil, 2, 2); err != nil || len(next.Edges) == 0 {
+		t.Fatal("unchanged path expired", next, err)
 	}
+	head, err := s.Store.ReadAssetMeta(ctx, b1.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedRoot := "changed root after navigation"
+	if _, err = s.Update(ctx, contract.UpdateInput{ID: b1.ID, ExpectedRevision: head.Revision, Content: &changedRoot}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Navigate(ctx, []string{navPage1.Continuation}, nil, 2, 2); !errors.Is(err, boundedstore.ErrNavigationExpired) {
+		t.Fatalf("changed path accepted: %v", err)
+	}
+
 }
 
 type hookShortVecEmbedder struct {
@@ -920,7 +939,7 @@ func TestUnit2R2PerPageDirectDeliveryBoundedScratchAndLeaseWake(t *testing.T) {
 			Content: qText,
 			Relations: []domain.ExplicitRelation{{
 				Type:     "qualifies",
-				TargetID: manyQualTarget.Information.ID,
+				TargetID: manyQualTarget.ID,
 				Selector: &domain.TextSelector{Exact: anchor},
 			}},
 		}); err != nil {
@@ -946,7 +965,7 @@ func TestUnit2R2PerPageDirectDeliveryBoundedScratchAndLeaseWake(t *testing.T) {
 	curHuge := hugePage
 	for step := 0; step < 4; step++ {
 		for _, r := range curHuge.Results {
-			if r.ID == manyQualTarget.Information.ID {
+			if r.ID == manyQualTarget.ID {
 				foundManyQual = true
 				if r.UsableDirectly || !r.HasUnshownClarifications {
 					t.Fatalf("expected manyQualTarget usable_directly=false & has_unshown_clarifications=true, got %+v", r)
@@ -981,7 +1000,7 @@ func TestUnit2R2PerPageDirectDeliveryBoundedScratchAndLeaseWake(t *testing.T) {
 	}
 	claim1, err := sWake.OrganizationJobs(ctxWake, contract.OrganizationJobRequest{
 		Action:       "claim",
-		AssetID:      leasedShort.Information.ID,
+		AssetID:      leasedShort.ID,
 		RequestID:    "short-lease-1s",
 		LeaseSeconds: 1,
 	})
@@ -1028,7 +1047,7 @@ func TestUnit2R2PerPageDirectDeliveryBoundedScratchAndLeaseWake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raceAssetID.Store(raceItem.Information.ID)
+	raceAssetID.Store(raceItem.ID)
 	sWake.wakeShortVectors()
 	time.Sleep(300 * time.Millisecond)
 	vecWake.onDocs = nil
@@ -1065,7 +1084,7 @@ func TestUnit2R3WholePage256KiBAndInterQueryLeaseExpiry(t *testing.T) {
 	searchPeakScratchBytes.Store(0)
 	searchPeakLiveBytes.Store(0)
 	rawByID := mustRawStreamJSON(t, ctx, s, "ownward_search", map[string]any{
-		"query": created44k.Information.ID,
+		"query": created44k.ID,
 		"limit": 10,
 	})
 	peakLive44k := searchPeakLiveBytes.Load()
@@ -1157,7 +1176,7 @@ func TestUnit2R3WholePage256KiBAndInterQueryLeaseExpiry(t *testing.T) {
 	}
 	gapClaim, err := sGap.OrganizationJobs(ctxGap, contract.OrganizationJobRequest{
 		Action:       "claim",
-		AssetID:      gapAsset.Information.ID,
+		AssetID:      gapAsset.ID,
 		RequestID:    "gap-lease-1s",
 		LeaseSeconds: 1,
 	})
@@ -1193,7 +1212,7 @@ func TestUnit2R3WholePage256KiBAndInterQueryLeaseExpiry(t *testing.T) {
 }
 
 func TestUnit2R4SingleItemCursor48kAndForegroundPreemptResume(t *testing.T) {
-	// --- 1. R3 Major #1: 44,000 AND 46,306 CJK chars with context filter + limit=2 (526-unit srch1: cursor) stay strictly <= 48,000 units! ---
+	// --- 1. R3 Major #1: 44,000 AND 46,306 CJK chars with context filter + limit=2 (526-unit srch2: cursor) stay strictly <= 48,000 units! ---
 	vec := &hookShortVecEmbedder{HashForTesting: embedding.HashForTesting{Dimensions: 512}}
 	s, _, _, ctx := openUnit2ProductionBudgetCore(t, vec)
 
@@ -1252,7 +1271,7 @@ func TestUnit2R4SingleItemCursor48kAndForegroundPreemptResume(t *testing.T) {
 					t.Fatalf("expected 46306-unit %s item %s downgraded to compact locator without partial basis, got %+v", tag, item.ID, item)
 				}
 				readVal, rErr := s.ReadInformation(ctx, item.ID)
-				if rErr != nil || !strings.Contains(readVal.Information.Content, tag) {
+				if rErr != nil || !strings.Contains(readVal.Content, tag) {
 					t.Fatalf("%s ReadInformation(%s) failed: %v", tag, item.ID, rErr)
 				}
 			}
@@ -1282,7 +1301,7 @@ func TestUnit2R4SingleItemCursor48kAndForegroundPreemptResume(t *testing.T) {
 	}
 	preClaim, err := sPre.OrganizationJobs(ctxPre, contract.OrganizationJobRequest{
 		Action:       "claim",
-		AssetID:      preItem.Information.ID,
+		AssetID:      preItem.ID,
 		RequestID:    "preempt-lease-1s",
 		LeaseSeconds: 1,
 	})

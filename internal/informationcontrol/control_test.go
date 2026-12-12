@@ -108,7 +108,7 @@ func TestControlRevisionBlocksInflightWhilePurgeIsolatesUnrelatedWrites(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = executePurgeAssetForTest(t, p, ctx, "epoch-bump", []contract.PurgeTarget{{ID: asset.Information.ID, ExpectedRevision: 1}})
+	_ = executePurgeAssetForTest(t, p, ctx, "epoch-bump", []contract.PurgeTarget{{ID: asset.ID, ExpectedRevision: 1}})
 	// Unrelated in-flight write across Purge(A) MUST NOT be aborted by A's DeletionRevision bump (§4.2.4 #1 ⑤)!
 	wroteUnrelated := false
 	if err := contract.Commit(boundUnrelated, func() error { wroteUnrelated = true; return nil }); err != nil || !wroteUnrelated {
@@ -128,7 +128,6 @@ func TestControlRevisionBlocksInflightWhilePurgeIsolatesUnrelatedWrites(t *testi
 	if _, err := env.authority.CompareAndSwapControl(prevRev, curState); err != nil {
 		t.Fatal(err)
 	}
-	c.NotifyChanged()
 	wroteStaleCtrl := false
 	if err := contract.Commit(boundCtrl, func() error { wroteStaleCtrl = true; return nil }); err == nil || wroteStaleCtrl {
 		t.Fatal("inflight commit succeeded across ControlState.Revision bump")
@@ -147,7 +146,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := p.Create(owner, contract.CreateInput{Content: "依赖资料", Relations: []domain.ExplicitRelation{{Type: "related_to", TargetID: first.Information.ID}}})
+	second, err := p.Create(owner, contract.CreateInput{Content: "依赖资料", Relations: []domain.ExplicitRelation{{Type: "related_to", TargetID: first.ID}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,14 +154,14 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	works, err := p.SemanticWorkFor(owner, []string{second.Information.ID, third.Information.ID})
+	works, err := p.SemanticWorkFor(owner, []string{second.ID, third.ID})
 	if err != nil || len(works) != 2 {
 		t.Fatalf("SemanticWorkFor: %v %#v", err, works)
 	}
 	byAsset := map[string]semantics.Work{works[0].Asset.ID: works[0], works[1].Asset.ID: works[1]}
-	wSecond := byAsset[second.Information.ID]
+	wSecond := byAsset[second.ID]
 	if _, err := p.SubmitSemantic(owner, semantics.Submission{
-		Schema: semantics.SubmissionSchema, WorkID: wSecond.ID, AssetID: second.Information.ID, Revision: 1,
+		Schema: semantics.SubmissionSchema, WorkID: wSecond.ID, AssetID: second.ID, Revision: 1,
 		Capability: semantics.Capability{ID: "fixture", Version: "v1"}, Status: semantics.SubmissionComplete,
 		Analysis: semantics.Analysis{
 			Summary: secret,
@@ -171,17 +170,17 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 				Units:  []semantics.SemanticUnit{{ID: "u", Statement: secret}},
 				Links: []semantics.GroundedLink{{
 					Type: "related_to", Meaning: secret,
-					Source: semantics.GraphEndpoint{AssetID: second.Information.ID, UnitID: "u"},
-					Target: semantics.GraphEndpoint{AssetID: first.Information.ID},
+					Source: semantics.GraphEndpoint{AssetID: second.ID, UnitID: "u"},
+					Target: semantics.GraphEndpoint{AssetID: first.ID},
 				}},
 			},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	wThird := byAsset[third.Information.ID]
+	wThird := byAsset[third.ID]
 	if _, err := p.SubmitSemantic(owner, semantics.Submission{
-		Schema: semantics.SubmissionSchema, WorkID: wThird.ID, AssetID: third.Information.ID, Revision: 1,
+		Schema: semantics.SubmissionSchema, WorkID: wThird.ID, AssetID: third.ID, Revision: 1,
 		Capability: semantics.Capability{ID: "fixture", Version: "v1"}, Status: semantics.SubmissionComplete,
 		Analysis: semantics.Analysis{Summary: "独立资料已整理"},
 	}); err != nil {
@@ -189,20 +188,20 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	}
 	undelivered, err := env.kernel.ExecuteStream(owner, contract.StreamRequest{
 		Operation: "ownward_read",
-		Arguments: boundedstore.StringSource(`{"id":"` + first.Information.ID + `"}`),
+		Arguments: boundedstore.StringSource(`{"id":"` + first.ID + `"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	front := time.Now()
-	op := executePurgeAssetForTest(t, p, owner, "forget-1", []contract.PurgeTarget{{ID: first.Information.ID, ExpectedRevision: 1}})
+	op := executePurgeAssetForTest(t, p, owner, "forget-1", []contract.PurgeTarget{{ID: first.ID, ExpectedRevision: 1}})
 	purgeOpID := op.OperationID
 	if op.State != "cleaning" && op.State != "completed" {
 		t.Fatalf("unexpected state %s", op.State)
 	}
 	frontLatency := time.Since(front)
-	if _, err := p.Read(owner, first.Information.ID); err == nil {
+	if _, err := p.Read(owner, first.ID); err == nil {
 		t.Fatal("擦除后仍可读取")
 	}
 	deadline := time.After(5 * time.Second)
@@ -227,7 +226,7 @@ func TestForgetCleansCopiesWithoutModelAndPreservesUnrelatedQuality(t *testing.T
 	if err != nil || len(thirdHits) != 1 || thirdHits[0].Summary != "独立资料已整理" {
 		t.Fatalf("无关资料组织质量被改动: %#v %v", thirdHits, err)
 	}
-	if _, err := p.Read(owner, second.Information.ID); err != nil {
+	if _, err := p.Read(owner, second.ID); err != nil {
 		t.Fatal("依赖失效误删其他原文", err)
 	}
 	secondHits, err := p.Search(owner, contract.SearchInput{Query: "依赖资料", Limit: 5})
@@ -271,7 +270,7 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	op := executePurgeAssetForTest(t, p, ctx, "pre-backup-purge", []contract.PurgeTarget{{ID: erased.Information.ID, ExpectedRevision: 1}})
+	op := executePurgeAssetForTest(t, p, ctx, "pre-backup-purge", []contract.PurgeTarget{{ID: erased.ID, ExpectedRevision: 1}})
 	preBackupOpID := op.OperationID
 	deadline := time.After(5 * time.Second)
 	for op.State != "completed" {
@@ -323,15 +322,15 @@ func TestDualRestoreRegeneratesInstanceIDAndConfirmSecretPreservingTombstones(t 
 	if sec1 == origSecret || sec2 == origSecret || sec1 == sec2 {
 		t.Fatal("expected distinct 256-bit confirm_secrets across source and dual restores")
 	}
-	if _, err := p1.Read(ctx, created.Information.ID); err != nil {
+	if _, err := p1.Read(ctx, created.ID); err != nil {
 		t.Fatalf("restored survivor asset unreadable: %v", err)
 	}
-	if _, err := p1.Read(ctx, erased.Information.ID); err == nil {
+	if _, err := p1.Read(ctx, erased.ID); err == nil {
 		t.Fatal("purged asset resurrected after restore")
 	}
 	// Purge on restored instance 1 MUST NOT erase survivor on restored instance 2!
-	_ = executePurgeAssetForTest(t, p1, ctx, "r1-only-purge", []contract.PurgeTarget{{ID: created.Information.ID, ExpectedRevision: 1}})
-	if _, err := p2.Read(ctx, created.Information.ID); err != nil {
+	_ = executePurgeAssetForTest(t, p1, ctx, "r1-only-purge", []contract.PurgeTarget{{ID: created.ID, ExpectedRevision: 1}})
+	if _, err := p2.Read(ctx, created.ID); err != nil {
 		t.Fatalf("purge on restored instance 1 affected restored instance 2: %v", err)
 	}
 }
@@ -348,7 +347,7 @@ func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := p.SemanticWorkFor(ctx, []string{second.Information.ID})
+	w, err := p.SemanticWorkFor(ctx, []string{second.ID})
 	if err != nil || len(w) != 1 {
 		t.Fatal(err)
 	}
@@ -362,8 +361,8 @@ func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
 				Units:  []semantics.SemanticUnit{{ID: "condition"}},
 				Links: []semantics.GroundedLink{{
 					Type: "applies_in", Meaning: "Beacon's indoor restriction applies to its use by Lumen",
-					Source: semantics.GraphEndpoint{AssetID: first.Information.ID},
-					Target: semantics.GraphEndpoint{AssetID: second.Information.ID, UnitID: "condition"},
+					Source: semantics.GraphEndpoint{AssetID: first.ID},
+					Target: semantics.GraphEndpoint{AssetID: second.ID, UnitID: "condition"},
 				}},
 			},
 		},
@@ -371,13 +370,13 @@ func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
 	if _, err = p.SubmitSemantic(ctx, input); err != nil {
 		t.Fatal(err)
 	}
-	nav, err := p.Navigate(ctx, []string{first.Information.ID}, nil, 1, 10)
+	nav, err := p.Navigate(ctx, []string{first.ID}, nil, 1, 10)
 	if err != nil || len(nav.Edges) != 1 {
 		t.Fatalf("expected 1 graph edge before forget: %#v %v", nav, err)
 	}
-	_ = executePurgeAssetForTest(t, p, ctx, "forget-graph", []contract.PurgeTarget{{ID: first.Information.ID, ExpectedRevision: 1}})
+	_ = executePurgeAssetForTest(t, p, ctx, "forget-graph", []contract.PurgeTarget{{ID: first.ID, ExpectedRevision: 1}})
 	for attempt := 0; attempt < 10; attempt++ {
-		nav, err = p.Navigate(ctx, []string{second.Information.ID}, nil, 1, 10)
+		nav, err = p.Navigate(ctx, []string{second.ID}, nil, 1, 10)
 		if err == nil || !strings.Contains(err.Error(), "检索资料已变化") {
 			break
 		}
@@ -386,7 +385,7 @@ func TestSharedGraphStopsAtForgetAndPreservesDependentOriginal(t *testing.T) {
 	if err != nil || len(nav.Edges) != 0 {
 		t.Fatalf("forgotten graph endpoint remained: %#v %v", nav, err)
 	}
-	if _, err = p.Read(ctx, second.Information.ID); err != nil {
+	if _, err = p.Read(ctx, second.ID); err != nil {
 		t.Fatal("dependent original was deleted", err)
 	}
 	if _, err = p.SubmitSemantic(ctx, input); err == nil {

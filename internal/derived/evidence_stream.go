@@ -3,12 +3,11 @@ package derived
 import (
 	"bufio"
 	"io"
-	"strings"
 	"unicode/utf8"
 )
 
 func EvidenceStreamMatches(unit EvidenceUnit, digest string) bool {
-	return unit.ID == encodeEvidenceIdentity(evidenceIdentity{SourceID: unit.SourceID, SourceRevision: unit.SourceRevision, StartRune: unit.StartRune, EndRune: unit.EndRune, StartByte: unit.StartByte, EndByte: unit.EndByte, ContentSHA256: digest}, strings.HasPrefix(unit.ID, evidenceIDPrefix))
+	return unit.ID == encodeReferenceLike(unit.ID, evidenceIdentity{SourceID: unit.SourceID, SourceRevision: unit.SourceRevision, StartRune: unit.StartRune, EndRune: unit.EndRune, StartByte: unit.StartByte, EndByte: unit.EndByte, ContentSHA256: digest})
 }
 
 // WalkEvidenceRanges is the streaming form of EvidenceRanges. It retains a

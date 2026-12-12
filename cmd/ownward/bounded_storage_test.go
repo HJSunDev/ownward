@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -49,7 +48,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		check(err)
 		mux := http.NewServeMux()
-		mux.Handle("/capabilities", server.HTTPHandler())
+		mux.Handle("/mcp", server.HTTPHandler())
 		h := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go h.Serve(listener)
 		defer h.Close()
@@ -74,7 +73,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 		}
 		server := mcpserver.NewStreamingStorage(product, "unit-one", dir, budget, 256*resourcebudget.MiB)
 		mux := http.NewServeMux()
-		mux.Handle("/capabilities", server.HTTPHandler())
+		mux.Handle("/mcp", server.HTTPHandler())
 		mux.HandleFunc("/vectors", func(w http.ResponseWriter, r *http.Request) {
 			for _, query := range []string{"Which source explains the project conditions?", strings.Repeat("reason ", 450)} {
 				if _, err := model.EmbedQuery(r.Context(), query); err != nil {
@@ -107,7 +106,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 	}
 	transport := &connectorTransport{base: http.DefaultTransport}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ownward-connector", Version: "unit-one"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: os.Getenv("OWNWARD_BOUND_ENDPOINT") + "/capabilities", HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: os.Getenv("OWNWARD_BOUND_ENDPOINT") + "/mcp", HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true}, nil)
 	check(err)
 	defer session.Close()
 	scope, err := configureStreamingConnector(transport, session.InitializeResult(), dir)
@@ -120,13 +119,7 @@ func TestBoundedStorageProcess(t *testing.T) {
 		check(err)
 		copy := *tool
 		proxy.AddTool(&copy, func(ctx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			var args json.RawMessage = r.Params.Arguments
-			if r.Params.Name == "ownward_create" || r.Params.Name == "ownward_create_batch" || r.Params.Name == "ownward_update" {
-				if _, err := requestMutationDigest(ctx, r.Params.Name, args); err != nil {
-					return nil, err
-				}
-			}
-			return session.CallTool(ctx, &mcp.CallToolParams{Name: r.Params.Name, Arguments: args, Meta: r.Params.Meta})
+			return session.CallTool(ctx, &mcp.CallToolParams{Name: r.Params.Name, Arguments: r.Params.Arguments, Meta: r.Params.Meta})
 		})
 	}
 	check(runConnectorIO(ctx, proxy, scope, os.Stdin, os.Stdout))

@@ -129,18 +129,18 @@ func withOp(t *testing.T, ctx context.Context, store *boundedstore.Store, id str
 
 func TestRejectedSemanticSubmissionCannotWriteDerivedOrganization(t *testing.T) {
 	ctx, service, store := openAuthenticatedStreaming(t)
-	target, err := service.Create(withOp(t, ctx, store, "op-target"), CreateInput{Kind: domain.KindKnowledge, Content: "trusted target"})
+	target, err := service.Create(withOp(t, ctx, store, "op-target"), CreateInput{Content: "trusted target"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	source, err := service.Create(withOp(t, ctx, store, "op-source"), CreateInput{
-		Kind: domain.KindKnowledge, Content: "trusted source",
-		Relations: []domain.ExplicitRelation{{Type: "related_to", TargetID: target.Information.ID}},
+		Content:   "trusted source",
+		Relations: []domain.ExplicitRelation{{Type: "related_to", TargetID: target.ID}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	works, err := service.SemanticWorkFor(ctx, []string{source.Information.ID})
+	works, err := service.SemanticWorkFor(ctx, []string{source.ID})
 	if err != nil || len(works) != 1 {
 		t.Fatalf("expected pending semantic work, got %#v err=%v", works, err)
 	}
@@ -160,12 +160,12 @@ func TestRejectedSemanticSubmissionCannotWriteDerivedOrganization(t *testing.T) 
 	if _, err := service.SubmitSemantic(ctx, forged); err == nil {
 		t.Fatal("forged non-candidate target relation was accepted")
 	}
-	orgState, err := service.Organization(source.Information.ID)
+	orgState, err := service.Organization(source.ID)
 	if err != nil || orgState.Status != "pending" {
 		t.Fatalf("rejected semantic submission altered pending organization state: %#v err=%v", orgState, err)
 	}
-	authoritative, err := service.Read(ctx, source.Information.ID)
-	if err != nil || authoritative.Content != "trusted source" || len(authoritative.Relations) != 1 || authoritative.Relations[0].TargetID != target.Information.ID {
+	authoritative, err := service.Read(ctx, source.ID)
+	if err != nil || authoritative.Content != "trusted source" || len(authoritative.Relations) != 1 || authoritative.Relations[0].TargetID != target.ID {
 		t.Fatalf("semantic submission changed authoritative asset: %#v %v", authoritative, err)
 	}
 	if _, err := service.Read(ctx, "forged-target"); err == nil {

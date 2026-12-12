@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -286,21 +285,7 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 		return res, pErr
 	}
 	if request.Operation == "ownward_read" {
-		id, err := fieldString(args, "id", 256)
-		if err != nil {
-			return nil, err
-		}
-		var options contract.ReadOptions
-		value, present, err := args.Field("include_original")
-		if err != nil {
-			return nil, err
-		}
-		if present {
-			if err = value.DecodeSmall(&options.IncludeOriginal, 8); err != nil || value.Kind == 'n' {
-				return nil, errors.New("include_original 必须是布尔值")
-			}
-		}
-		return s.deliver(ctx, []contract.MutationOutcome{{Asset: contract.AssetVersion{ID: strings.TrimSpace(id)}}}, true, false, options)
+		return s.readTool(ctx, args)
 	}
 	if request.Operation != "ownward_create" && request.Operation != "ownward_create_batch" && request.Operation != "ownward_update" {
 		return nil, errors.New("该流式端口不承担此操作")
@@ -321,7 +306,7 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 	if receipt, found, err := s.Store.MutationReceipt(ctx, op); err != nil {
 		return nil, err
 	} else if found {
-		return s.deliver(ctx, receipt.Results, false, request.Operation == "ownward_create_batch")
+		return s.mutationResult(ctx, op, request.Operation, args, receipt.Results)
 	}
 	var inputs []streamjson.Node
 	if request.Operation == "ownward_create_batch" {
@@ -374,7 +359,7 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 		return nil, errors.New("提交后缺少操作回执")
 	}
 	s.wakeShortVectors()
-	return s.deliver(ctx, actual.Results, false, request.Operation == "ownward_create_batch")
+	return s.mutationResult(ctx, op, request.Operation, args, actual.Results)
 }
 
 func (s *StreamingAssets) bindWriteOperation(ctx context.Context, operation string, root streamjson.Node) (context.Context, contract.OperationIdentity, error) {
@@ -627,99 +612,4 @@ func WithOrganizationWorker(ctx context.Context) context.Context {
 func isOrganizationWorker(ctx context.Context) bool {
 	ok, _ := ctx.Value(organizationWorkerKey{}).(bool)
 	return ok
-}
-
-func (s *StreamingAssets) deliver(ctx context.Context, outcomes []contract.MutationOutcome, read, batch bool, options ...contract.ReadOptions) (*contract.StreamResult, error) {
-	return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
-		if batch {
-			if _, err := io.WriteString(w, `{"results":[`); err != nil {
-				return err
-			}
-		}
-		for i, outcome := range outcomes {
-			if batch && i > 0 {
-				if _, err := io.WriteString(w, ","); err != nil {
-					return err
-				}
-			}
-			if outcome.Error != "" {
-				if !batch {
-					return errors.New(outcome.Error)
-				}
-				b, _ := json.Marshal(map[string]string{"error": outcome.Error})
-				if _, err := w.Write(b); err != nil {
-					return err
-				}
-				continue
-			}
-			meta, err := s.Store.ReadAssetMeta(ctx, outcome.Asset.ID, outcome.Asset.Revision)
-			if err != nil {
-				if !read && errors.Is(err, boundedstore.ErrNotFound) {
-					if batch {
-						b, _ := json.Marshal(map[string]string{"error": "操作已提交，原结果已更新或遗忘"})
-						if _, err := w.Write(b); err != nil {
-							return err
-						}
-						continue
-					}
-					return errors.New("操作已提交，原结果已更新或遗忘")
-				}
-				return err
-			}
-			if !read {
-				if _, err = io.WriteString(w, `{"result":`); err != nil {
-					return err
-				}
-			}
-			if _, err = io.WriteString(w, `{"information":`); err != nil {
-				return err
-			}
-			hash := sha256.New()
-			runes, err := s.writeInformation(ctx, io.MultiWriter(w, hash), meta)
-			if err != nil {
-				return err
-			}
-			if read {
-				if err = s.writeOriginal(ctx, w, meta.ID, len(options) > 0 && options[0].IncludeOriginal); err != nil {
-					return err
-				}
-				if err = s.writeReadBasis(ctx, w, meta, hex.EncodeToString(hash.Sum(nil)), runes); err != nil {
-					return err
-				}
-			} else {
-				state := OrganizationState{Status: "not_enabled"}
-				if s.Embedder != nil {
-					state = OrganizationState{Status: "pending", Provider: "external-semantic-capability", RequiredAction: "ownward_semantic_jobs"}
-					if generation, _, e := s.Store.Generation(ctx); e == nil {
-						if v, e := s.Store.CurrentOrganization(ctx, generation, meta.ID); e == nil {
-							record, e := s.Store.RecordHeader(ctx, v)
-							if e != nil {
-								return e
-							}
-							state = organizationState(record)
-						}
-					}
-					if managed, e := s.Store.DeferredOrganization(ctx, meta.ID); e != nil {
-						return e
-					} else if managed && state.Status == "pending" {
-						state.RequiredAction = "ownward_semantic_jobs"
-					}
-				}
-				if _, err = io.WriteString(w, `,"organization":`); err != nil {
-					return err
-				}
-				if err = writeJSON(w, state); err != nil {
-					return err
-				}
-				if _, err = io.WriteString(w, "}}"); err != nil {
-					return err
-				}
-			}
-		}
-		if batch {
-			_, err := io.WriteString(w, "]}")
-			return err
-		}
-		return nil
-	})
 }

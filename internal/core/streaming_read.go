@@ -1,18 +1,14 @@
 package core
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
-	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/streamjson"
@@ -26,71 +22,6 @@ type runeCounter struct {
 // Retained evidence is discoverable on every read, but its potentially large
 // payload is streamed only on request. The enclosing delivery guards both
 // representations with the same source epoch and current authorization.
-func (s *StreamingAssets) writeOriginal(ctx context.Context, w io.Writer, id string, include bool) error {
-	revision, ref, err := s.Store.OriginalIdentity(ctx, id, false)
-	if err != nil || revision == 0 {
-		return err
-	}
-	if _, err = io.WriteString(w, `,"original":{"revision":`); err != nil {
-		return err
-	}
-	if err = writeJSON(w, revision); err != nil {
-		return err
-	}
-	if _, err = io.WriteString(w, `,"original_ref":`); err != nil {
-		return err
-	}
-	if err = writeJSON(w, ref); err != nil {
-		return err
-	}
-	if include {
-		rev, body, e := s.Store.OpenOriginal(ctx, id, false)
-		if e != nil {
-			return e
-		}
-		if rev != revision {
-			body.Close()
-			return errors.New("原件已变化，请重新读取")
-		}
-		_, err = io.WriteString(w, `,"content":`)
-		if err == nil {
-			err = streamjson.WriteString(ctx, w, body)
-		}
-		body.Close()
-		if err != nil {
-			return err
-		}
-		rev, metadata, e := s.Store.OpenOriginal(ctx, id, true)
-		if e != nil {
-			return e
-		}
-		if rev != revision {
-			metadata.Close()
-			return errors.New("原件已变化，请重新读取")
-		}
-		doc, e := streamjson.Parse(ctx, s.Scratch, metadata, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes)
-		metadata.Close()
-		if e != nil {
-			return e
-		}
-		defer doc.Close()
-		source, found, e := doc.Root().Field("source")
-		if e != nil {
-			return e
-		}
-		if found {
-			if _, err = io.WriteString(w, `,"source":`); err != nil {
-				return err
-			}
-			if err = source.Copy(w); err != nil {
-				return err
-			}
-		}
-	}
-	_, err = io.WriteString(w, "}")
-	return err
-}
-
 func (r *runeCounter) Read(b []byte) (int, error) {
 	n, err := r.Reader.Read(b)
 	for _, v := range b[:n] {
@@ -174,13 +105,7 @@ func (s *StreamingAssets) writeInformation(ctx context.Context, w io.Writer, m c
 	return counter.count, err
 }
 
-func (s *StreamingAssets) writeReadBasis(ctx context.Context, w io.Writer, m contract.AssetMeta, fingerprint string, runes int64) error {
-	return s.writeReadBasisRange(ctx, w, m, fingerprint, 0, runes)
-}
-func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, m contract.AssetMeta, fingerprint string, start, end int64) error {
-	if _, err := io.WriteString(w, `,"clarifications":[`); err != nil {
-		return err
-	}
+func (s *StreamingAssets) legacyNotesDigest(ctx context.Context, m contract.AssetMeta) (string, error) {
 	notesHash := sha256.New()
 	var notes *streamjson.SortedStrings
 	defer func() {
@@ -188,8 +113,7 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 			_ = notes.Close()
 		}
 	}()
-	first := true
-	err := s.Store.VisitQualifiers(ctx, m.ID, func(q boundedstore.Qualifier) error {
+	err := s.Store.VisitQualifiers(ctx, m.ID, func(ctx context.Context, q boundedstore.Qualifier) error {
 		if notes == nil {
 			var nErr error
 			notes, nErr = streamjson.NewSortedStrings(resourcebudget.WithContext(ctx, resourcebudget.FromContext(ctx, s.Budget)), s.Scratch)
@@ -197,12 +121,9 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 				return nErr
 			}
 		}
-		meta, err := s.Store.ReadAssetMeta(ctx, q.Meta.ID, q.Meta.Revision)
-		if err != nil {
-			return err
-		}
+		meta := q.AssetMeta
 		h := sha256.New()
-		_, err = s.writeInformation(ctx, h, meta)
+		_, err := s.writeInformation(ctx, h, meta)
 		if err != nil {
 			return err
 		}
@@ -222,7 +143,7 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 		}
 		cursor := relations.Children()
 		var relation streamjson.Node
-		for i := int64(0); i <= q.Link.Ordinal; i++ {
+		for i := int64(0); i <= q.Ordinal; i++ {
 			relation, err = cursor.Next()
 			if err != nil {
 				return err
@@ -233,24 +154,6 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 			return err
 		}
 		has = has && selector.Kind != 'n'
-		clarification := contract.Clarification{SourceID: meta.ID, SourceRevision: meta.Revision, Covered: start >= 0 && meta.ID == m.ID}
-		if has {
-			clarification.Covered = clarification.Covered && start <= q.Link.StartRune && end >= q.Link.EndRune
-			ref, err := s.rangeReference(ctx, meta, q.Link.StartRune, q.Link.EndRune)
-			if err != nil {
-				return err
-			}
-			clarification.Evidence = &ref
-		}
-		if !first {
-			if _, err = io.WriteString(w, ","); err != nil {
-				return err
-			}
-		}
-		first = false
-		if err = writeJSON(w, clarification); err != nil {
-			return err
-		}
 		note, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(out io.Writer) error {
 			if _, err := io.WriteString(out, `{"ID":`); err != nil {
 				return err
@@ -286,52 +189,14 @@ func (s *StreamingAssets) writeReadBasisRange(ctx context.Context, w io.Writer, 
 		return notes.Add(note.Root().Raw())
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if notes != nil {
-		if err = notes.WriteJSON(notesHash); err != nil {
-			return err
+		if err := notes.WriteJSON(notesHash); err != nil {
+			return "", err
 		}
 	} else {
 		_, _ = io.WriteString(notesHash, "[]")
 	}
-	srcEpoch, err := s.Store.SourceEpoch(ctx, m.ID)
-	if err != nil {
-		return err
-	}
-	basis, _ := json.Marshal(informationBasis{contract.BasisSchema, contract.InformationSystem(ctx), m.ID, m.Revision, fingerprint, hex.EncodeToString(notesHash.Sum(nil)), int(start), int(end), srcEpoch})
-	if _, err = io.WriteString(w, `],"basis":`); err != nil {
-		return err
-	}
-	if err = writeJSON(w, "b1-"+base64.RawURLEncoding.EncodeToString(basis)); err != nil {
-		return err
-	}
-	_, err = io.WriteString(w, "}")
-	return err
-}
-
-func (s *StreamingAssets) rangeReference(ctx context.Context, m contract.AssetMeta, start, end int64) (domain.EvidenceReference, error) {
-	r, err := s.Store.OpenContent(ctx, m.ID, m.Revision)
-	if err != nil {
-		return domain.EvidenceReference{}, err
-	}
-	defer r.Close()
-	b := bufio.NewReaderSize(r, streamjson.BufferBytes)
-	var offset, startByte, endByte int64
-	h := sha256.New()
-	for index := int64(0); index < end; index++ {
-		v, size, err := b.ReadRune()
-		if err != nil {
-			return domain.EvidenceReference{}, err
-		}
-		if index == start {
-			startByte = offset
-		}
-		if index >= start {
-			io.WriteString(h, string(v))
-		}
-		offset += int64(size)
-	}
-	endByte = offset
-	return derived.StreamEvidenceReference(m.ID, m.Revision, int(start), int(end), int(startByte), int(endByte), hex.EncodeToString(h.Sum(nil)))
+	return hex.EncodeToString(notesHash.Sum(nil)), nil
 }

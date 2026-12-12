@@ -29,7 +29,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		Action:      contract.PurgeActionExecute,
 		OperationID: "query-only-field",
 		Scope:       contract.PurgeScopeAsset,
-		Targets:     []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 1}},
+		Targets:     []contract.PurgeTarget{{ID: a.ID, ExpectedRevision: 1}},
 	}); err == nil {
 		t.Fatal("expected execute with operation_id to be rejected")
 	}
@@ -39,7 +39,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		Action:            contract.PurgeActionExecute,
 		ClientOperationID: "stale-rev-purge",
 		Scope:             contract.PurgeScopeAsset,
-		Targets:           []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 99}},
+		Targets:           []contract.PurgeTarget{{ID: a.ID, ExpectedRevision: 99}},
 	}); !errors.Is(err, contract.ErrPurgeScopeChanged) {
 		t.Fatalf("expected ErrPurgeScopeChanged on stale revision, got %v", err)
 	}
@@ -53,7 +53,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		Action:            contract.PurgeActionExecute,
 		ClientOperationID: "idempotent-purge-op",
 		Scope:             contract.PurgeScopeAsset,
-		Targets:           []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 1}},
+		Targets:           []contract.PurgeTarget{{ID: a.ID, ExpectedRevision: 1}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		Action:            contract.PurgeActionExecute,
 		ClientOperationID: "idempotent-purge-op",
 		Scope:             contract.PurgeScopeAsset,
-		Targets:           []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 1}},
+		Targets:           []contract.PurgeTarget{{ID: a.ID, ExpectedRevision: 1}},
 	})
 	if err != nil || recReplay.OperationID != rec1.OperationID || recReplay.BarrierDeletionEpoch != rec1.BarrierDeletionEpoch {
 		t.Fatalf("expected idempotent replay receipt, got %+v vs %+v (err=%v)", recReplay, rec1, err)
@@ -71,7 +71,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		Action:            contract.PurgeActionExecute,
 		ClientOperationID: "idempotent-purge-op",
 		Scope:             contract.PurgeScopeAsset,
-		Targets:           []contract.PurgeTarget{{ID: b.Information.ID, ExpectedRevision: 1}},
+		Targets:           []contract.PurgeTarget{{ID: b.ID, ExpectedRevision: 1}},
 	}); !errors.Is(err, contract.ErrPurgeConflict) {
 		t.Fatalf("expected ErrPurgeConflict on mismatched target reuse of client_operation_id, got %v", err)
 	}
@@ -82,7 +82,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		ClientOperationID: "idempotent-span-op",
 		Scope:             contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               b.Information.ID,
+			ID:               b.ID,
 			ExpectedRevision: 1,
 			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[X]"}},
 		}},
@@ -95,7 +95,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		ClientOperationID: "idempotent-span-op",
 		Scope:             contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               b.Information.ID,
+			ID:               b.ID,
 			ExpectedRevision: 1,
 			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[X]"}},
 		}},
@@ -108,7 +108,7 @@ func TestPurgeIdempotencyConflictAndRevisionFence(t *testing.T) {
 		ClientOperationID: "idempotent-span-op",
 		Scope:             contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               b.Information.ID,
+			ID:               b.ID,
 			ExpectedRevision: 2,
 			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "omega"}, Replacement: "[X]"}},
 		}},

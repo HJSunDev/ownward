@@ -811,6 +811,11 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 			return fail(err)
 		}
 	}
+	if !options.authorityOnly {
+		if _, err = s.writer.ExecContext(ctx, readCoordinatesIndex); err != nil {
+			return fail(err)
+		}
+	}
 	if options.authorityOnly {
 		err = s.writer.QueryRowContext(ctx, "SELECT value FROM store_meta WHERE key='run_epoch'").Scan(&s.runEpoch)
 	} else {

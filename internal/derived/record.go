@@ -7,6 +7,7 @@ import (
 )
 
 type Record struct {
+	BodyVector            bool                           `json:"body_vector,omitempty"`
 	InputsKnown           bool                           `json:"inputs_known,omitempty"`
 	InputAssets           []semantics.CandidateReference `json:"input_assets,omitempty"`
 	Schema                string                         `json:"schema"`

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
@@ -353,53 +352,46 @@ func (s *Store) StageLinksStream(ctx context.Context, payload Staged, stream *Ex
 }
 
 type Qualifier struct {
-	Meta contract.AssetMeta
-	Link ExplicitLink
+	contract.AssetMeta
+	HasSelector                 bool
+	Epoch                       uint64
+	Ordinal, StartRune, EndRune int64
 }
 
-func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(Qualifier) error) error {
-	// 游标不跨外部回调持有连接；已在快照内时直接复用当前快照事务，避免双并发读流互等第二条读连接死锁。
-	last := ""
-	ordinal := int64(-1)
-	for {
-		c, done, err := s.snapshotReader(ctx)
+// 同源更正可能先有整条说明，后有局部定位。首次读元数据就要知道是否保留关系。
+func (s *Store) VisitQualifiers(ctx context.Context, target string, visit func(context.Context, Qualifier) error) error {
+	return s.WithSnapshot(ctx, func(ctx context.Context) error {
+		c := ctx.Value(snapshotKey{}).(snapshot).tx
+		rows, err := c.QueryContext(ctx, `SELECT `+assetColumns+`,coalesce(e.revision,0),l.ordinal,l.start_rune,l.end_rune,
+ max(l.end_rune>l.start_rune) OVER (PARTITION BY a.id)
+ FROM explicit_links l CROSS JOIN assets owner INDEXED BY assets_payload ON owner.payload=l.payload
+ CROSS JOIN live_assets a ON a.id=owner.id CROSS JOIN payloads p ON p.id=a.payload
+ LEFT JOIN source_epochs e ON e.id=a.id
+ WHERE l.target=? AND l.qualifies=1 ORDER BY a.id,l.ordinal`, target)
 		if err != nil {
 			return err
 		}
-		var q Qualifier
-		var created, updated string
-		var lifecycleInt, tierInt int
-		err = c.QueryRowContext(ctx, "SELECT "+assetColumns+",l.ordinal,l.rel_type,l.start_rune,l.end_rune FROM explicit_links l CROSS JOIN live_assets a ON a.payload=l.payload CROSS JOIN payloads p ON p.id=a.payload WHERE l.target=? AND l.qualifies=1 AND (a.id>? OR (a.id=? AND l.ordinal>?)) ORDER BY a.id,l.ordinal LIMIT 1",
-			target, last, last, ordinal).Scan(
-			&q.Meta.ID, &q.Meta.Revision, &created, &updated, &q.Meta.Kind,
-			&lifecycleInt, &tierInt, &q.Meta.ArchivedAt, &q.Meta.ArchiveOp,
-			&q.Meta.ContentBytes, &q.Meta.ContentSHA256,
-			&q.Link.Ordinal, &q.Link.Type, &q.Link.StartRune, &q.Link.EndRune)
-		done()
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+		defer rows.Close()
+		collector := activeCollector(ctx)
+		var previous string
+		for rows.Next() {
+			var q Qualifier
+			q.AssetMeta, err = scanMeta(rows, &q.Epoch, &q.Ordinal, &q.StartRune, &q.EndRune, &q.HasSelector)
+			if err != nil {
+				return err
+			}
+			if collector != nil && previous != q.ID {
+				if err := collector.record(q.ID, q.Epoch, 0); err != nil {
+					return err
+				}
+				previous = q.ID
+			}
+			if err := visit(ctx, q); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
-		}
-		q.Meta.LifecycleState = decodeLifecycleState(lifecycleInt)
-		q.Meta.RetrievalTier = decodeRetrievalTier(tierInt)
-		q.Link.Target = target
-		q.Meta.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
-		if err != nil {
-			return err
-		}
-		q.Meta.UpdatedAt, err = time.Parse(time.RFC3339Nano, updated)
-		if err != nil {
-			return err
-		}
-		q.Link.Qualifies = true
-		last = q.Meta.ID
-		ordinal = q.Link.Ordinal
-		if err = visit(q); err != nil {
-			return err
-		}
-	}
+		return rows.Err()
+	})
 }
 
 func (s *Store) AssetEpoch(ctx context.Context) (uint64, error) {

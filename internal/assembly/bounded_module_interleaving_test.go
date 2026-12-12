@@ -30,7 +30,7 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	args, _ := json.Marshal(map[string]string{"id": made.Information.ID})
+	args, _ := json.Marshal(map[string]string{"id": made.ID})
 	result, e := r.Streaming().ExecuteStream(ctx, contract.StreamRequest{Operation: "ownward_read", Arguments: boundedstore.StringSource(args)})
 	if e != nil {
 		t.Fatal(e)
@@ -85,7 +85,7 @@ func TestBReviewForgetDuringTransportCopy(t *testing.T) {
 	if scope.Disk.Used() < 10000 {
 		t.Fatal("transport copy fixture did not contain long original")
 	}
-	receipt := executePurgeRuntime(t, r, ctx, "forget-while-copying", []contract.PurgeTarget{{ID: made.Information.ID, ExpectedRevision: 1}})
+	receipt := executePurgeRuntime(t, r, ctx, "forget-while-copying", []contract.PurgeTarget{{ID: made.ID, ExpectedRevision: 1}})
 	purgeOpID := receipt.OperationID
 	observeUntil := time.Now().Add(1500 * time.Millisecond)
 	for receipt.State != "completed" && time.Now().Before(observeUntil) {
@@ -152,7 +152,7 @@ func TestBReviewRebuildRestartAndPendingContinuation(t *testing.T) {
 		w := work[0]
 		sub := semantics.Submission{Schema: semantics.SubmissionSchema, WorkID: w.ID, AssetID: w.Asset.ID, Revision: w.Asset.Revision, Capability: semantics.Capability{ID: "synthetic-review", Version: "1"}, Status: semantics.SubmissionComplete, Analysis: semantics.Analysis{Summary: "Synthetic independent source.", Organization: &semantics.Organization{Schema: semantics.OrganizationSchema, Units: []semantics.SemanticUnit{{ID: "whole"}}, Links: []semantics.GroundedLink{}}}}
 		state, e := r.Streaming().SubmitSemantic(ctx, sub)
-		if e != nil || state.Status != "ready" {
+		if e != nil || state.Status != "organized" {
 			t.Fatal("pending continuation submit", state, e)
 		}
 	}
@@ -160,7 +160,7 @@ func TestBReviewRebuildRestartAndPendingContinuation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	submit(a.Information.ID)
+	submit(a.ID)
 	b, e := r.Product().Create(ctx, contract.CreateInput{Content: strings.Repeat("Pending synthetic source. ", 100)})
 	if e != nil {
 		t.Fatal(e)
@@ -186,14 +186,14 @@ func TestBReviewRebuildRestartAndPendingContinuation(t *testing.T) {
 	if _, e = r.Kernel().Maintain(ctx, false); e != nil {
 		t.Fatal("reopened generation maintenance", e)
 	}
-	submit(b.Information.ID)
-	for id, want := range map[string]string{a.Information.ID: a.Information.Content, b.Information.ID: b.Information.Content} {
+	submit(b.ID)
+	for id, want := range map[string]string{a.ID: "Already organized synthetic source.", b.ID: strings.Repeat("Pending synthetic source. ", 100)} {
 		got, e := r.Product().Read(ctx, id)
 		if e != nil || got.Content != want {
 			t.Fatal("reopened original changed", e)
 		}
 		state, e := r.Streaming().Organization(id)
-		if e != nil || state.Status != "ready" {
+		if e != nil || state.Status != "organized" {
 			t.Fatal("reopened organization unavailable", state, e)
 		}
 	}

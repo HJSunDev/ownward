@@ -19,10 +19,12 @@ import (
 )
 
 type streamReplayFixture struct {
-	t       *testing.T
-	ctx     context.Context
-	session *mcp.ClientSession
-	store   *boundedstore.Store
+	t        *testing.T
+	ctx      context.Context
+	session  *mcp.ClientSession
+	semantic *mcp.ClientSession
+	store    *boundedstore.Store
+	service  *core.StreamingAssets
 }
 
 func newStreamReplayFixture(t *testing.T, vectors ...contract.VectorCapability) *streamReplayFixture {
@@ -44,19 +46,29 @@ func newStreamReplayFixture(t *testing.T, vectors ...contract.VectorCapability) 
 		service.Embedder = vectors[0]
 	}
 	server := NewStreamingStorage(service, "round2", root, budget, 32*resourcebudget.MiB)
+	t.Cleanup(server.Close)
 	host := httptest.NewServer(server.HTTPHandler())
 	t.Cleanup(host.Close)
 	client := mcp.NewClient(&mcp.Implementation{Name: "review", Version: "2"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: host.URL, DisableStandaloneSSE: true}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: host.URL + "/mcp", DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { session.Close() })
-	return &streamReplayFixture{t, ctx, session, store}
+	worker, err := mcp.NewClient(&mcp.Implementation{Name: "worker", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: host.URL + "/mcp/semantic", DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = worker.Close() })
+	return &streamReplayFixture{t: t, ctx: ctx, session: session, semantic: worker, store: store, service: service}
 }
 func (f *streamReplayFixture) call(name, op string, args any) *mcp.CallToolResult {
 	f.t.Helper()
-	out, err := f.session.CallTool(f.ctx, &mcp.CallToolParams{Name: name, Arguments: args, Meta: mcp.Meta{"ownward/operation": op, "ownward/generation": 1}})
+	client := f.session
+	if strings.HasPrefix(name, "ownward_semantic_") {
+		client = f.semantic
+	}
+	out, err := client.CallTool(f.ctx, &mcp.CallToolParams{Name: name, Arguments: args, Meta: mcp.Meta{"ownward/operation": op, "ownward/generation": 1}})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -82,8 +94,8 @@ func TestReadBasisPreservesOriginalFingerprintForPageBreak(t *testing.T) {
 	var created CreateOutput
 	f.decode(f.call("ownward_create", "create", map[string]any{"content": "page one\fpage two"}), &created)
 	var read ReadOutput
-	f.decode(f.call("ownward_read", "", map[string]any{"id": created.Result.Information.ID}), &read)
-	if read.Information.Content != "page one\fpage two" {
+	f.decode(f.call("ownward_read", "", map[string]any{"id": created.ID}), &read)
+	if read.Content != "page one\fpage two" {
 		t.Fatal("content changed")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(read.Basis, "b1-"))
@@ -96,8 +108,7 @@ func TestReadBasisPreservesOriginalFingerprintForPageBreak(t *testing.T) {
 	if err = json.Unmarshal(raw, &basis); err != nil {
 		t.Fatal(err)
 	}
-	canonical, _ := json.Marshal(read.Information)
-	sum := sha256.Sum256(canonical)
+	sum := sha256.Sum256([]byte("page one\fpage two"))
 	want := hex.EncodeToString(sum[:])
 	if basis.Content != want {
 		t.Fatalf("freshly read unchanged information has wrong basis: got %s original %s", basis.Content, want)
@@ -113,7 +124,7 @@ func TestBatchInvalidRelationReturnsPerItemAndReplays(t *testing.T) {
 	var first, retry CreateBatchOutput
 	f.decode(f.call("ownward_create_batch", "mixed-relations", args), &first)
 	f.decode(f.call("ownward_create_batch", "mixed-relations", args), &retry)
-	if len(first.Results) != 2 || first.Results[0].Error == "" || first.Results[1].Result == nil || len(retry.Results) != 2 || retry.Results[0].Error != first.Results[0].Error || retry.Results[1].Result == nil || retry.Results[1].Result.Information.ID != first.Results[1].Result.Information.ID {
+	if len(first.Results) != 2 || first.Results[0].Error == "" || first.Results[1].Result == nil || len(retry.Results) != 2 || retry.Results[0].Error != first.Results[0].Error || retry.Results[1].Result == nil || retry.Results[1].Result.ID != first.Results[1].Result.ID {
 		t.Fatal("batch did not preserve independent outcomes", first, retry)
 	}
 	page, err := f.store.ScanAssets(f.ctx, "", 4096)
@@ -127,7 +138,7 @@ func TestBatchReplayKeepsUnaffectedItemAfterOtherItemUpdated(t *testing.T) {
 	args := map[string]any{"items": []any{map[string]any{"content": "first original"}, map[string]any{"content": "second original"}, map[string]any{"content": "  "}}}
 	var created CreateBatchOutput
 	f.decode(f.call("ownward_create_batch", "batch", args), &created)
-	first := created.Results[0].Result.Information
+	first := created.Results[0].Result
 	var updated UpdateOutput
 	f.decode(f.call("ownward_update", "update", map[string]any{"id": first.ID, "expected_revision": 1, "content": "first corrected"}), &updated)
 	replay := f.call("ownward_create_batch", "batch", args)
@@ -141,13 +152,15 @@ func TestBatchReplayKeepsUnaffectedItemAfterOtherItemUpdated(t *testing.T) {
 	}
 	var recovered CreateBatchOutput
 	f.decode(replay, &recovered)
-	if len(recovered.Results) != 3 || recovered.Results[0].Error != "操作已提交，原结果已更新或遗忘" || recovered.Results[1].Result == nil || recovered.Results[1].Result.Information.ID != created.Results[1].Result.Information.ID {
+	if len(recovered.Results) != 3 || recovered.Results[0].Error != "操作已提交，原结果已更新或遗忘" || recovered.Results[1].Result == nil || recovered.Results[1].Result.ID != created.Results[1].Result.ID {
 		t.Fatalf("wrong per-item recovery: %+v", recovered)
 	}
 	if recovered.Results[2].Error != created.Results[2].Error {
 		t.Fatal("original invalid item changed")
 	}
-	if recovered.Results[1].Result.Information.Content != "second original" {
+	var unaffected ReadOutput
+	f.decode(f.call("ownward_read", "", ReadInput{ID: recovered.Results[1].Result.ID}), &unaffected)
+	if unaffected.Content != "second original" {
 		t.Fatal("unaffected content changed")
 	}
 	page, err := f.store.ScanAssets(f.ctx, "", 4096)
@@ -157,7 +170,7 @@ func TestBatchReplayKeepsUnaffectedItemAfterOtherItemUpdated(t *testing.T) {
 	if len(page.Items) != 2 {
 		t.Fatal("replay created duplicate assets")
 	}
-	second := created.Results[1].Result.Information
+	second := created.Results[1].Result
 	f.decode(f.call("ownward_update", "update-second", map[string]any{"id": second.ID, "expected_revision": 1, "content": "second corrected"}), &updated)
 	f.decode(f.call("ownward_create_batch", "batch", args), &recovered)
 	if len(recovered.Results) != 3 || recovered.Results[0].Error == "" || recovered.Results[1].Error == "" {

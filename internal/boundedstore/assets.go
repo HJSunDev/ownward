@@ -25,6 +25,7 @@ var ErrNotFound = errors.New("信息不存在或版本已失效")
 const ErrPurgedReplayMessage = "该操作目标已被彻底擦除，不再重放"
 
 type AssetWrite struct {
+	Submitted         []RuneInterval
 	KeepOriginal      bool // Trusted owner edit: preserve source evidence in this transaction.
 	DeferOrganization bool
 	Meta              contract.AssetMeta
@@ -93,7 +94,10 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 			}
 			seen := map[string]bool{}
 			next := 0
-			results := append([]contract.MutationOutcome(nil), receipt.Results...)
+			results := make([]productOutcome, len(receipt.Results))
+			for i, result := range receipt.Results {
+				results[i].MutationOutcome = result
+			}
 			for index, outcome := range results {
 				if outcome.Error != "" {
 					continue
@@ -102,6 +106,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					return errors.New("回执与提交资产不一致")
 				}
 				v := values[next]
+				results[index].Submitted = v.Submitted
 				next++
 				m := v.Meta
 				if m.ID != outcome.Asset.ID || m.Revision != outcome.Asset.Revision {
@@ -161,7 +166,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					}
 					if invalid > 0 {
 						if receipt.Operation.Kind == "ownward_create_batch" {
-							results[index] = contract.MutationOutcome{Error: "明确关系的目标已不可用"}
+							results[index] = productOutcome{MutationOutcome: contract.MutationOutcome{Error: "明确关系的目标已不可用"}}
 							if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO reclaim_jobs(payload,reason,asset_id,created_del_epoch) VALUES(?,'rejected',?,?)`, v.Payload.ID, m.ID, curDelEpoch); err != nil {
 								return err
 							}
@@ -227,7 +232,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					return err
 				}
 				if v.DeferOrganization {
-					_, err = tx.ExecContext(ctx, "INSERT INTO organization_execution(asset) VALUES(?) ON CONFLICT(asset) DO UPDATE SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0", m.ID)
+					_, err = tx.ExecContext(ctx, "INSERT INTO organization_execution(asset) VALUES(?) ON CONFLICT(asset) DO UPDATE SET request_id='',token='',expires=0,attempts=0,max_attempts=0,tokens_used=0,max_tokens=0,uncertain_state=0,last_block_reason='',covered_end_rune=0", m.ID)
 				} else {
 					_, err = tx.ExecContext(ctx, "DELETE FROM organization_execution WHERE asset=?", m.ID)
 				}
@@ -250,7 +255,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 					return err
 				}
 				if _, err = tx.ExecContext(ctx, `UPDATE organization_execution
- SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0
+ SET request_id='',token='',expires=0,attempts=0,max_attempts=0,tokens_used=0,max_tokens=0,uncertain_state=0,last_block_reason='',covered_end_rune=0
  WHERE asset IN (SELECT DISTINCT target FROM explicit_links WHERE payload IN (?,?) AND qualifies=1 AND target<>?)`, oldPayload, v.Payload.ID, m.ID); err != nil {
 					return err
 				}
@@ -363,11 +368,12 @@ const assetColumns = "a.id,a.revision,a.created,a.updated,a.kind,a.lifecycle_sta
 
 type scanner interface{ Scan(...any) error }
 
-func scanMeta(row scanner) (contract.AssetMeta, error) {
+func scanMeta(row scanner, extra ...any) (contract.AssetMeta, error) {
 	var m contract.AssetMeta
 	var created, updated string
 	var lifecycleInt, tierInt int
-	err := row.Scan(&m.ID, &m.Revision, &created, &updated, &m.Kind, &lifecycleInt, &tierInt, &m.ArchivedAt, &m.ArchiveOp, &m.ContentBytes, &m.ContentSHA256)
+	fields := []any{&m.ID, &m.Revision, &created, &updated, &m.Kind, &lifecycleInt, &tierInt, &m.ArchivedAt, &m.ArchiveOp, &m.ContentBytes, &m.ContentSHA256}
+	err := row.Scan(append(fields, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
 	}

@@ -360,13 +360,13 @@ func (s *StreamingAssets) verifySearchCursor(ctx context.Context, rawCursor stri
 }
 
 func (s *StreamingAssets) compactStreaming(ctx context.Context, generation, id string, score float64, signals []string) (SearchResult, contract.AssetMeta, error) {
-	out, m, _, err := s.compactStreamingWithPrefix(ctx, generation, id, score, signals, 241)
+	out, m, _, err := s.compactSearchRoot(ctx, generation, id, score, signals, 241, false)
 	return out, m, err
 }
 
-func (s *StreamingAssets) compactStreamingWithPrefix(ctx context.Context, generation, id string, score float64, signals []string, prefixRunes int) (SearchResult, contract.AssetMeta, string, error) {
+func (s *StreamingAssets) compactSearchRoot(ctx context.Context, generation, id string, score float64, signals []string, prefixRunes int, allowArchived bool) (SearchResult, contract.AssetMeta, string, error) {
 	var out SearchResult
-	m, e := s.Store.ReadAssetMeta(ctx, id, 0)
+	m, e := s.Store.ReadAssetMetaScope(ctx, id, 0, allowArchived)
 	if e != nil {
 		return out, m, "", e
 	}
@@ -378,6 +378,10 @@ func (s *StreamingAssets) compactStreamingWithPrefix(ctx context.Context, genera
 		return out, m, "", e
 	}
 	out = SearchResult{
+		LifecycleState: m.LifecycleState,
+		RetrievalTier:  m.RetrievalTier,
+		ArchivedAt:     m.ArchivedAt,
+		ArchiveOp:      m.ArchiveOp,
 		ID:             id,
 		Kind:           m.Kind,
 		Revision:       m.Revision,
@@ -386,7 +390,7 @@ func (s *StreamingAssets) compactStreamingWithPrefix(ctx context.Context, genera
 		Score:          score,
 		Signals:        signals,
 	}
-	v, e := s.Store.CurrentOrganization(ctx, generation, id)
+	v, e := s.Store.CurrentOrganizationScope(ctx, generation, id, allowArchived)
 	if e == nil {
 		r, e := s.Store.RecordHeader(ctx, v)
 		if e != nil {
@@ -411,218 +415,31 @@ type hitQualifierState struct {
 	canDirect                bool
 }
 
-// inspectHitQualifiersAndBasis streams qualifiers on m without unbounded in-memory
-// buffers (recording every qualifier's source_epoch via ReadAssetMeta, capping
-// inline clarifications preview at <=16 KiB, and computing the exact byte-identical
-// basis shared with ownward_read when pageRank < 8 and no external qualifiers exist).
-func (s *StreamingAssets) inspectHitQualifiersAndBasis(ctx context.Context, m contract.AssetMeta, pageRank int, liveArenaBytes int) (hitQualifierState, error) {
-	var st hitQualifierState
-	infoHash := sha256.New()
-	var infoRunes int64
-	eligibleDirect := pageRank < maxDirectDeliveryRank && m.ContentBytes <= maxDirectDeliveryBytes
-	if eligibleDirect {
-		var err error
-		infoRunes, err = s.writeInformation(ctx, infoHash, m)
-		if err != nil {
-			return st, err
-		}
-		if infoRunes > maxDirectDeliveryRunes {
-			eligibleDirect = false
-		}
+// A direct hit uses the same confirmed version, note set and interval as read.
+func (s *StreamingAssets) inspectHitQualifiersAndBasis(ctx context.Context, m contract.AssetMeta, content string, pageRank, liveArenaBytes int) (hitQualifierState, error) {
+	var state hitQualifierState
+	if m.LifecycleState != contract.LifecycleActive {
+		return state, nil
 	}
-
-	var notes *streamjson.SortedStrings
-	defer func() {
-		if notes != nil {
-			_ = notes.Close()
-		}
-	}()
-
-	clarBuf := newChunkedSearchBuffer(maxInlineClarificationBytes, maxInlineClarificationUnits, liveArenaBytes)
-	_, _ = clarBuf.Write([]byte("[]"))
-	err := s.Store.VisitQualifiers(ctx, m.ID, func(q boundedstore.Qualifier) error {
-		qMeta, qErr := s.Store.ReadAssetMeta(ctx, q.Meta.ID, q.Meta.Revision)
-		if qErr != nil {
-			return qErr
-		}
-		if st.hasUnshownClarifications {
-			// Preview budget already saturated and direct delivery already ruled out;
-			// ReadAssetMeta above still registered qMeta's source_epoch for delivery verification.
-			st.hasExternalQualifies = true
-			eligibleDirect = false
-			return nil
-		}
-		source, sErr := s.Store.OpenDetails(ctx, qMeta.ID, qMeta.Revision)
-		if sErr != nil {
-			return sErr
-		}
-		doc, dErr := s.parseDetailsDoc(ctx, source)
-		_ = source.Close()
-		if dErr != nil {
-			return dErr
-		}
-		defer doc.Close()
-		relations, _, fErr := doc.Root().Field("explicit_relations")
-		if fErr != nil {
-			return fErr
-		}
-		cursor := relations.Children()
-		var relation streamjson.Node
-		for i := int64(0); i <= q.Link.Ordinal; i++ {
-			relation, fErr = cursor.Next()
-			if fErr != nil {
-				return fErr
-			}
-		}
-		selector, has, fErr := relation.Field("selector")
-		if fErr != nil {
-			return fErr
-		}
-		has = has && selector.Kind != 'n'
-		covered := eligibleDirect && qMeta.ID == m.ID
-		clar := contract.Clarification{SourceID: qMeta.ID, SourceRevision: qMeta.Revision, Covered: covered}
-		if has {
-			clar.Covered = clar.Covered && 0 <= q.Link.StartRune && infoRunes >= q.Link.EndRune
-			ref, rErr := s.rangeReference(ctx, qMeta, q.Link.StartRune, q.Link.EndRune)
-			if rErr != nil {
-				return rErr
-			}
-			clar.Evidence = &ref
-		}
-		if qMeta.ID != m.ID || !clar.Covered {
-			st.hasExternalQualifies = true
-			eligibleDirect = false
-		}
-
-		if eligibleDirect {
-			if notes == nil {
-				var sErr error
-				notes, sErr = streamjson.NewSortedStrings(resourcebudget.WithContext(ctx, s.currentBudget(ctx)), s.Scratch)
-				if sErr != nil {
-					return sErr
-				}
-			}
-			qh := sha256.New()
-			if _, wErr := s.writeInformation(ctx, qh, qMeta); wErr != nil {
-				return wErr
-			}
-			noteDoc, nErr := streamjson.Build(ctx, s.Scratch, s.currentBudget(ctx), s.DiskBytes, func(out io.Writer) error {
-				if _, e := io.WriteString(out, `{"ID":`); e != nil {
-					return e
-				}
-				if e := writeJSON(out, qMeta.ID); e != nil {
-					return e
-				}
-				if _, e := io.WriteString(out, `,"Hash":`); e != nil {
-					return e
-				}
-				if e := writeJSON(out, hex.EncodeToString(qh.Sum(nil))); e != nil {
-					return e
-				}
-				if _, e := io.WriteString(out, `,"Selector":`); e != nil {
-					return e
-				}
-				if has {
-					if e := writeStringFields(ctx, out, selector, "exact", "prefix", "suffix"); e != nil {
-						return e
-					}
-				} else {
-					if _, e := io.WriteString(out, "null"); e != nil {
-						return e
-					}
-				}
-				_, e := io.WriteString(out, "}")
-				return e
-			})
-			if nErr != nil {
-				return nErr
-			}
-			addErr := notes.Add(noteDoc.Root().Raw())
-			noteDoc.Close()
-			if addErr != nil {
-				return addErr
-			}
-		}
-
-		cMark := clarBuf.Mark()
-		clarBuf.extraLive = liveArenaBytes + len(st.clarifications)*160
-		clarBuf.SetWindowLimits(searchBufferMark{}, maxInlineClarificationBytes, maxInlineClarificationUnits)
-		if len(st.clarifications) > 0 {
-			if _, wErr := clarBuf.Write([]byte{','}); wErr != nil {
-				clarBuf.Rollback(cMark)
-				st.hasUnshownClarifications = true
-				st.hasExternalQualifies = true
-				eligibleDirect = false
-				return nil
-			}
-		}
-		if wErr := writeJSON(clarBuf, clar); wErr != nil {
-			clarBuf.Rollback(cMark)
-			if errors.Is(wErr, errSearchItemBudgetExceeded) {
-				st.hasUnshownClarifications = true
-				st.hasExternalQualifies = true
-				eligibleDirect = false
-				return nil
-			}
-			return wErr
-		}
-		if _, fErr := clarBuf.FinishSince(cMark); fErr != nil {
-			clarBuf.Rollback(cMark)
-			if errors.Is(fErr, errSearchItemBudgetExceeded) {
-				st.hasUnshownClarifications = true
-				st.hasExternalQualifies = true
-				eligibleDirect = false
-				return nil
-			}
-			return fErr
-		}
-		st.clarifications = append(st.clarifications, clar)
-		return nil
-	})
+	count := utf8.RuneCountInString(content)
+	eligible := m.ContentBytes > 0 && int64(len(content)) == m.ContentBytes && m.ContentBytes <= maxDirectDeliveryBytes && count <= maxDirectDeliveryRunes && pageRank < maxDirectDeliveryRank
+	notes, digest, hidden, err := s.inlineNotes(ctx, m, nil, maxInlineClarificationUnits)
 	if err != nil {
-		return st, err
+		return state, err
 	}
-
-	if eligibleDirect && !st.hasExternalQualifies && !st.hasUnshownClarifications {
-		notesHash := sha256.New()
-		if notes != nil {
-			if err := notes.WriteJSON(notesHash); err != nil {
-				return st, err
-			}
-		} else {
-			_, _ = io.WriteString(notesHash, "[]")
-		}
-		srcEpoch, err := s.Store.SourceEpoch(ctx, m.ID)
-		if err != nil {
-			return st, err
-		}
-		rc, err := s.Store.OpenContent(ctx, m.ID, m.Revision)
-		if err != nil {
-			return st, err
-		}
-		rawBytes, rErr := io.ReadAll(io.LimitReader(rc, maxDirectDeliveryBytes+1))
-		_ = rc.Close()
-		if rErr != nil {
-			return st, rErr
-		}
-		if int64(len(rawBytes)) <= maxDirectDeliveryBytes && utf8.RuneCount(rawBytes) <= maxDirectDeliveryRunes {
-			basisBytes, _ := json.Marshal(informationBasis{
-				contract.BasisSchema,
-				contract.InformationSystem(ctx),
-				m.ID,
-				m.Revision,
-				hex.EncodeToString(infoHash.Sum(nil)),
-				hex.EncodeToString(notesHash.Sum(nil)),
-				0,
-				int(infoRunes),
-				srcEpoch,
-			})
-			st.directContent = string(rawBytes)
-			st.directBasis = "b1-" + base64.RawURLEncoding.EncodeToString(basisBytes)
-			st.canDirect = true
+	state.clarifications, state.hasUnshownClarifications = notes, hidden
+	for _, n := range notes {
+		if n.SourceID != m.ID {
+			state.hasExternalQualifies = true
 		}
 	}
-	return st, nil
+	if eligible && !hidden && !state.hasExternalQualifies {
+		state.directBasis, err = s.issuedBasis(ctx, m, digest, 0, int64(count))
+		state.canDirect = state.directBasis != ""
+		state.directContent = content
+	}
+	recordSearchScratchPeak(liveArenaBytes + len(content) + len(notes)*192)
+	return state, err
 }
 
 func (s *StreamingAssets) parseDetailsDoc(ctx context.Context, r io.Reader) (*streamjson.Document, error) {
@@ -1166,7 +983,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 
 		for idx := startOffset; idx < len(ordered); idx++ {
 			spec := ordered[idx]
-			baseRes, m, prefix514, err := s.compactStreamingWithPrefix(ctx, generation, spec.id, spec.score, spec.signals, 514)
+			baseRes, m, prefix514, err := s.compactSearchRoot(ctx, generation, spec.id, spec.score, spec.signals, 514, false)
 			if err != nil {
 				if errors.Is(err, boundedstore.ErrNotFound) {
 					continue
@@ -1181,7 +998,7 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 			baseRes.Relations = spec.relations
 
 			pageRank := len(spans)
-			qState, err := s.inspectHitQualifiersAndBasis(ctx, m, pageRank, pageArena.AllocatedBytes())
+			qState, err := s.inspectHitQualifiersAndBasis(ctx, m, prefix514, pageRank, pageArena.AllocatedBytes())
 			if err != nil {
 				return err
 			}

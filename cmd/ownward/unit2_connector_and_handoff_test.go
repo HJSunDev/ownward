@@ -39,6 +39,7 @@ type unit2StreamingConnectorEnv struct {
 	scope      *rpcstream.Scope
 	session    *mcp.ClientSession
 	session2   *mcp.ClientSession
+	semantic   *mcp.ClientSession
 	descriptor *sharedMCPDescriptor
 	ctrlToken  string
 }
@@ -50,7 +51,8 @@ func newUnit2StreamingConnectorEnv(t *testing.T) unit2StreamingConnectorEnv {
 	t.Setenv("APPDATA", configuration)
 	t.Setenv("LOCALAPPDATA", configuration)
 	t.Setenv("XDG_CONFIG_HOME", configuration)
-	t.Setenv("OWNWARD_ORGANIZATION_PROFILE", "")
+	t.Setenv("OWNWARD_ORGANIZATION_ENDPOINT", "")
+	t.Setenv("OWNWARD_ORGANIZATION_COMMAND", "")
 
 	root := filepath.Join(t.TempDir(), "data")
 	scratch := filepath.Join(root, "scratch")
@@ -118,14 +120,15 @@ func newUnit2StreamingConnectorEnv(t *testing.T) unit2StreamingConnectorEnv {
 	t.Cleanup(httpServer.Close)
 	descriptor := &sharedMCPDescriptor{Endpoint: httpServer.URL, BearerToken: bearerTok}
 
-	connectClient := func(clientName string) (*mcp.ClientSession, *rpcstream.Scope) {
+	connectClient := func(clientName string, semantic bool) (*mcp.ClientSession, *rpcstream.Scope) {
 		h, err := newHostConnector(ctx, descriptor, root)
 		if err != nil {
 			t.Fatal(err)
 		}
+		h.semantic = semantic
 		transport := &connectorTransport{base: bearerTransport{token: descriptor.BearerToken, base: http.DefaultTransport}}
 		upstream, err := mcp.NewClient(&mcp.Implementation{Name: "connector-" + clientName}, nil).Connect(ctx, &mcp.StreamableClientTransport{
-			Endpoint:             descriptor.Endpoint,
+			Endpoint:             h.relayEndpoint(descriptor),
 			HTTPClient:           &http.Client{Transport: transport},
 			DisableStandaloneSSE: true,
 		}, nil)
@@ -147,9 +150,8 @@ func newUnit2StreamingConnectorEnv(t *testing.T) unit2StreamingConnectorEnv {
 			if tErr != nil {
 				t.Fatal(tErr)
 			}
-			copyOfTool := connectorTool(tool)
-			proxy.AddTool(&copyOfTool, func(callCtx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return h.call(callCtx, r, h.currentSession(upstream))
+			proxy.AddTool(tool, func(callCtx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return h.callProduct(callCtx, r, h.currentSession(upstream))
 			})
 		}
 		serverRead, clientWrite := io.Pipe()
@@ -175,9 +177,10 @@ func newUnit2StreamingConnectorEnv(t *testing.T) unit2StreamingConnectorEnv {
 		return sess, scope
 	}
 
-	sess1, scope1 := connectClient("host-primary")
-	sess2, _ := connectClient("host-concurrent-writer")
-	return unit2StreamingConnectorEnv{
+	sess1, scope1 := connectClient("host-primary", false)
+	sess2, _ := connectClient("host-concurrent-writer", false)
+	worker, _ := connectClient("semantic-worker", true)
+	return unit2StreamingConnectorEnv{semantic: worker,
 		kernel:     kernel,
 		store:      store,
 		scope:      scope1,
@@ -209,13 +212,11 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 			args["explicit_relations"] = rels
 		}
 		res := hostCall(t, s, "ownward_create", args, true)
-		var out struct {
-			Result contract.MutationResult `json:"result"`
-		}
+		var out contract.MutationResult
 		if err := decodeTool(res, &out); err != nil {
 			t.Fatal(err)
 		}
-		return out.Result
+		return out
 	}
 
 	// --- S2 Case 1: Direct hit A1 (usable_directly=true buffered in connector) -> C1 qualifies A1 before stdio write! ---
@@ -231,9 +232,9 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 		if tool == "ownward_search" && hook1Fired.CompareAndSwap(false, true) {
 			c1 := createViaSession(env.session2, "更正：青龙缓存端口已迁至 6380", []domain.ExplicitRelation{{
 				Type:     "qualifies",
-				TargetID: a1.Information.ID,
+				TargetID: a1.ID,
 			}})
-			c1ID = c1.Information.ID
+			c1ID = c1.ID
 		}
 	}
 	afterRaw1 := extractRawHostText(t, hostCall(t, env.session, "ownward_search", map[string]any{"query": "Qloong111", "limit": 5}, true))
@@ -247,7 +248,7 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 	}
 	var gotA1 *contract.SearchResult
 	for i := range afterPage1.Results {
-		if afterPage1.Results[i].ID == a1.Information.ID {
+		if afterPage1.Results[i].ID == a1.ID {
 			gotA1 = &afterPage1.Results[i]
 		}
 	}
@@ -262,47 +263,47 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 	if err := env.kernel.DrainShortVectors(boundedstore.WithRebuildAccess(ctx)); err != nil {
 		t.Fatal(err)
 	}
-	readD := hostCall(t, env.session, "ownward_read", map[string]any{"id": assetD.Information.ID}, true)
+	readD := hostCall(t, env.session, "ownward_read", map[string]any{"id": assetD.ID}, true)
 	var outD mcpserver.ReadOutput
 	if err := decodeTool(readD, &outD); err != nil {
 		t.Fatal(err)
 	}
-	workBRes := hostCall(t, env.session, "ownward_semantic_work", map[string]any{"asset_ids": []string{assetB.Information.ID}}, true)
+	workBRes := hostCall(t, env.semantic, "ownward_semantic_work", map[string]any{"asset_ids": []string{assetB.ID}}, true)
 	var workB mcpserver.SemanticWorkOutput
 	if err := decodeTool(workBRes, &workB); err != nil || len(workB.Work) != 1 {
 		t.Fatalf("workB failed: %v %+v", err, workB)
 	}
-	hostCall(t, env.session, "ownward_semantic_submit", map[string]any{
+	hostCall(t, env.semantic, "ownward_semantic_submit", map[string]any{
 		"submission": semantics.Submission{
 			Schema:      semantics.SubmissionSchema,
 			WorkID:      workB.Work[0].ID,
-			AssetID:     assetB.Information.ID,
+			AssetID:     assetB.ID,
 			Revision:    1,
-			InputAssets: []semantics.CandidateReference{{ID: assetD.Information.ID, Revision: 1, Basis: outD.Basis}},
+			InputAssets: []semantics.CandidateReference{{ID: assetD.ID, Revision: 1, Basis: outD.Basis}},
 			Capability:  semantics.Capability{ID: "test", Version: "1"},
 			Status:      semantics.SubmissionComplete,
 			Analysis:    semantics.Analysis{Summary: "中层复制协调器已核验摘要"},
 		},
 	}, true)
 
-	readB := hostCall(t, env.session, "ownward_read", map[string]any{"id": assetB.Information.ID}, true)
+	readB := hostCall(t, env.session, "ownward_read", map[string]any{"id": assetB.ID}, true)
 	var outB mcpserver.ReadOutput
 	if err := decodeTool(readB, &outB); err != nil {
 		t.Fatal(err)
 	}
-	workARes := hostCall(t, env.session, "ownward_semantic_work", map[string]any{"asset_ids": []string{assetA.Information.ID}}, true)
+	workARes := hostCall(t, env.semantic, "ownward_semantic_work", map[string]any{"asset_ids": []string{assetA.ID}}, true)
 	var workA mcpserver.SemanticWorkOutput
 	if err := decodeTool(workARes, &workA); err != nil || len(workA.Work) != 1 {
 		t.Fatalf("workA failed: %v %+v", err, workA)
 	}
 	const verifiedCtxValue = "two-hop-500ms-active"
-	hostCall(t, env.session, "ownward_semantic_submit", map[string]any{
+	hostCall(t, env.semantic, "ownward_semantic_submit", map[string]any{
 		"submission": semantics.Submission{
 			Schema:      semantics.SubmissionSchema,
 			WorkID:      workA.Work[0].ID,
-			AssetID:     assetA.Information.ID,
+			AssetID:     assetA.ID,
 			Revision:    1,
-			InputAssets: []semantics.CandidateReference{{ID: assetB.Information.ID, Revision: 1, Basis: outB.Basis}},
+			InputAssets: []semantics.CandidateReference{{ID: assetB.ID, Revision: 1, Basis: outB.Basis}},
 			Capability:  semantics.Capability{ID: "test", Version: "1"},
 			Status:      semantics.SubmissionComplete,
 			Analysis: semantics.Analysis{
@@ -318,7 +319,7 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 	}, true)
 
 	baseRaw2 := extractRawHostText(t, hostCall(t, env.session, "ownward_search", map[string]any{"query": "ZyxwvTransitive999", "limit": 5}, true))
-	if !strings.Contains(baseRaw2, verifiedCtxValue) || strings.Contains(baseRaw2, assetB.Information.ID) || strings.Contains(baseRaw2, assetD.Information.ID) {
+	if !strings.Contains(baseRaw2, verifiedCtxValue) || strings.Contains(baseRaw2, assetB.ID) || strings.Contains(baseRaw2, assetD.ID) {
 		t.Fatalf("unexpected S2 Case 2 baseline: %s", baseRaw2)
 	}
 
@@ -327,7 +328,7 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 		if tool == "ownward_search" && hook2Fired.CompareAndSwap(false, true) {
 			_ = createViaSession(env.session2, "更正底层锚点：超时已改为 1500ms", []domain.ExplicitRelation{{
 				Type:     "qualifies",
-				TargetID: assetD.Information.ID,
+				TargetID: assetD.ID,
 			}})
 		}
 	}
@@ -345,29 +346,29 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 	a3 := createViaSession(env.session, strings.Repeat("单跳检索专属词条 QwertyOneHop888 原始正文。", 12), nil)
 	_ = env.kernel.DrainShortVectors(boundedstore.WithRebuildAccess(ctx))
 	var outB3 mcpserver.ReadOutput
-	_ = decodeTool(hostCall(t, env.session, "ownward_read", map[string]any{"id": b3.Information.ID}, true), &outB3)
+	_ = decodeTool(hostCall(t, env.session, "ownward_read", map[string]any{"id": b3.ID}, true), &outB3)
 	var wB3, wA3 mcpserver.SemanticWorkOutput
-	_ = decodeTool(hostCall(t, env.session, "ownward_semantic_work", map[string]any{"asset_ids": []string{b3.Information.ID}}, true), &wB3)
-	hostCall(t, env.session, "ownward_semantic_submit", map[string]any{
+	_ = decodeTool(hostCall(t, env.semantic, "ownward_semantic_work", map[string]any{"asset_ids": []string{b3.ID}}, true), &wB3)
+	hostCall(t, env.semantic, "ownward_semantic_submit", map[string]any{
 		"submission": semantics.Submission{
 			Schema:     semantics.SubmissionSchema,
 			WorkID:     wB3.Work[0].ID,
-			AssetID:    b3.Information.ID,
+			AssetID:    b3.ID,
 			Revision:   1,
 			Capability: semantics.Capability{ID: "test", Version: "1"},
 			Status:     semantics.SubmissionComplete,
 			Analysis:   semantics.Analysis{Summary: "单跳 B3 摘要 v1"},
 		},
 	}, true)
-	_ = decodeTool(hostCall(t, env.session, "ownward_semantic_work", map[string]any{"asset_ids": []string{a3.Information.ID}}, true), &wA3)
+	_ = decodeTool(hostCall(t, env.semantic, "ownward_semantic_work", map[string]any{"asset_ids": []string{a3.ID}}, true), &wA3)
 	const staleOneHopCtx = "one-hop-b3-v1-active"
-	hostCall(t, env.session, "ownward_semantic_submit", map[string]any{
+	hostCall(t, env.semantic, "ownward_semantic_submit", map[string]any{
 		"submission": semantics.Submission{
 			Schema:      semantics.SubmissionSchema,
 			WorkID:      wA3.Work[0].ID,
-			AssetID:     a3.Information.ID,
+			AssetID:     a3.ID,
 			Revision:    1,
-			InputAssets: []semantics.CandidateReference{{ID: b3.Information.ID, Revision: 1, Basis: outB3.Basis}},
+			InputAssets: []semantics.CandidateReference{{ID: b3.ID, Revision: 1, Basis: outB3.Basis}},
 			Capability:  semantics.Capability{ID: "test", Version: "1"},
 			Status:      semantics.SubmissionComplete,
 			Analysis: semantics.Analysis{
@@ -386,7 +387,7 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 	env.scope.BeforeExpandHook = func(tool string) {
 		if tool == "ownward_search" && hook3Fired.CompareAndSwap(false, true) {
 			hostCall(t, env.session2, "ownward_update", map[string]any{
-				"id":                b3.Information.ID,
+				"id":                b3.ID,
 				"expected_revision": 1,
 				"content":           "单跳依赖节点已升级到版本 2",
 			}, true)
@@ -406,7 +407,7 @@ func TestUnit2TwoHopDeliveryRevalidationS2OverConnectorStdio(t *testing.T) {
 			n := driftAttempts.Add(1)
 			_ = createViaSession(env.session2, fmt.Sprintf("持续并发更正 #%d", n), []domain.ExplicitRelation{{
 				Type:     "qualifies",
-				TargetID: target4.Information.ID,
+				TargetID: target4.ID,
 			}})
 		}
 	}
@@ -433,7 +434,7 @@ func TestUnit2ToolCatalogAndLifecycleSchemaAudit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if productrules.Version != "ownward.product-rules/v5" {
+	if productrules.Version != "ownward.product-rules/v6" {
 		t.Fatalf("unexpected productrules.Version: %s", productrules.Version)
 	}
 	rulesRaw := extractRawHostText(t, hostCall(t, env.session, "ownward_rules", map[string]any{}, true))
@@ -448,7 +449,6 @@ func TestUnit2ToolCatalogAndLifecycleSchemaAudit(t *testing.T) {
 
 	wantReadOnly := map[string]bool{
 		"ownward_rules":           true,
-		"ownward_status":          true,
 		"ownward_check":           true,
 		"ownward_read":            true,
 		"ownward_search":          true,
@@ -541,9 +541,9 @@ func isolatedZeroQuotaEnv(t *testing.T, cfgRoot string) []string {
 		if strings.HasPrefix(up, "APPDATA=") ||
 			strings.HasPrefix(up, "LOCALAPPDATA=") ||
 			strings.HasPrefix(up, "XDG_CONFIG_HOME=") ||
-			strings.HasPrefix(up, "OWNWARD_ORGANIZATION_PROFILE=") ||
-			strings.HasPrefix(up, "OWNWARD_EXTERNAL_INTELLIGENCE_SELECTION=") ||
-			strings.HasPrefix(up, "OWNWARD_DEFERRED_WRITE=") {
+			strings.HasPrefix(up, "OWNWARD_ORGANIZATION_") ||
+			strings.HasPrefix(up, "OWNWARD_DATA_DIR=") ||
+			strings.HasPrefix(up, "OWNWARD_EXTERNAL_INTELLIGENCE_SELECTION=") {
 			continue
 		}
 		filtered = append(filtered, kv)
@@ -552,7 +552,6 @@ func isolatedZeroQuotaEnv(t *testing.T, cfgRoot string) []string {
 		"APPDATA="+cfgRoot,
 		"LOCALAPPDATA="+cfgRoot,
 		"XDG_CONFIG_HOME="+cfgRoot,
-		"OWNWARD_ORGANIZATION_PROFILE=",
 		"OWNWARD_EXTERNAL_INTELLIGENCE_SELECTION="+fixturePath,
 	)
 }
@@ -634,18 +633,16 @@ func TestUnit2MCPPaginationDaemonStopRestartBackupAndImmediateRestore(t *testing
 		hostCall(t, session, "ownward_create_batch", map[string]any{"items": items}, true)
 	}
 	immCreate := hostCall(t, session, "ownward_create", map[string]any{"content": "前景抢占即时可见词条 PreemptInstant001"}, true)
-	var immOut struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var immOut contract.MutationResult
 	if err := decodeTool(immCreate, &immOut); err != nil {
 		t.Fatal(err)
 	}
 	immSearchRaw := extractRawHostText(t, hostCall(t, session, "ownward_search", map[string]any{"query": "PreemptInstant001", "limit": 5}, true))
-	if !strings.Contains(immSearchRaw, immOut.Result.Information.ID) {
+	if !strings.Contains(immSearchRaw, immOut.ID) {
 		t.Fatalf("expected 0ms immediate lexical visibility for PreemptInstant001, got: %s", immSearchRaw)
 	}
 
-	// Seed 90 x ~1,400B items matching "天枢分页核验" so limit=100 overflows 48,000 chars and produces srch1: NextCursor!
+	// Seed 90 x ~1,400B items matching "天枢分页核验" so limit=100 overflows 48,000 chars and produces srch2: NextCursor!
 	for b := 0; b < 5; b++ {
 		items := make([]map[string]any, 0, 20)
 		countInBatch := 20
@@ -668,8 +665,8 @@ func TestUnit2MCPPaginationDaemonStopRestartBackupAndImmediateRestore(t *testing
 	var page1, page2 contract.SearchPage
 	for attempt := 0; attempt < 25; attempt++ {
 		page1Raw := extractRawHostText(t, hostCall(t, session, "ownward_search", map[string]any{"query": "天枢分页核验", "limit": 100}, true))
-		if err := json.Unmarshal([]byte(page1Raw), &page1); err != nil || !page1.Incomplete || !strings.HasPrefix(page1.NextCursor, "srch1:") {
-			t.Fatalf("expected incomplete SearchPage with srch1: cursor, got err=%v raw=%s", err, page1Raw)
+		if err := json.Unmarshal([]byte(page1Raw), &page1); err != nil || !page1.Incomplete || !strings.HasPrefix(page1.NextCursor, "srch2:") {
+			t.Fatalf("expected incomplete SearchPage with srch2: cursor, got err=%v raw=%s", err, page1Raw)
 		}
 		p2Res, p2CallErr := session.CallTool(mcpCtx, &mcp.CallToolParams{
 			Name:      "ownward_search",
@@ -687,12 +684,12 @@ func TestUnit2MCPPaginationDaemonStopRestartBackupAndImmediateRestore(t *testing
 			t.Fatalf("unexpected page 2 error: %s", page2Raw)
 		}
 		if err := json.Unmarshal([]byte(page2Raw), &page2); err != nil || len(page2.Results) == 0 {
-			t.Fatalf("expected non-empty page 2 via srch1: cursor, got err=%v raw=%s", err, page2Raw)
+			t.Fatalf("expected non-empty page 2 via srch2: cursor, got err=%v raw=%s", err, page2Raw)
 		}
 		break
 	}
 	if len(page2.Results) == 0 {
-		t.Fatal("failed to complete stable page1 -> page2 srch1: cursor pagination after background indexing settled")
+		t.Fatal("failed to complete stable page1 -> page2 srch2: cursor pagination after background indexing settled")
 	}
 
 	// Shut down background daemon via `ownward stop` behind the live stdio connector's back!
@@ -712,13 +709,11 @@ func TestUnit2MCPPaginationDaemonStopRestartBackupAndImmediateRestore(t *testing
 		"client_operation_id": "op-across-daemon-restart",
 		"content":             "跨守护进程重启幂等存活记录 RestartSafe999",
 	}, true)
-	var rOut1, rOut2 struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var rOut1, rOut2 contract.MutationResult
 	_ = decodeTool(restartRes1, &rOut1)
 	_ = decodeTool(restartRes2, &rOut2)
-	if rOut1.Result.Information.ID == "" || rOut1.Result.Information.ID != rOut2.Result.Information.ID {
-		t.Fatalf("expected identical asset across daemon restart & explicit replay, got %q vs %q", rOut1.Result.Information.ID, rOut2.Result.Information.ID)
+	if rOut1.ID == "" || rOut1.ID != rOut2.ID {
+		t.Fatalf("expected identical asset across daemon restart & explicit replay, got %q vs %q", rOut1.ID, rOut2.ID)
 	}
 
 	// Delegated CLI `ownward backup` while daemon is running + atomic immediate `ownward restore`!
@@ -770,7 +765,7 @@ func TestUnit2DirectStreamableHTTPWithoutOperationHeaderAndConflictGate(t *testi
 	}
 	rawHTTPClient := mcp.NewClient(&mcp.Implementation{Name: "raw-http-no-op-headers"}, nil)
 	rawHTTPSess, err := rawHTTPClient.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             connEnv.descriptor.Endpoint,
+		Endpoint:             endpointPath(connEnv.descriptor.Endpoint, rpcstream.ProductRelayPath),
 		HTTPClient:           plainAuthClient,
 		DisableStandaloneSSE: true,
 	}, nil)
@@ -790,25 +785,23 @@ func TestUnit2DirectStreamableHTTPWithoutOperationHeaderAndConflictGate(t *testi
 		t.Fatalf("raw direct HTTP ownward_create_batch failed: err=%v out=%+v", err, batchOut)
 	}
 	singleRes := hostCall(t, rawHTTPSess, "ownward_create", map[string]any{"content": "裸 HTTP 无操作头单条建项"}, true)
-	var singleOut struct {
-		Result contract.MutationResult `json:"result"`
-	}
-	if err := decodeTool(singleRes, &singleOut); err != nil || singleOut.Result.Information.ID == "" {
+	var singleOut contract.MutationResult
+	if err := decodeTool(singleRes, &singleOut); err != nil || singleOut.ID == "" {
 		t.Fatalf("raw direct HTTP ownward_create failed: err=%v out=%+v", err, singleOut)
 	}
 	hostCall(t, rawHTTPSess, "ownward_update", map[string]any{
-		"id":                singleOut.Result.Information.ID,
+		"id":                singleOut.ID,
 		"expected_revision": 1,
 		"content":           "裸 HTTP 无操作头单条已更新",
 	}, true)
 	hostCall(t, rawHTTPSess, "ownward_curate", map[string]any{
 		"action":  "quiet",
-		"targets": []map[string]any{{"id": singleOut.Result.Information.ID, "expected_revision": 2}},
+		"targets": []map[string]any{{"id": singleOut.ID, "expected_revision": 2}},
 	}, true)
 	hostCall(t, rawHTTPSess, "ownward_purge", map[string]any{
 		"action":  "execute",
 		"scope":   "asset",
-		"targets": []map[string]any{{"id": singleOut.Result.Information.ID, "expected_revision": 2}},
+		"targets": []map[string]any{{"id": singleOut.ID, "expected_revision": 2}},
 	}, true)
 
 	conflictRes, cErr := rawHTTPSess.CallTool(ctx, &mcp.CallToolParams{

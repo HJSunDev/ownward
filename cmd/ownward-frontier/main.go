@@ -757,8 +757,8 @@ func measureFixture(ctx context.Context, value fixture, stages map[string]bool, 
 			}
 			vector := pad512(value.Records[0].Embedding)
 			recData, _ := json.Marshal(derived.Record{
-				Schema: "ownward.derived/v5", AssetID: current.ID, AssetRevision: updated.Information.Revision,
-				GeneratedAt: updated.Information.UpdatedAt, Provider: "frontier-change", Status: "ready",
+				Schema: "ownward.derived/v5", AssetID: current.ID, AssetRevision: updated.Revision,
+				GeneratedAt: updated.UpdatedAt, Provider: "frontier-change", Status: "ready",
 				InputsKnown: true, EmbeddingSpace: space, Embedding: vector,
 			})
 			ver, err := rt.store.StageOrganization(rt.ownerCtx, generation, boundedstore.StringSource(recData))
@@ -771,7 +771,7 @@ func measureFixture(ctx context.Context, value fixture, stages map[string]bool, 
 			var revOK bool
 			if orgErr == nil {
 				if header, hErr := rt.store.RecordHeader(rt.ownerCtx, curVer); hErr == nil {
-					revOK = header.AssetRevision == updated.Information.Revision
+					revOK = header.AssetRevision == updated.Revision
 				}
 			}
 			passed = passed && lexErr == nil && containsRanked(hits, current.ID) && revOK
@@ -954,7 +954,7 @@ func measureOrganizationLifecycle(ctx context.Context, assets []domain.Informati
 	inputs := make([]core.CreateInput, len(assets))
 	for index, asset := range assets {
 		measured.SourceRunes += utf8.RuneCountInString(asset.Content)
-		inputs[index] = core.CreateInput{Kind: asset.Kind, Content: asset.Content, Contexts: asset.Contexts, Relations: asset.Relations, Source: asset.Source}
+		inputs[index] = core.CreateInput{Content: asset.Content, Contexts: asset.Contexts, Relations: asset.Relations, Source: asset.Source}
 	}
 	var createdIDs []string
 	organizationStarted := time.Now()
@@ -968,7 +968,7 @@ func measureOrganizationLifecycle(ctx context.Context, assets []domain.Informati
 			if result.Error != "" || result.Result == nil {
 				return lifecycleMeasurement{}, errors.New("真实组织规模测量未完成全部资产")
 			}
-			createdIDs = append(createdIDs, result.Result.Information.ID)
+			createdIDs = append(createdIDs, result.Result.ID)
 		}
 	}
 	measured.OrganizationWallSeconds = time.Since(organizationStarted).Seconds()
@@ -1033,13 +1033,13 @@ func measureStorageArchitecture(ctx context.Context, value fixture, out collecto
 		enc, _ := json.Marshal(source)
 		rawJSONLBytes += int64(len(enc) + 1)
 		created, createErr := rt.product.Create(rt.ownerCtx, core.CreateInput{
-			Kind: source.Kind, Content: source.Content, Contexts: source.Contexts, Relations: source.Relations, Source: source.Source,
+			Content: source.Content, Contexts: source.Contexts, Relations: source.Relations, Source: source.Source,
 		})
 		if createErr != nil {
 			return createErr
 		}
-		createdByFixture[source.ID] = created.Information.ID
-		workItems, workErr := rt.product.SemanticWorkFor(rt.ownerCtx, []string{created.Information.ID})
+		createdByFixture[source.ID] = created.ID
+		workItems, workErr := rt.product.SemanticWorkFor(rt.ownerCtx, []string{created.ID})
 		if workErr != nil || len(workItems) != 1 {
 			return fmt.Errorf("storage view semantic work missing: %w", workErr)
 		}
@@ -1385,7 +1385,7 @@ func measurePublicCreate(ctx context.Context, root string, assets []domain.Infor
 	}
 	inputs := make([]core.CreateInput, len(assets))
 	for index, asset := range assets {
-		inputs[index] = core.CreateInput{Kind: asset.Kind, Content: asset.Content, Contexts: asset.Contexts, Relations: asset.Relations, Source: asset.Source}
+		inputs[index] = core.CreateInput{Content: asset.Content, Contexts: asset.Contexts, Relations: asset.Relations, Source: asset.Source}
 	}
 	started := time.Now()
 	if batched {
@@ -1415,7 +1415,7 @@ func measurePublicCreate(ctx context.Context, root string, assets []domain.Infor
 	results, searchErr := rt.product.Search(rt.ownerCtx, core.SearchInput{Query: "marker-x01 lunar ledger", Limit: 5})
 	searchOK := searchErr == nil && len(results) > 0 && strings.Contains(results[0].Summary, "marker-x01")
 	status := rt.product.SemanticStatus()
-	if status["pending"] != len(inputs) {
+	if status["pending_work"] != len(inputs) {
 		_ = rt.Close()
 		return 0, false, false, fmt.Errorf("公开创建没有形成完整待处理状态: %#v", status)
 	}
@@ -1426,7 +1426,7 @@ func measurePublicCreate(ctx context.Context, root string, assets []domain.Infor
 	if err != nil {
 		return 0, false, false, err
 	}
-	recovered := reopened.product.SemanticStatus()["pending"] == len(inputs)
+	recovered := reopened.product.SemanticStatus()["pending_work"] == len(inputs)
 	if err := reopened.Close(); err != nil {
 		return 0, false, false, err
 	}
@@ -1451,7 +1451,7 @@ func measureUncommittedGenerationIsolation(ctx context.Context, root string) (bo
 		return false, err
 	}
 	recBytes, _ := json.Marshal(derived.Record{
-		Schema: "ownward.derived/v5", AssetID: created.Information.ID, AssetRevision: 1,
+		Schema: "ownward.derived/v5", AssetID: created.ID, AssetRevision: 1,
 		Status: "ready", InputsKnown: true, Analysis: semantics.Analysis{Summary: "uncommitted-candidate-summary"},
 	})
 	ver, err := rt.store.StageOrganization(rt.ownerCtx, "gen-uncommitted-isolation", boundedstore.StringSource(recBytes))
@@ -1462,7 +1462,7 @@ func measureUncommittedGenerationIsolation(ctx context.Context, root string) (bo
 	if err != nil || curGen != activeGen {
 		return false, err
 	}
-	curVer, err := rt.store.CurrentOrganization(rt.ownerCtx, activeGen, created.Information.ID)
+	curVer, err := rt.store.CurrentOrganization(rt.ownerCtx, activeGen, created.ID)
 	if err != nil {
 		return false, err
 	}
@@ -1505,7 +1505,7 @@ func measureConcurrentBatchCreate(ctx context.Context, root string) (bool, error
 	}
 	wait.Wait()
 	status := rt.product.SemanticStatus()
-	return errorsByWorker[0] == nil && errorsByWorker[1] == nil && status["pending"] == 40, errors.Join(errorsByWorker...)
+	return errorsByWorker[0] == nil && errorsByWorker[1] == nil && status["pending_work"] == 40, errors.Join(errorsByWorker...)
 }
 
 func legacyDerivedRecordSize(record derived.Record, work *semantics.Work, result *semantics.Submission) int64 {
@@ -1762,10 +1762,10 @@ func measureSemanticRepresentation(ctx context.Context, value fixture, out colle
 			_ = rt.Close()
 			return fmt.Errorf("semantic representation fixture item failed: %s", result.Error)
 		}
-		ids[index] = result.Result.Information.ID
+		ids[index] = result.Result.ID
 		createdByFixture[value.Assets[index].ID] = ids[index]
 		analysisByCreated[ids[index]] = value.Analyses[value.Assets[index].ID]
-		if len([]byte(result.Result.Information.Content)) > 320 {
+		if len(inputs[index].Content) > 320 {
 			longIDs[ids[index]] = struct{}{}
 		} else {
 			shortIDs[ids[index]] = struct{}{}
@@ -1856,7 +1856,7 @@ func measureSemanticRepresentation(ctx context.Context, value fixture, out colle
 	rebuildStarted := time.Now()
 	rebuildCounts, err := rt.kernel.Maintain(rt.ownerCtx, true)
 	rebuildElapsed := time.Since(rebuildStarted)
-	if err != nil || rebuildCounts["ready"] != len(ids) {
+	if err != nil || rebuildCounts["organized"] != len(ids) {
 		_ = rt.Close()
 		return fmt.Errorf("semantic representation rebuild failed: counts=%#v err=%w", rebuildCounts, err)
 	}

@@ -109,7 +109,7 @@ func TestUnit3ShortVectorSingleBatchGateNoDuplicateAndCancel(t *testing.T) {
 	calls := vec.seenDocs[docText]
 	vec.mu.Unlock()
 	if calls != 1 {
-		t.Fatalf("expected asset %s to be embedded exactly once across worker + DrainShortVectors, got %d", made.Information.ID, calls)
+		t.Fatalf("expected asset %s to be embedded exactly once across worker + DrainShortVectors, got %d", made.ID, calls)
 	}
 	hasVec, err := db.HasVectors(ctx)
 	if err != nil || !hasVec {
@@ -163,10 +163,10 @@ func TestUnit3CatchUpShortVectorsMonotonic400msWarmAndCold(t *testing.T) {
 		t.Fatalf("CatchUpShortVectors violated single monotonic deadline: took %v > 450ms", elapsed)
 	}
 	hits, err := sSlow.Search(ctxSlow, contract.SearchInput{Query: "SlowColdLexical999", Limit: 5})
-	if err != nil || len(hits) == 0 || hits[0].ID != target.Information.ID {
+	if err != nil || len(hits) == 0 || hits[0].ID != target.ID {
 		t.Fatalf("expected immediate lexical search hit despite 0 caught-up vectors: err=%v hits=%+v", err, hits)
 	}
-	gotRead, err := sSlow.Read(ctxSlow, target.Information.ID)
+	gotRead, err := sSlow.Read(ctxSlow, target.ID)
 	if err != nil || !strings.Contains(gotRead.Content, "SlowColdLexical999") {
 		t.Fatalf("expected immediate Read success: err=%v got=%+v", err, gotRead)
 	}
@@ -207,7 +207,7 @@ func TestUnit3DualSnapshotVisitQualifiersNoDeadlock(t *testing.T) {
 		Content: "针对基准记录的外部更正 DualSnapQualifier777",
 		Relations: []domain.ExplicitRelation{{
 			Type:     "qualifies",
-			TargetID: base.Information.ID,
+			TargetID: base.ID,
 		}},
 	})
 	if err != nil {
@@ -236,9 +236,9 @@ func TestUnit3DualSnapshotVisitQualifiersNoDeadlock(t *testing.T) {
 				}
 				found := false
 				for _, r := range page.Results {
-					if r.ID == base.Information.ID {
+					if r.ID == base.ID {
 						found = true
-						if r.UsableDirectly || len(r.Clarifications) == 0 || r.Clarifications[0].SourceID != qual.Information.ID {
+						if r.UsableDirectly || len(r.Clarifications) == 0 || r.Clarifications[0].SourceID != qual.ID {
 							errs <- fmt.Errorf("unexpected qualifier state on %+v", r)
 							return
 						}
@@ -381,7 +381,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 		}
 		if _, err := s.Create(ctx, contract.CreateInput{
 			Content:   "端口更正 portcfgx：原记录 5432 已停用，现统一迁移至新端口 5433。",
-			Relations: []domain.ExplicitRelation{{Type: "qualifies", TargetID: a2.Information.ID}},
+			Relations: []domain.ExplicitRelation{{Type: "qualifies", TargetID: a2.ID}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -391,7 +391,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 		}
 		b2, err := s.Create(ctx, contract.CreateInput{
 			Content:   "星海集群仲裁节点联动手册 B2 deeptopicz：与网关策略协同工作。",
-			Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: b1.Information.ID}},
+			Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: b1.ID}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -399,7 +399,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 		if _, err := s.Maintain(ctx, false); err != nil {
 			t.Fatalf("Maintain(false) failed: %v", err)
 		}
-		for _, id := range []string{b1.Information.ID, b2.Information.ID} {
+		for _, id := range []string{b1.ID, b2.ID} {
 			works, wErr := s.SemanticWorkFor(ctx, []string{id})
 			if wErr != nil || len(works) != 1 {
 				t.Fatalf("SemanticWorkFor(%s) failed: err=%v len=%d", id, wErr, len(works))
@@ -422,12 +422,12 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 		}
 		b2, err := s.Create(ctx, contract.CreateInput{
 			Content:   "新鲜库直接组织 B2：协同说明。",
-			Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: b1.Information.ID}},
+			Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: b1.ID}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, id := range []string{b1.Information.ID, b2.Information.ID} {
+		for _, id := range []string{b1.ID, b2.ID} {
 			works, wErr := s.SemanticWorkFor(ctx, []string{id})
 			if wErr != nil || len(works) != 1 {
 				t.Fatalf("SemanticWorkFor(%s) without maintain failed: err=%v len=%d", id, wErr, len(works))
@@ -510,7 +510,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 			t.Fatalf("expected OpenDeployment with VectorSpace on restored empty-derived store to auto-initialize active generation (§4.2.1 #2), got gen=%q space=%q err=%v", genID, genSpace, gErr)
 		}
 		dstSvc := makeStreaming(dstStore, vec, filepath.Join(dstDir, "scratch"), dstBudget)
-		works, err := dstSvc.SemanticWorkFor(authDst, []string{created.Information.ID})
+		works, err := dstSvc.SemanticWorkFor(authDst, []string{created.ID})
 		if err != nil || len(works) != 1 {
 			t.Fatalf("expected restored store SemanticWorkFor to initialize generation and return work, got err=%v len=%d", err, len(works))
 		}
@@ -569,7 +569,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 			t.Fatal(err)
 		}
 		svc2 := makeStreaming(db2, vec, filepath.Join(root, "scratch"), budget)
-		if _, err := svc2.SemanticWorkFor(authCtx2, []string{created.Information.ID}); err == nil || !strings.Contains(err.Error(), "已有资产需通过派生世代构建接入") {
+		if _, err := svc2.SemanticWorkFor(authCtx2, []string{created.ID}); err == nil || !strings.Contains(err.Error(), "已有资产需通过派生世代构建接入") {
 			t.Fatalf("expected abnormal store missing derived_state_mode to fail closed, got err=%v", err)
 		}
 	})

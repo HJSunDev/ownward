@@ -15,7 +15,7 @@ func TestInformationBasisReflectsCurateAndPurgeBarriers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := p.ReadInformation(ctx, created.Information.ID)
+	r, err := p.ReadInformation(ctx, created.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestInformationBasisReflectsCurateAndPurgeBarriers(t *testing.T) {
 	// Curate(quiet) only changes retrieval tier; authoritative basis remains unchanged!
 	if _, err := p.Curate(ctx, contract.CurateRequest{
 		Action:  contract.CurateActionQuiet,
-		Targets: []contract.CurateTarget{{ID: created.Information.ID, ExpectedRevision: 1}},
+		Targets: []contract.CurateTarget{{ID: created.ID, ExpectedRevision: 1}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestInformationBasisReflectsCurateAndPurgeBarriers(t *testing.T) {
 	// Curate(remove) archives the asset -> active basis is no longer usable as unchanged!
 	remRes, err := p.Curate(ctx, contract.CurateRequest{
 		Action:  contract.CurateActionRemove,
-		Targets: []contract.CurateTarget{{ID: created.Information.ID, ExpectedRevision: 1}},
+		Targets: []contract.CurateTarget{{ID: created.ID, ExpectedRevision: 1}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestInformationBasisReflectsCurateAndPurgeBarriers(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_ = executePurgeAssetForTest(t, p, ctx, "purge-source", []contract.PurgeTarget{{ID: created.Information.ID, ExpectedRevision: 1}})
+	_ = executePurgeAssetForTest(t, p, ctx, "purge-source", []contract.PurgeTarget{{ID: created.ID, ExpectedRevision: 1}})
 	checks, err = p.CheckInformation(ctx, []string{r.Basis})
 	if err != nil || checks[0].Status != "unavailable" || checks[0].SourceID != "" {
 		t.Fatal(checks, err)

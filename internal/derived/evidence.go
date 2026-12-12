@@ -20,6 +20,7 @@ const (
 	minimumEvidenceUnitRunes = DefaultEvidenceUnitRunes / 2
 	evidenceIDPrefix         = "e1-"
 	compactEvidenceIDPrefix  = "e2-"
+	selectorEvidencePrefix   = "e3-"
 )
 
 // EvidenceUnit is an ephemeral, rebuildable source-range identity. It is
@@ -91,6 +92,22 @@ func EvidenceUnitText(value domain.Information, unit EvidenceUnit) (string, erro
 	if unit.Schema != EvidenceUnitSchema || unit.SourceID != value.ID || unit.SourceRevision != value.Revision {
 		return "", errors.New("证据单元与当前来源资产不一致")
 	}
+	if strings.HasPrefix(unit.ID, selectorEvidencePrefix) {
+		n := 0
+		for pos := range value.Content {
+			if n == unit.StartRune {
+				unit.StartByte = pos
+			}
+			if n == unit.EndRune {
+				unit.EndByte = pos
+				break
+			}
+			n++
+		}
+		if n == unit.EndRune && unit.EndByte == 0 {
+			unit.EndByte = len(value.Content)
+		}
+	}
 	if unit.StartRune < 0 || unit.EndRune <= unit.StartRune || unit.StartByte < 0 || unit.EndByte <= unit.StartByte || unit.EndByte > len(value.Content) {
 		return "", errors.New("证据单元来源区间无效")
 	}
@@ -157,7 +174,7 @@ func evidenceUnitID(unit EvidenceUnit, content string) string {
 		StartRune: unit.StartRune, EndRune: unit.EndRune, StartByte: unit.StartByte, EndByte: unit.EndByte,
 		ContentSHA256: hex.EncodeToString(digest[:]),
 	}
-	return encodeEvidenceIdentity(identity, strings.HasPrefix(unit.ID, evidenceIDPrefix))
+	return encodeReferenceLike(unit.ID, identity)
 }
 
 // StreamEvidenceReference 接受流式原文读取已经验证的区间及摘要，保持既有证据身份格式。
@@ -169,6 +186,25 @@ func StreamEvidenceReference(id string, revision uint64, start, end, startByte, 
 	}
 	ref.ID = encodeEvidenceIdentity(evidenceIdentity{SourceID: id, SourceRevision: revision, StartRune: start, EndRune: end, StartByte: startByte, EndByte: endByte, ContentSHA256: digest}, false)
 	return ref, ref.Validate()
+}
+
+// SelectorEvidenceReference uses the exact text already validated and retained
+// in the relation metadata. Byte offsets are resolved and verified on read.
+func SelectorEvidenceReference(id string, revision uint64, start, end int, digest string) (domain.EvidenceReference, error) {
+	ref := domain.EvidenceReference{Schema: domain.EvidenceSchema, SourceID: id, SourceRevision: revision, StartRune: start, EndRune: end, ContentRunes: end - start}
+	sum, err := hex.DecodeString(digest)
+	if err != nil || len(sum) != sha256.Size {
+		return ref, errors.New("证据摘要无效")
+	}
+	ref.ID = encodeReferenceLike(selectorEvidencePrefix, evidenceIdentity{SourceID: id, SourceRevision: revision, StartRune: start, EndRune: end, ContentSHA256: digest})
+	return ref, ref.Validate()
+}
+func encodeReferenceLike(id string, identity evidenceIdentity) string {
+	if strings.HasPrefix(id, selectorEvidencePrefix) {
+		identity.StartByte, identity.EndByte = 0, 0
+		return selectorEvidencePrefix + strings.TrimPrefix(encodeEvidenceIdentity(identity, false), compactEvidenceIDPrefix)
+	}
+	return encodeEvidenceIdentity(identity, strings.HasPrefix(id, evidenceIDPrefix))
 }
 
 func encodeEvidenceIdentity(identity evidenceIdentity, legacy bool) string {
@@ -216,7 +252,8 @@ func decodeCompactEvidence(payload []byte) (evidenceIdentity, error) {
 // table. ResolveEvidence still validates it against the current source bytes.
 func ParseEvidenceUnitID(id string) (EvidenceUnit, error) {
 	legacy := strings.HasPrefix(id, evidenceIDPrefix)
-	if (!legacy && !strings.HasPrefix(id, compactEvidenceIDPrefix)) || len(id) > 4096 {
+	runeOnly := strings.HasPrefix(id, selectorEvidencePrefix)
+	if (!legacy && !runeOnly && !strings.HasPrefix(id, compactEvidenceIDPrefix)) || len(id) > 4096 {
 		return EvidenceUnit{}, errors.New("证据单元身份无效")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(id[3:])
@@ -230,10 +267,10 @@ func ParseEvidenceUnitID(id string) (EvidenceUnit, error) {
 		identity, err = decodeCompactEvidence(payload)
 	}
 	if err != nil || strings.TrimSpace(identity.SourceID) == "" || !utf8.ValidString(identity.SourceID) || identity.SourceRevision == 0 ||
-		identity.StartRune < 0 || identity.EndRune <= identity.StartRune || identity.StartByte < 0 || identity.EndByte <= identity.StartByte || len(identity.ContentSHA256) != sha256.Size*2 {
+		identity.StartRune < 0 || identity.EndRune <= identity.StartRune || identity.StartByte < 0 || (!runeOnly && identity.EndByte <= identity.StartByte) || (runeOnly && (identity.StartByte != 0 || identity.EndByte != 0)) || len(identity.ContentSHA256) != sha256.Size*2 {
 		return EvidenceUnit{}, errors.New("证据单元身份无效")
 	}
-	if encodeEvidenceIdentity(identity, legacy) != id {
+	if encodeReferenceLike(id, identity) != id {
 		return EvidenceUnit{}, errors.New("证据单元身份非规范")
 	}
 	return EvidenceUnit{

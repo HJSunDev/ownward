@@ -250,14 +250,14 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 	record.Analysis = normalized.Analysis
 	record.InputAssets = append(record.InputAssets, normalized.InputAssets...)
 	record.InputAssets = derived.Inputs(record)
-	record.Status = "ready"
+	record.Status = "organized"
 	record.Error = ""
 	if normalized.Status == semantics.SubmissionUncertain {
-		record.Status = "uncertain"
+		record.Status = "local_vector_ready"
 		record.Error = normalized.Uncertainty
 	}
 	if len(record.Embedding) == 0 {
-		record.Status = "pending"
+		record.Status = "indexing"
 		record.Error = "向量仍待生成"
 		if embeddingErr != nil {
 			record.Error = embeddingErr.Error()

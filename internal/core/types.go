@@ -57,6 +57,8 @@ type informationBasis struct {
 	Start       int    `json:"b"`
 	End         int    `json:"e"`
 	SourceEpoch uint64 `json:"ep,omitempty"`
+	Format      int    `json:"f,omitempty"`
+	Metadata    string `json:"m,omitempty"`
 }
 
 func fusedSignalPriority(signals map[string]struct{}) int {

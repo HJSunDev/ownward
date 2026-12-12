@@ -39,13 +39,13 @@ func TestBoundedForgetCleansTransportCopyWithoutDeletingOtherSource(t *testing.T
 		}
 		return v
 	}
-	x, y := read(a.Information.ID), read(b.Information.ID)
+	x, y := read(a.ID), read(b.ID)
 	defer x.Close()
 	defer y.Close()
 	budget, _ := resourcebudget.New(2*resourcebudget.MiB, 0)
 	scope := rpcstream.New(t.TempDir(), budget, 4*resourcebudget.MiB)
 	defer scope.Close()
-	args, _ := json.Marshal(map[string]string{"id": a.Information.ID})
+	args, _ := json.Marshal(map[string]string{"id": a.ID})
 	envelope := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ownward_read","arguments":` + string(args) + `}}`
 	_, call, e := scope.Project(ctx, strings.NewReader(envelope))
 	if e != nil {
@@ -69,7 +69,7 @@ func TestBoundedForgetCleansTransportCopyWithoutDeletingOtherSource(t *testing.T
 	if scope.Disk.Used() < 10000 {
 		t.Fatal("transport fixture not retained")
 	}
-	started := executePurgeRuntime(t, r, ctx, "forget-copy", []contract.PurgeTarget{{ID: a.Information.ID, ExpectedRevision: 1}})
+	started := executePurgeRuntime(t, r, ctx, "forget-copy", []contract.PurgeTarget{{ID: a.ID, ExpectedRevision: 1}})
 	for {
 		receipt, e := r.Management().Purge(ctx, contract.PurgeRequest{Action: contract.PurgeActionStatus, OperationID: started.OperationID})
 		if e != nil {
@@ -89,13 +89,23 @@ func TestBoundedForgetCleansTransportCopyWithoutDeletingOtherSource(t *testing.T
 	}
 	// Forgetting changes the control epoch, invalidating earlier delivery leases.
 	// A fresh read of an unrelated source must remain available and exact.
-	other, e := r.Product().Read(ctx, b.Information.ID)
-	if e != nil || other.Content != b.Information.Content {
+	other, e := r.Product().Read(ctx, b.ID)
+	if e != nil || other.Content != strings.Repeat("unrelated original ", 1000) {
 		t.Fatal("unrelated source unavailable", e)
 	}
 	response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
 	var output bytes.Buffer
-	if e = call.Expand(ctx, &output, response); e == nil || output.Len() != 0 {
-		t.Fatal("invalid transport copy delivered", e)
+	if e = call.Expand(ctx, &output, response); e != nil {
+		t.Fatal(e)
+	}
+	var frame struct {
+		ID     int
+		Result struct {
+			IsError           bool
+			StructuredContent json.RawMessage
+		}
+	}
+	if e = json.Unmarshal(output.Bytes(), &frame); e != nil || frame.ID != 1 || !frame.Result.IsError || frame.Result.StructuredContent != nil || strings.Contains(output.String(), "forgotten") {
+		t.Fatal("stale output was not replaced by a single bound error frame", e)
 	}
 }

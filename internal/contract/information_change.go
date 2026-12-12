@@ -3,6 +3,7 @@ package contract
 import (
 	"context"
 	"github.com/HJSunDev/ownward/internal/domain"
+	"time"
 )
 
 const BasisSchema = "ownward.information-basis/v1"
@@ -29,38 +30,98 @@ type Clarification struct {
 	Evidence       *domain.EvidenceReference `json:"evidence,omitempty"`
 	Covered        bool                      `json:"covered"`
 }
+type ReadFragment struct {
+	Field    string `json:"field"`
+	Item     int64  `json:"item"`
+	Offset   int64  `json:"offset"`
+	Text     string `json:"text"`
+	Complete bool   `json:"complete"`
+}
+
 type InformationRead struct {
-	Information    domain.Information `json:"information"`
-	Basis          string             `json:"basis"`
-	Clarifications []Clarification    `json:"clarifications"`
-	Original       *OriginalEvidence  `json:"original,omitempty"`
+	ID                       string                    `json:"id"`
+	Revision                 uint64                    `json:"revision"`
+	CreatedAt                time.Time                 `json:"created_at"`
+	UpdatedAt                time.Time                 `json:"updated_at"`
+	LifecycleState           string                    `json:"lifecycle_state"`
+	RetrievalTier            string                    `json:"retrieval_tier"`
+	ArchivedAt               string                    `json:"archived_at,omitempty"`
+	ArchiveOp                string                    `json:"archive_op,omitempty"`
+	Original                 *OriginalEvidence         `json:"original,omitempty"`
+	Contexts                 []domain.Context          `json:"contexts,omitempty"`
+	Relations                []domain.ExplicitRelation `json:"explicit_relations,omitempty"`
+	Source                   *domain.Source            `json:"source,omitempty"`
+	Organization             OrganizationState         `json:"organization"`
+	Clarifications           []Clarification           `json:"clarifications"`
+	Fragments                []ReadFragment            `json:"fragments,omitempty"`
+	HasUnshownClarifications bool                      `json:"has_unshown_clarifications,omitempty"`
+	Basis                    string                    `json:"basis,omitempty"`
+	VersionTarget            string                    `json:"version_target"`
+	TotalRunes               int64                     `json:"total_runes"`
+	OffsetRunes              int64                     `json:"offset_runes"`
+	ReturnedRunes            int64                     `json:"returned_runes"`
+	HasMore                  bool                      `json:"has_more"`
+	NextOffsetRunes          *int64                    `json:"next_offset_runes,omitempty"`
+	Continuation             string                    `json:"continuation,omitempty"`
+	Content                  string                    `json:"content"`
 }
 
-// ReadOptions requests retained source evidence in addition to current use.
-// Basis continues to describe Information, not the historical Original.
 type ReadOptions struct {
-	IncludeOriginal bool `json:"include_original,omitempty"`
+	Continuation    string `json:"continuation,omitempty"`
+	OffsetRunes     *int64 `json:"offset_runes,omitempty"`
+	MaxRunes        *int   `json:"max_runes,omitempty"`
+	VersionTarget   string `json:"version_target,omitempty"`
+	IncludeArchived bool   `json:"include_archived,omitempty"`
+}
+type ReadInput struct {
+	ID string `json:"id,omitempty"`
+	ReadOptions
 }
 
-// OriginalEvidence identifies the first retained source, not edit history.
-// Content and Source are present only when explicitly requested.
 type OriginalEvidence struct {
-	OriginalRef string         `json:"original_ref,omitempty"`
-	Revision    uint64         `json:"revision"`
-	Content     *string        `json:"content,omitempty"`
-	Source      *domain.Source `json:"source,omitempty"`
+	OriginalRef string `json:"original_ref"`
+	Revision    uint64 `json:"revision"`
 }
 type EvidenceRead struct {
-	Evidence       domain.Evidence   `json:"evidence"`
-	Basis          string            `json:"basis"`
-	Clarifications []Clarification   `json:"clarifications"`
-	Original       *OriginalEvidence `json:"original,omitempty"`
+	ID                       string          `json:"id"`
+	SourceID                 string          `json:"source_id,omitempty"`
+	SourceRevision           uint64          `json:"source_revision,omitempty"`
+	StartRune                int             `json:"start_rune,omitempty"`
+	EndRune                  int             `json:"end_rune,omitempty"`
+	SourcePrelude            string          `json:"source_prelude,omitempty"`
+	Truncated                bool            `json:"truncated,omitempty"`
+	Clarifications           []Clarification `json:"clarifications,omitempty"`
+	HasUnshownClarifications bool            `json:"has_unshown_clarifications,omitempty"`
+	Basis                    string          `json:"basis,omitempty"`
+	Text                     string          `json:"text,omitempty"`
+	Error                    string          `json:"error,omitempty"`
+}
+type EvidenceReadInput struct {
+	ID           string   `json:"id,omitempty"`
+	IDs          []string `json:"ids,omitempty"`
+	ContextRunes int      `json:"context_runes,omitempty"`
+}
+type EvidenceReadPage struct {
+	Items      []EvidenceRead `json:"items"`
+	Incomplete bool           `json:"incomplete,omitempty"`
+	OmittedIDs []string       `json:"omitted_ids,omitempty"`
 }
 type InformationCheck struct {
-	Basis          string          `json:"basis"`
-	Status         string          `json:"status"`
-	SourceID       string          `json:"source_id,omitempty"`
-	Clarifications []Clarification `json:"clarifications,omitempty"`
+	Basis                    string          `json:"-"`
+	Clarifications           []Clarification `json:"-"`
+	HasUnshownClarifications bool            `json:"-"`
+	Index                    int             `json:"index"`
+	Status                   string          `json:"status"`
+	SourceID                 string          `json:"source_id,omitempty"`
+}
+type CheckDetail struct {
+	Index                    int             `json:"index"`
+	Clarifications           []Clarification `json:"clarifications,omitempty"`
+	HasUnshownClarifications bool            `json:"has_unshown_clarifications,omitempty"`
+}
+type CheckResult struct {
+	Results []InformationCheck `json:"results"`
+	Details []CheckDetail      `json:"details,omitempty"`
 }
 type systemKey struct{}
 

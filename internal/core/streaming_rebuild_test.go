@@ -91,14 +91,14 @@ func TestStreamingRebuildConcurrentWritesAndControlPreemption(t *testing.T) {
 	var createdIDs []string
 	for i := 0; i < 20; i++ {
 		info, err := s.Create(ctx, contract.CreateInput{
-			Kind:    domain.KindGeneral,
+
 			Content: fmt.Sprintf("initial document %02d with semantic terms alpha beta", i),
 			Source:  domain.Source{Actor: "user", Ref: fmt.Sprintf("r-%d", i)},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		createdIDs = append(createdIDs, info.Information.ID)
+		createdIDs = append(createdIDs, info.ID)
 	}
 	oldGen, _, err := db.Generation(ctx)
 	if err != nil {
@@ -130,7 +130,7 @@ func TestStreamingRebuildConcurrentWritesAndControlPreemption(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		for i := 0; i < 4; i++ {
 			if _, err := s.Create(writeCtx, contract.CreateInput{
-				Kind:    domain.KindGeneral,
+
 				Content: fmt.Sprintf("concurrent live write %d during rebuild", i),
 				Source:  domain.Source{Actor: "user", Ref: fmt.Sprintf("live-%d", i)},
 			}); err == nil {
@@ -188,7 +188,7 @@ func TestStreamingRebuildInterruptResumeAndCancel(t *testing.T) {
 
 	for i := 0; i < 25; i++ {
 		if _, err := s.Create(ctx, contract.CreateInput{
-			Kind:    domain.KindGeneral,
+
 			Content: fmt.Sprintf("resumable corpus item %02d", i),
 			Source:  domain.Source{Actor: "user", Ref: fmt.Sprintf("res-%d", i)},
 		}); err != nil {
@@ -270,15 +270,15 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 	var revs []uint64
 	for i := 0; i < 40; i++ {
 		info, err := s.Create(ctx, contract.CreateInput{
-			Kind:    domain.KindGeneral,
+
 			Content: fmt.Sprintf("churn item %02d initial", i),
 			Source:  domain.Source{Actor: "user", Ref: fmt.Sprintf("c-%d", i)},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, info.Information.ID)
-		revs = append(revs, info.Information.Revision)
+		ids = append(ids, info.ID)
+		revs = append(revs, info.Revision)
 	}
 
 	// Continuously churn >16 assets from a separate concurrent writer goroutine
@@ -305,7 +305,7 @@ func TestStreamingRebuildHighChurnNonConvergenceReturnsRetryable(t *testing.T) {
 					}
 					txt := fmt.Sprintf("churn item %02d mutated round %d", i, round)
 					if updated, err := s.Update(ctx, contract.UpdateInput{ID: ids[i], ExpectedRevision: revs[i], Content: &txt}); err == nil {
-						revs[i] = updated.Information.Revision
+						revs[i] = updated.Revision
 					}
 				}
 				close(ack)
@@ -367,7 +367,7 @@ func TestStreamingRebuildCanonicalRepresentationAndMultiBatchDelta(t *testing.T)
 	// Seed 140 short assets (> RebuildDeltaBatchUpserts = 128) + 1 long unorganized doc (357 KB).
 	for i := 0; i < boundedstore.RebuildDeltaBatchUpserts+12; i++ {
 		if _, err := s.Create(ctx, contract.CreateInput{
-			Kind:    domain.KindGeneral,
+
 			Content: fmt.Sprintf("short corpus item %03d", i),
 			Source:  domain.Source{Actor: "user", Ref: fmt.Sprintf("mb-%d", i)},
 		}); err != nil {
@@ -375,7 +375,7 @@ func TestStreamingRebuildCanonicalRepresentationAndMultiBatchDelta(t *testing.T)
 		}
 	}
 	longInfo, err := s.Create(ctx, contract.CreateInput{
-		Kind:    domain.KindGeneral,
+
 		Content: strings.Repeat("long unorganized corpus document waiting for semantic analysis. ", 5800),
 		Source:  domain.Source{Actor: "user", Ref: "mb-long"},
 	})
@@ -394,7 +394,7 @@ func TestStreamingRebuildCanonicalRepresentationAndMultiBatchDelta(t *testing.T)
 	if err != nil || newSpace != "emb_canon_v2" {
 		t.Fatalf("unexpected generation after rebuild: gen=%s space=%s err=%v", newGen, newSpace, err)
 	}
-	org, err := db.CurrentOrganization(ctx, newGen, longInfo.Information.ID)
+	org, err := db.CurrentOrganization(ctx, newGen, longInfo.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 	dbPath := filepath.Join(s.Scratch, "ownward.sqlite")
 
 	created1, err := s.Create(ctx, contract.CreateInput{
-		Kind:     domain.KindGeneral,
+
 		Content:  "Citrine memorandum confirms Bramblequartz",
 		Contexts: []domain.Context{{Key: "project", Value: "bramble"}},
 		Source:   domain.Source{Actor: "user", Ref: "lex-1"},
@@ -423,7 +423,7 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 		t.Fatal(err)
 	}
 	created2, err := s.Create(ctx, contract.CreateInput{
-		Kind:    domain.KindGeneral,
+
 		Content: "İstanbul harbor telemetry note",
 		Source:  domain.Source{Actor: "user", Ref: "lex-2"},
 	})
@@ -521,20 +521,20 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 	}
 
 	// Verify authoritative assets unchanged, context-filtered lexical search works, and subsequent update + Basic-mode rebuild work!
-	read1, err := s.Read(ctx, created1.Information.ID)
+	read1, err := s.Read(ctx, created1.ID)
 	if err != nil || read1.Revision != 1 || read1.Content != "Citrine memorandum confirms Bramblequartz" {
 		t.Fatalf("authoritative asset 1 altered: got=%+v err=%v", read1, err)
 	}
-	read2, err := s.Read(ctx, created2.Information.ID)
+	read2, err := s.Read(ctx, created2.ID)
 	if err != nil || read2.Revision != 1 || read2.Content != "İstanbul harbor telemetry note" {
 		t.Fatalf("authoritative asset 2 altered: got=%+v err=%v", read2, err)
 	}
 	hits, err := db.LexicalSearch(ctx, "Bramblequartz", []domain.Context{{Key: "project", Value: "bramble"}}, 5)
-	if err != nil || len(hits) != 1 || hits[0].ID != created1.Information.ID {
+	if err != nil || len(hits) != 1 || hits[0].ID != created1.ID {
 		t.Fatalf("context-filtered LexicalSearch after rebuild failed: hits=%+v err=%v", hits, err)
 	}
 	newBody := "Citrine memorandum confirms Bramblequartz phase two"
-	if _, err := s.Update(ctx, contract.UpdateInput{ID: created1.Information.ID, ExpectedRevision: 1, Content: &newBody}); err != nil {
+	if _, err := s.Update(ctx, contract.UpdateInput{ID: created1.ID, ExpectedRevision: 1, Content: &newBody}); err != nil {
 		t.Fatalf("post-rebuild Update failed: %v", err)
 	}
 
@@ -548,7 +548,7 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 	}
 	s.Embedder = vec
 	hitsPhaseTwo, err := db.LexicalSearch(ctx, "phase", []domain.Context{{Key: "project", Value: "bramble"}}, 5)
-	if err != nil || len(hitsPhaseTwo) != 1 || hitsPhaseTwo[0].ID != created1.Information.ID {
+	if err != nil || len(hitsPhaseTwo) != 1 || hitsPhaseTwo[0].ID != created1.ID {
 		t.Fatalf("Basic-mode LexicalSearch after rebuild failed: hits=%+v err=%v", hitsPhaseTwo, err)
 	}
 }

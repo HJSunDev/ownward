@@ -78,7 +78,8 @@ func registerStream[T, O any](server *mcp.Server, service contract.StreamingProd
 	if err != nil {
 		panic(err)
 	}
-	output, err := jsonschema.For[O](nil)
+	setProductBounds(schema, name)
+	output, err := productOutputSchema[O](name)
 	if err != nil {
 		panic(err)
 	}
@@ -202,3 +203,45 @@ func (s *StorageServer) RunIO(ctx context.Context, input io.ReadCloser, output i
 }
 
 func (s *StorageServer) Close() { s.bridge.Close() }
+
+func setProductBounds(schema *jsonschema.Schema, name string) {
+	items := func(field string, low, high int) {
+		if v := schema.Properties[field]; v != nil {
+			v.MinItems = &low
+			v.MaxItems = &high
+		}
+	}
+	number := func(field string, low, high float64) {
+		if v := schema.Properties[field]; v != nil {
+			v.Minimum = &low
+			v.Maximum = &high
+		}
+	}
+	switch name {
+	case "ownward_create_batch":
+		items("items", 1, 20)
+	case "ownward_update":
+		items("patches", 1, 16)
+	case "ownward_evidence_read":
+		items("ids", 1, 16)
+		number("context_runes", 0, 2000)
+	case "ownward_evidence_search":
+		number("limit", 1, 20)
+	case "ownward_read":
+		number("max_runes", 0, 64000)
+		if v := schema.Properties["version_target"]; v != nil {
+			v.Enum = []any{"current", "original"}
+		}
+	case "ownward_search":
+		number("limit", 1, 100)
+		if v := schema.Properties["scope"]; v != nil {
+			v.Enum = []any{"active", "archived", "all"}
+		}
+	case "ownward_navigate":
+		items("ids", 1, 16)
+		number("depth", 1, 2)
+		number("limit", 1, 100)
+	case "ownward_check":
+		items("bases", 1, 64)
+	}
+}

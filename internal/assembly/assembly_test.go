@@ -156,13 +156,13 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 			t.Cleanup(func() { _ = runtime.Close() })
 			ctx := context.Background()
 			created, err := runtime.Product().Create(ctx, core.CreateInput{
-				Kind: domain.KindGeneral, Content: "装配必须显式且可校验",
+				Content:  "装配必须显式且可校验",
 				Contexts: []domain.Context{{Key: "scope", Value: "assembly"}},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			read, err := runtime.Product().Read(ctx, created.Information.ID)
+			read, err := runtime.Product().Read(ctx, created.ID)
 			if err != nil || read.Content != "装配必须显式且可校验" {
 				t.Fatalf("unexpected read result: %#v %v", read, err)
 			}
@@ -192,11 +192,11 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 	}
 	defer degraded.Close()
 	ctx := context.Background()
-	res, err := degraded.Product().Create(ctx, core.CreateInput{Kind: domain.KindGeneral, Content: "明确保留既有退化语义"})
-	if err != nil || res.Organization.Status != "pending" || res.Organization.RequiredAction != "ownward_semantic_jobs" {
+	res, err := degraded.Product().Create(ctx, core.CreateInput{Content: "明确保留既有退化语义"})
+	if err != nil || res.Organization.Status != "indexing" {
 		t.Fatalf("unexpected foreground pending state under vector unavailability: %#v err=%v", res, err)
 	}
-	if hits, sErr := degraded.Product().Search(ctx, contract.SearchInput{Query: "退化语义", Limit: 5}); sErr != nil || len(hits) != 1 || hits[0].ID != res.Information.ID {
+	if hits, sErr := degraded.Product().Search(ctx, contract.SearchInput{Query: "退化语义", Limit: 5}); sErr != nil || len(hits) != 1 || hits[0].ID != res.ID {
 		t.Fatalf("expected immediate lexical search under vector unavailability, got hits=%#v err=%v", hits, sErr)
 	}
 	if _, mErr := degraded.Streaming().Maintain(ctx, false); mErr == nil || !strings.Contains(mErr.Error(), "vector unavailable") {
@@ -228,7 +228,7 @@ func TestAssemblyBackupRestoresSQLiteAndRejectsUnsupportedArchives(t *testing.T)
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	created, err := runtime.Product().Create(ctx, core.CreateInput{Kind: domain.KindGeneral, Content: "组合备份必须覆盖权威资产和控制状态。"})
+	created, err := runtime.Product().Create(ctx, core.CreateInput{Content: "组合备份必须覆盖权威资产和控制状态。"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,8 +246,8 @@ func TestAssemblyBackupRestoresSQLiteAndRejectsUnsupportedArchives(t *testing.T)
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	actual, err := restored.Product().Read(context.Background(), created.Information.ID)
-	if err != nil || actual.Content != created.Information.Content {
+	actual, err := restored.Product().Read(context.Background(), created.ID)
+	if err != nil || actual.Content != "组合备份必须覆盖权威资产和控制状态。" {
 		t.Fatalf("restored asset mismatch: %#v %v", actual, err)
 	}
 	if err := restored.Close(); err != nil {

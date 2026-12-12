@@ -36,13 +36,6 @@ func parseIntID(s string) (int64, error) {
 	return v, nil
 }
 
-func parseOptionalIntID(s string) (int64, error) {
-	if s == "" {
-		return 0, nil
-	}
-	return parseIntID(s)
-}
-
 func formatIntID(id int64) string {
 	if id <= 0 {
 		return ""
@@ -199,6 +192,7 @@ func decodeVectorHeader(data, digest []byte) (vectorHeader, bool) {
 }
 
 type compactOrgHeader struct {
+	BodyVector    bool                           `json:"bv,omitempty"`
 	Schema        string                         `json:"sc,omitempty"`
 	GeneratedAt   time.Time                      `json:"ga"`
 	Provider      string                         `json:"pr,omitempty"`
@@ -219,7 +213,7 @@ type compactOrgHeader struct {
 }
 
 func encodeCompactHeader(rec derived.Record, genSpace string, hasOrg bool, orgSchema string) ([]byte, error) {
-	ch := compactOrgHeader{
+	ch := compactOrgHeader{BodyVector: rec.BodyVector,
 		GeneratedAt: rec.GeneratedAt,
 		Provider:    rec.Provider,
 		Error:       rec.Error,
@@ -247,6 +241,9 @@ func encodeCompactHeader(rec derived.Record, genSpace string, hasOrg bool, orgSc
 			ch.ExplicitSpace = rec.EmbeddingSpace
 		}
 	}
+	return encodeHeaderBlob(ch)
+}
+func encodeHeaderBlob(ch compactOrgHeader) ([]byte, error) {
 	rawJSON, err := json.Marshal(ch)
 	if err != nil {
 		return nil, err
@@ -315,6 +312,7 @@ func reconstructHeaderRecord(ch compactOrgHeader, asset string, revision uint64,
 		AssetID:               asset,
 		AssetRevision:         revision,
 		GeneratedAt:           ch.GeneratedAt,
+		BodyVector:            ch.BodyVector,
 		Provider:              ch.Provider,
 		Status:                status,
 		Error:                 ch.Error,
@@ -405,6 +403,9 @@ func buildOrganizationPrefixJSON(rec derived.Record) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if rec.BodyVector {
+		buf.WriteString(`,"body_vector":true`)
+	}
 	if rec.EmbeddingSpace != "" {
 		buf.WriteString(`,"embedding_space":`)
 		if err := enc(rec.EmbeddingSpace); err != nil {
@@ -487,6 +488,21 @@ func (x *reassembledOrgReader) Close() error {
 	return nil
 }
 
+func canonicalOrganizationStatus(status string) bool {
+	return status == "indexing" || status == "local_vector_ready" || status == "organized"
+}
+func resolvedOrganizationStatus(status string, vector bool, receipt *semantics.SubmissionReceipt) string {
+	if canonicalOrganizationStatus(status) {
+		return status
+	}
+	if !vector {
+		return "indexing"
+	}
+	if receipt != nil && receipt.Status == semantics.SubmissionComplete {
+		return "organized"
+	}
+	return "local_vector_ready"
+}
 func readOrganizationHeader(ctx context.Context, q queryer, orgID int64, snapshotOverride string) (derived.Record, bool, error) {
 	var blob []byte
 	var asset, snapshot, status, genSpace string
@@ -508,6 +524,13 @@ func readOrganizationHeader(ctx context.Context, q queryer, orgID int64, snapsho
 	}
 	rec := reconstructHeaderRecord(ch, asset, revision, snapshot, status, genSpace)
 	rec.SourceEpoch = sourceEpoch
+	if !canonicalOrganizationStatus(status) {
+		var hasVector bool
+		if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM vectors WHERE organization=?)", orgID).Scan(&hasVector); err != nil {
+			return derived.Record{}, false, err
+		}
+		rec.Status = resolvedOrganizationStatus(status, hasVector, rec.SemanticReceipt)
+	}
 	if ref := rec.SemanticWorkReference; ref != nil {
 		ref.SourceEpoch = sourceEpoch
 	}

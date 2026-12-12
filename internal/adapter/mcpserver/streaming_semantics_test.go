@@ -36,7 +36,7 @@ func TestStreamingSemanticEndToEnd(t *testing.T) {
 	text := strings.Repeat("背景。", 140) + "\n\n项目负责人是李明。预算为三万元。\n\n" + strings.Repeat("补充资料。", 100)
 	var created CreateOutput
 	f.decode(f.call("ownward_create", "create", map[string]any{"content": text}), &created)
-	id := created.Result.Information.ID
+	id := created.ID
 	var work SemanticWorkOutput
 	f.decode(f.call("ownward_semantic_work", "work", map[string]any{"asset_ids": []string{id}}), &work)
 	if len(work.Work) != 1 || work.Work[0].Asset.Content != text {
@@ -62,7 +62,7 @@ func TestStreamingSemanticEndToEnd(t *testing.T) {
 	}
 	var evidence EvidenceReadOutput
 	f.decode(f.call("ownward_evidence_read", "", map[string]any{"id": search.Results[0].Evidence[0].ID}), &evidence)
-	if !strings.Contains(evidence.Evidence.Content, "李明") {
+	if len(evidence.Items) != 1 || !strings.Contains(evidence.Items[0].Text, "李明") {
 		t.Fatalf("evidence: %+v", evidence)
 	}
 	sub.Analysis.Summary = "different"
@@ -71,8 +71,10 @@ func TestStreamingSemanticEndToEnd(t *testing.T) {
 	}
 	var updated UpdateOutput
 	f.decode(f.call("ownward_update", "update", map[string]any{"id": id, "expected_revision": 1, "content": "项目负责人是张华。"}), &updated)
-	if out := f.call("ownward_evidence_read", "", map[string]any{"id": search.Results[0].Evidence[0].ID}); !out.IsError {
-		t.Fatal("old evidence still readable")
+	var stale EvidenceReadOutput
+	f.decode(f.call("ownward_evidence_read", "", map[string]any{"id": search.Results[0].Evidence[0].ID}), &stale)
+	if len(stale.Items) != 1 || stale.Items[0].Error == "" || stale.Items[0].Text != "" || stale.Items[0].Basis != "" {
+		t.Fatal("stale evidence did not return an isolated item error", stale)
 	}
 	if out := f.call("ownward_semantic_submit", "stale", map[string]any{"submission": sub}); !out.IsError {
 		t.Fatal("stale work accepted")

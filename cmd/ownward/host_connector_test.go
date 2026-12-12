@@ -22,6 +22,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -220,14 +221,12 @@ func TestHostCheckBatchWaitingCost(t *testing.T) {
 	refs := make([]string, 0, 32)
 	for i := 0; i < 32; i++ {
 		v := hostCall(t, s, "ownward_create", map[string]any{"content": fmt.Sprintf("资料%d。%s", i, strings.Repeat("用户信息。", 400))}, true)
-		var created struct {
-			Result contract.MutationResult `json:"result"`
-		}
+		var created contract.MutationResult
 		if err := decodeTool(v, &created); err != nil {
 			t.Fatal(err)
 		}
 		var read contract.InformationRead
-		if err := decodeTool(hostCall(t, s, "ownward_read", map[string]string{"id": created.Result.Information.ID}, true), &read); err != nil {
+		if err := decodeTool(hostCall(t, s, "ownward_read", map[string]string{"id": created.ID}, true), &read); err != nil {
 			t.Fatal(err)
 		}
 		refs = append(refs, read.Basis)
@@ -261,13 +260,11 @@ func TestHostZeroControlKeyFirstConnectAndPrivilegeSeparation(t *testing.T) {
 
 	session, h := f.connect(t, "zero-control-key-host")
 	result := hostCall(t, session, "ownward_create", map[string]any{"content": "zero-control-key lifecycle fixture"}, true)
-	var output struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var output contract.MutationResult
 	if err := decodeTool(result, &output); err != nil {
 		t.Fatal(err)
 	}
-	aid := output.Result.Information.ID
+	aid := output.ID
 
 	again, h2 := f.connect(t, "second-same-user-host")
 	var readOut contract.InformationRead
@@ -365,8 +362,8 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 	if err := decodeTool(batch1, &bOut1); err != nil || len(bOut1.Results) != 2 || bOut1.Results[0].Result == nil || bOut1.Results[1].Result == nil {
 		t.Fatalf("initial create_batch failed: %v %+v", err, bOut1)
 	}
-	idA := bOut1.Results[0].Result.Information.ID
-	idB := bOut1.Results[1].Result.Information.ID
+	idA := bOut1.Results[0].Result.ID
+	idB := bOut1.Results[1].Result.ID
 
 	var purgeBatchOut contract.PurgeReceipt
 	if err := decodeTool(hostCall(t, session, "ownward_purge", contract.PurgeRequest{
@@ -385,7 +382,7 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 	if bOut2.Results[0].Result != nil || bOut2.Results[0].Error != boundedstore.ErrPurgedReplayMessage {
 		t.Fatalf("expected item 0 tombstone replay error %q, got %+v", boundedstore.ErrPurgedReplayMessage, bOut2.Results[0])
 	}
-	if bOut2.Results[1].Result == nil || bOut2.Results[1].Result.Information.ID != idB {
+	if bOut2.Results[1].Result == nil || bOut2.Results[1].Result.ID != idB {
 		t.Fatalf("expected item 1 survivor %s on replay, got %+v", idB, bOut2.Results[1])
 	}
 	hostCall(t, session, "ownward_read", map[string]any{"id": idA}, false)
@@ -395,13 +392,11 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 		"client_operation_id": "single-s-replay-1",
 		"content":             "单条创建重放防复活目标",
 	}
-	var sOut struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var sOut contract.MutationResult
 	if err := decodeTool(hostCall(t, session, "ownward_create", singleArgs, true), &sOut); err != nil {
 		t.Fatal(err)
 	}
-	idS := sOut.Result.Information.ID
+	idS := sOut.ID
 	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
 		Action:  contract.PurgeActionExecute,
 		Scope:   contract.PurgeScopeAsset,
@@ -414,14 +409,12 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 	hostCall(t, session, "ownward_read", map[string]any{"id": idS}, false)
 
 	// 2. Carried-forward explicit_relations exemption on ownward_update when remote target R1 is archived and R2 is purged!
-	var r1Out, r2Out, hOut struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var r1Out, r2Out, hOut contract.MutationResult
 	_ = decodeTool(hostCall(t, session, "ownward_create", map[string]any{"content": "远端将被归档 R1"}, true), &r1Out)
 	_ = decodeTool(hostCall(t, session, "ownward_create", map[string]any{"content": "远端将被擦除 R2"}, true), &r2Out)
 	existingRels := []domain.ExplicitRelation{
-		{Type: "related_to", TargetID: r1Out.Result.Information.ID},
-		{Type: "supports", TargetID: r2Out.Result.Information.ID},
+		{Type: "related_to", TargetID: r1Out.ID},
+		{Type: "supports", TargetID: r2Out.ID},
 	}
 	_ = decodeTool(hostCall(t, session, "ownward_create", map[string]any{
 		"content":            "持有远端关系的宿主资产 H v1",
@@ -430,23 +423,23 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 
 	hostCall(t, session, "ownward_curate", contract.CurateRequest{
 		Action:  contract.CurateActionRemove,
-		Targets: []contract.CurateTarget{{ID: r1Out.Result.Information.ID, ExpectedRevision: 1}},
+		Targets: []contract.CurateTarget{{ID: r1Out.ID, ExpectedRevision: 1}},
 	}, true)
 	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
 		Action:  contract.PurgeActionExecute,
 		Scope:   contract.PurgeScopeAsset,
-		Targets: []contract.PurgeTarget{{ID: r2Out.Result.Information.ID, ExpectedRevision: 1}},
+		Targets: []contract.PurgeTarget{{ID: r2Out.ID, ExpectedRevision: 1}},
 	}, true)
 
 	// Both omitting explicit_relations AND passing identical carried-forward explicit_relations MUST succeed!
 	hostCall(t, session, "ownward_update", map[string]any{
-		"id":                 hOut.Result.Information.ID,
+		"id":                 hOut.ID,
 		"expected_revision":  1,
 		"content":            "持有远端关系的宿主资产 H v2（显式原样传入关系）",
 		"explicit_relations": existingRels,
 	}, true)
 	hostCall(t, session, "ownward_update", map[string]any{
-		"id":                hOut.Result.Information.ID,
+		"id":                hOut.ID,
 		"expected_revision": 2,
 		"content":           "持有远端关系的宿主资产 H v3（省略关系自动结转）",
 	}, true)
@@ -456,7 +449,7 @@ func TestHostConnectorStreamingPurgeBatchReplayAndCarriedForwardUpdate(t *testin
 		"expected_revision": 1,
 		"content":           "试图新增指向已归档 R1 的关系",
 		"explicit_relations": []domain.ExplicitRelation{
-			{Type: "related_to", TargetID: r1Out.Result.Information.ID},
+			{Type: "related_to", TargetID: r1Out.ID},
 		},
 	}, false)
 
@@ -542,53 +535,9 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 	t.Cleanup(httpServer.Close)
 	descriptor := &sharedMCPDescriptor{Endpoint: httpServer.URL, BearerToken: "bearer-major3"}
 
-	h, err := newHostConnector(ctx, descriptor, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	transport := &connectorTransport{base: bearerTransport{token: descriptor.BearerToken, base: http.DefaultTransport}}
-	upstream, err := mcp.NewClient(&mcp.Implementation{Name: "connector"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: descriptor.Endpoint, HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = upstream.Close() })
-	scope, err := configureStreamingConnector(transport, upstream.InitializeResult(), root)
-	if err != nil || scope == nil {
-		t.Fatalf("streaming connector scope not enabled: scope=%v err=%v", scope, err)
-	}
-	t.Cleanup(func() { _ = scope.Close() })
-	h.streaming = scope
-	h.bindStreamDelivery(scope)
-	proxy := newConnectorServer("test", upstream.InitializeResult())
-	for tool, tErr := range upstream.Tools(ctx, nil) {
-		if tErr != nil {
-			t.Fatal(tErr)
-		}
-		copyOfTool := connectorTool(tool)
-		proxy.AddTool(&copyOfTool, func(callCtx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return h.call(callCtx, r, upstream)
-		})
-	}
-	serverRead, clientWrite := io.Pipe()
-	clientRead, serverWrite := io.Pipe()
-	ioCtx, ioCancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- runConnectorIO(ioCtx, proxy, scope, serverRead, serverWrite) }()
-	t.Cleanup(func() {
-		ioCancel()
-		_ = serverRead.Close()
-		_ = serverWrite.Close()
-		_ = clientRead.Close()
-		_ = clientWrite.Close()
-		<-done
-	})
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "major3-host"}, nil)
-	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: clientRead, Writer: clientWrite}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
+	f := hostFixture{control: c, product: p, kernel: kernel, store: store, descriptor: descriptor, root: root}
+	session, _ := f.connect(t, "major3-host")
+	worker, _ := f.connect(t, "major3-worker")
 
 	createAsset := func(content string, rels []domain.ExplicitRelation) string {
 		args := map[string]any{"content": content}
@@ -596,18 +545,16 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 			args["explicit_relations"] = rels
 		}
 		res := hostCall(t, session, "ownward_create", args, true)
-		var out struct {
-			Result contract.MutationResult `json:"result"`
-		}
+		var out contract.MutationResult
 		if err := decodeTool(res, &out); err != nil {
 			t.Fatal(err)
 		}
-		return out.Result.Information.ID
+		return out.ID
 	}
 
 	assetA := createAsset("星河项目主配置说明：参见补充端口记录", nil)
 	var workOut mcpserver.SemanticWorkOutput
-	if err := decodeTool(hostCall(t, session, "ownward_semantic_work", map[string]any{"asset_ids": []string{assetA}}, true), &workOut); err != nil || len(workOut.Work) != 1 {
+	if err := decodeTool(hostCall(t, worker, "ownward_semantic_work", map[string]any{"asset_ids": []string{assetA}}, true), &workOut); err != nil || len(workOut.Work) != 1 {
 		t.Fatalf("semantic_work A failed: %v %+v", err, workOut)
 	}
 	workID := workOut.Work[0].ID
@@ -650,23 +597,23 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 		return sb.String()
 	}
 
-	r1 := hostCall(t, session, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1}), false)
+	r1 := hostCall(t, worker, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1}), false)
 	if msg := extractToolErr(r1); !strings.Contains(msg, "basis") {
 		t.Fatalf("expected missing-basis rejection, got: %s", msg)
 	}
 
-	r2 := hostCall(t, session, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1, SourceEpoch: 2}), false)
+	r2 := hostCall(t, worker, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1, SourceEpoch: 2}), false)
 	if msg := extractToolErr(r2); !strings.Contains(msg, "basis") {
 		t.Fatalf("expected forged source_epoch without basis to be rejected, got: %s", msg)
 	}
 
-	r3 := hostCall(t, session, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1, Basis: readB1.Basis}), false)
+	r3 := hostCall(t, worker, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1, Basis: readB1.Basis}), false)
 	if msg := extractToolErr(r3); !strings.Contains(msg, "更正") {
 		t.Fatalf("expected stale basis after C qualifies B to be rejected on qualification change, got: %s", msg)
 	}
 
-	var stPending mcpserver.StatusOutput
-	if err := decodeTool(hostCall(t, session, "ownward_status", map[string]any{"id": assetA}, true), &stPending); err != nil || stPending.Organization.Status == "ready" {
+	var stPending contract.InformationRead
+	if err := decodeTool(hostCall(t, session, "ownward_read", map[string]any{"id": assetA, "max_runes": 0}, true), &stPending); err != nil || stPending.Organization.Status == "organized" {
 		t.Fatalf("stale submission unexpectedly marked A ready: %+v", stPending)
 	}
 
@@ -674,9 +621,9 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 	if err := decodeTool(hostCall(t, session, "ownward_read", map[string]any{"id": assetB}, true), &readB2); err != nil || readB2.Basis == "" || readB2.Basis == readB1.Basis {
 		t.Fatalf("re-read B2 did not produce updated basis: %v %+v", err, readB2)
 	}
-	submitOK := hostCall(t, session, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1, Basis: readB2.Basis}), true)
+	submitOK := hostCall(t, worker, "ownward_semantic_submit", makeSubmission(semantics.CandidateReference{ID: assetB, Revision: 1, Basis: readB2.Basis}), true)
 	var subOut mcpserver.SemanticSubmitOutput
-	if err := decodeTool(submitOK, &subOut); err != nil || subOut.Organization.Status != "ready" {
+	if err := decodeTool(submitOK, &subOut); err != nil || subOut.Organization.Status != "organized" {
 		t.Fatalf("expected fresh basis submission to reach ready, got err=%v out=%+v", err, subOut)
 	}
 }
@@ -689,15 +636,13 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 
 	// 1. Standard MCP span_redact (including single-byte pattern) succeeds within 4 MiB request sub-budget;
 	//    execute rejects operation_id and enforces client_operation_id replay + conflict detection!
-	var created struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var created contract.MutationResult
 	if err := decodeTool(hostCall(t, session, "ownward_create", map[string]any{
 		"content": "项目配置编号 8 与端口 1234 说明",
 	}, true), &created); err != nil {
 		t.Fatal(err)
 	}
-	aid := created.Result.Information.ID
+	aid := created.ID
 
 	// Reject operation_id on action="execute" over standard MCP!
 	hostCall(t, session, "ownward_purge", contract.PurgeRequest{
@@ -743,15 +688,13 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	// 2. Real controlHTTPServer + runHTTPMCPWithOptions shutdown serialization (both explicit /__ownward/shutdown and idleTimeout):
 	//    While a Purge is held in 'cleaning' by an active delivery lease, both idleTimeout AND explicit /__ownward/shutdown
 	//    MUST keep the daemon alive (returning 409 Conflict on explicit shutdown); once released and completed, shutdown accepts 202 and fences further Purges!
-	var shutdownTarget struct {
-		Result contract.MutationResult `json:"result"`
-	}
+	var shutdownTarget contract.MutationResult
 	if err := decodeTool(hostCall(t, session, "ownward_create", map[string]any{
 		"content": "停服准入串行化验证记录",
 	}, true), &shutdownTarget); err != nil {
 		t.Fatal(err)
 	}
-	sid := shutdownTarget.Result.Information.ID
+	sid := shutdownTarget.ID
 
 	epoch, err := f.store.SourceEpoch(ctx, sid)
 	if err != nil {
@@ -809,7 +752,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 	}
 
 	postShutdown := func() int {
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, ep.Endpoint+sharedMCPShutdownPath, nil)
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath(ep.Endpoint, sharedMCPShutdownPath), nil)
 		if rErr != nil {
 			t.Fatal(rErr)
 		}
@@ -823,7 +766,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 		return resp.StatusCode
 	}
 	touchDaemonActivity := func() {
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, ep.Endpoint+"/mcp", nil)
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, endpointPath(ep.Endpoint, rpcstream.ProductPath), nil)
 		if rErr != nil {
 			t.Fatal(rErr)
 		}
@@ -927,7 +870,7 @@ func TestHostB1R3LargeAcceptedMetadataAndMultiSpanStreamingRedact(t *testing.T) 
 		Action: contract.PurgeActionExecute,
 		Scope:  contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               created.Information.ID,
+			ID:               created.ID,
 			ExpectedRevision: 1,
 			Spans:            spans,
 		}},
@@ -938,7 +881,7 @@ func TestHostB1R3LargeAcceptedMetadataAndMultiSpanStreamingRedact(t *testing.T) 
 		t.Fatalf("unexpected Purge receipt on large-metadata multi-span record: %+v", purgeRec)
 	}
 
-	readInfo, err := f.product.Read(ctx, created.Information.ID)
+	readInfo, err := f.product.Read(ctx, created.ID)
 	if err != nil {
 		t.Fatalf("Read after span_redact failed: %v", err)
 	}
@@ -974,7 +917,7 @@ func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing
 
 	updatedBody := "head " + exact + " tail 1234 omega-v2"
 	if _, err := f.product.Update(ctx, contract.UpdateInput{
-		ID:               created.Information.ID,
+		ID:               created.ID,
 		ExpectedRevision: 1,
 		KeepOriginal:     true,
 		Content:          &updatedBody,
@@ -988,7 +931,7 @@ func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing
 		Action: contract.PurgeActionExecute,
 		Scope:  contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               created.Information.ID,
+			ID:               created.ID,
 			ExpectedRevision: 2,
 			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[X]"}},
 		}},
@@ -999,7 +942,7 @@ func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing
 		t.Fatalf("unexpected Purge receipt: %+v", purgeRec)
 	}
 
-	readInfo, err := f.product.Read(ctx, created.Information.ID)
+	readInfo, err := f.product.Read(ctx, created.ID)
 	if err != nil {
 		t.Fatalf("Read after span_redact failed: %v", err)
 	}
@@ -1010,7 +953,7 @@ func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing
 		t.Fatalf("307,200-byte selector was not preserved on current revision: %+v", readInfo.Relations)
 	}
 
-	_, origBodyRC, err := f.store.OpenOriginalScope(ctx, created.Information.ID, false, true)
+	_, origBodyRC, err := f.store.OpenOriginalScope(ctx, created.ID, false, true)
 	if err != nil {
 		t.Fatalf("OpenOriginalScope body: %v", err)
 	}
@@ -1019,7 +962,7 @@ func TestHostB1R4PreserveAcceptedLongSelectorAcrossCurrentAndOriginal(t *testing
 	if err != nil || string(origBytes) != "head "+exact+" tail [X] omega" {
 		t.Fatalf("unexpected redacted original body len=%d err=%v", len(origBytes), err)
 	}
-	_, origDetRC, err := f.store.OpenOriginalScope(ctx, created.Information.ID, true, true)
+	_, origDetRC, err := f.store.OpenOriginalScope(ctx, created.ID, true, true)
 	if err != nil {
 		t.Fatalf("OpenOriginalScope details: %v", err)
 	}
@@ -1057,7 +1000,7 @@ func TestHostB1R5PreserveAndReextractLongContextSelectorAcrossStandardMCP(t *tes
 
 	updatedBody := "A1234" + sameBefore + "quote" + sameAfter + "B9999" + sameBefore + "quote" + sameAfter + " tail 5678 v2"
 	if _, err := f.product.Update(ctx, contract.UpdateInput{
-		ID:               created.Information.ID,
+		ID:               created.ID,
 		ExpectedRevision: 1,
 		KeepOriginal:     true,
 		Content:          &updatedBody,
@@ -1073,14 +1016,14 @@ func TestHostB1R5PreserveAndReextractLongContextSelectorAcrossStandardMCP(t *tes
 		Action: contract.PurgeActionExecute,
 		Scope:  contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               created.Information.ID,
+			ID:               created.ID,
 			ExpectedRevision: 2,
 			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "5678"}, Replacement: "[T]"}},
 		}},
 	}, true), &rec1); err != nil {
 		t.Fatalf("standard MCP Purge(span_redact) on distant span failed with 405-rune selector: %v", err)
 	}
-	read1, err := f.product.Read(ctx, created.Information.ID)
+	read1, err := f.product.Read(ctx, created.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1094,14 +1037,14 @@ func TestHostB1R5PreserveAndReextractLongContextSelectorAcrossStandardMCP(t *tes
 		Action: contract.PurgeActionExecute,
 		Scope:  contract.PurgeScopeSpanRedact,
 		Targets: []contract.PurgeTarget{{
-			ID:               created.Information.ID,
+			ID:               created.ID,
 			ExpectedRevision: 3,
 			Spans:            []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: "1234"}, Replacement: "[P]"}},
 		}},
 	}, true), &rec2); err != nil {
 		t.Fatalf("standard MCP Purge(span_redact) inside >400-rune selector prefix failed: %v", err)
 	}
-	read2, err := f.product.Read(ctx, created.Information.ID)
+	read2, err := f.product.Read(ctx, created.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1123,23 +1066,26 @@ func TestMetadataUpdateAfterBlankRedaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			erased, err := f.product.Purge(ctx, contract.PurgeRequest{Action: "execute", Scope: "span_redact", Targets: []contract.PurgeTarget{{ID: created.Information.ID, ExpectedRevision: 1, Spans: []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: tc.exact}}}}}})
+			erased, err := f.product.Purge(ctx, contract.PurgeRequest{Action: "execute", Scope: "span_redact", Targets: []contract.PurgeTarget{{ID: created.ID, ExpectedRevision: 1, Spans: []contract.PurgeSpan{{Selector: &domain.TextSelector{Exact: tc.exact}}}}}})
 			if err != nil || len(erased.Targets) != 1 || erased.Targets[0].Revision != 2 {
 				t.Fatalf("blank redaction not accepted: %+v %v", erased, err)
 			}
-			before, err := f.product.Read(ctx, created.Information.ID)
+			before, err := f.product.Read(ctx, created.ID)
 			if err != nil || before.Content != tc.want {
 				t.Fatalf("blank fixture mismatch: %q %v", before.Content, err)
 			}
 			contexts := []domain.Context{{Key: "project", Value: "sample-item-01"}}
-			updated, err := f.product.Update(ctx, contract.UpdateInput{ID: created.Information.ID, ExpectedRevision: 2, Contexts: &contexts})
+			updated, err := f.product.Update(ctx, contract.UpdateInput{ID: created.ID, ExpectedRevision: 2, Contexts: &contexts})
 			if err != nil {
 				t.Errorf("metadata-only update rejected an already accepted blank body: %v", err)
-			} else if updated.Information.Revision != 3 || updated.Information.Content != tc.want {
-				t.Errorf("metadata update changed body/revision: %+v", updated)
+			} else {
+				after, readErr := f.product.Read(ctx, created.ID)
+				if readErr != nil || updated.Revision != 3 || after.Content != tc.want {
+					t.Errorf("metadata update changed body/revision: %+v, %v", after, readErr)
+				}
 			}
 			newBody := tc.want
-			if _, err := f.product.Update(ctx, contract.UpdateInput{ID: created.Information.ID, ExpectedRevision: 3, Content: &newBody}); err == nil {
+			if _, err := f.product.Update(ctx, contract.UpdateInput{ID: created.ID, ExpectedRevision: 3, Content: &newBody}); err == nil {
 				t.Error("explicit blank replacement accepted")
 			}
 			if _, err := f.product.Create(ctx, contract.CreateInput{Content: tc.want}); err == nil {

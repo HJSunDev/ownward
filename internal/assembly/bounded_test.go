@@ -47,7 +47,7 @@ func TestBoundedRuntimeControlChangesBackupAndReopen(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	id := created.Information.ID
+	id := created.ID
 	reader := r.UnderlyingKernel().(interface {
 		ReadInformation(context.Context, string, ...contract.ReadOptions) (contract.InformationRead, error)
 	})
@@ -66,8 +66,8 @@ func TestBoundedRuntimeControlChangesBackupAndReopen(t *testing.T) {
 	if _, e = r.Product().Update(ctx, contract.UpdateInput{ID: id, ExpectedRevision: 1, Content: &content, KeepOriginal: true}); e != nil {
 		t.Fatal(e)
 	}
-	withOrig, e := reader.ReadInformation(ctx, id, contract.ReadOptions{IncludeOriginal: true})
-	if e != nil || withOrig.Original == nil || withOrig.Original.Content == nil || *withOrig.Original.Content != "Current original source" {
+	withOrig, e := reader.ReadInformation(ctx, id, contract.ReadOptions{VersionTarget: "original"})
+	if e != nil || withOrig.Original == nil || withOrig.Content != "Current original source" {
 		t.Fatalf("KeepOriginal seam failed: %+v %v", withOrig, e)
 	}
 	check, e = checker.CheckInformation(ctx, []string{read.Basis})
@@ -133,7 +133,7 @@ func TestCrossDerivedSchemaOfflineBackupAndFromScratchRebuild(t *testing.T) {
 		_ = r.Close()
 		t.Fatal(err)
 	}
-	w, err := r.Streaming().SemanticWorkFor(ctx, []string{active.Information.ID, archived.Information.ID})
+	w, err := r.Streaming().SemanticWorkFor(ctx, []string{active.ID, archived.ID})
 	if err != nil || len(w) != 2 {
 		_ = r.Close()
 		t.Fatalf("SemanticWorkFor: %v %+v", err, w)
@@ -150,7 +150,7 @@ func TestCrossDerivedSchemaOfflineBackupAndFromScratchRebuild(t *testing.T) {
 	}
 	if _, err := r.Management().Curate(ctx, contract.CurateRequest{
 		Action:  contract.CurateActionRemove,
-		Targets: []contract.CurateTarget{{ID: archived.Information.ID, ExpectedRevision: 1}},
+		Targets: []contract.CurateTarget{{ID: archived.ID, ExpectedRevision: 1}},
 	}); err != nil {
 		_ = r.Close()
 		t.Fatal(err)
@@ -253,7 +253,7 @@ func TestCrossDerivedSchemaOfflineBackupAndFromScratchRebuild(t *testing.T) {
 	defer rClean.Close()
 
 	queue, err := rClean.Streaming().SemanticWork(ctx, 10)
-	if err != nil || len(queue) != 1 || queue[0].Asset.ID != active.Information.ID {
+	if err != nil || len(queue) != 1 || queue[0].Asset.ID != active.ID {
 		t.Fatalf("expected ONLY active asset in semantic_jobs after from-scratch rebuild, got %+v err=%v", queue, err)
 	}
 }

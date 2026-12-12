@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -9,13 +10,14 @@ import (
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
+const EvidenceSearchTimeout = 8 * time.Second
+
 var ErrSearchSnapshotChanged = errors.New("检索快照或排序模式已变化，请从首包重新检索")
 
 // OrganizationState is the stable product-level view of derived organization.
 // It deliberately exposes neither the derived store nor a kernel implementation.
-const EvidenceSearchTimeout = 8 * time.Second
-
 type OrganizationState struct {
+	Revision          uint64 `json:"revision,omitempty"`
 	ExecutionIdentity string `json:"execution_identity,omitempty"`
 	Relations         string `json:"relations,omitempty"`
 	Status            string `json:"status"`
@@ -25,8 +27,15 @@ type OrganizationState struct {
 }
 
 type MutationResult struct {
-	Information  domain.Information `json:"information"`
-	Organization OrganizationState  `json:"organization"`
+	ID                       string            `json:"id"`
+	Revision                 uint64            `json:"revision"`
+	CreatedAt                time.Time         `json:"created_at,omitzero"`
+	UpdatedAt                time.Time         `json:"updated_at,omitzero"`
+	Contexts                 []domain.Context  `json:"contexts,omitempty"`
+	Organization             OrganizationState `json:"organization"`
+	Clarifications           []Clarification   `json:"clarifications,omitempty"`
+	HasUnshownClarifications bool              `json:"has_unshown_clarifications,omitempty"`
+	Basis                    string            `json:"basis,omitempty"`
 }
 
 type MutationBatchResult struct {
@@ -36,25 +45,24 @@ type MutationBatchResult struct {
 
 type CreateInput struct {
 	ClientOperationID string
-	OrganizationMode  string
-	Kind              domain.InformationKind
-	Content           string
-	Contexts          []domain.Context
-	Relations         []domain.ExplicitRelation
-	Source            domain.Source
+
+	Content   string
+	Contexts  []domain.Context
+	Relations []domain.ExplicitRelation
+	Source    domain.Source
 }
 
 type UpdateInput struct {
 	ClientOperationID string
-	OrganizationMode  string
-	ID                string
-	ExpectedRevision  uint64
-	KeepOriginal      bool
-	Kind              *domain.InformationKind
-	Content           *string
-	Contexts          *[]domain.Context
-	Relations         *[]domain.ExplicitRelation
-	Source            *domain.Source
+
+	ID               string
+	ExpectedRevision uint64
+	KeepOriginal     bool
+
+	Content   *string
+	Contexts  *[]domain.Context
+	Relations *[]domain.ExplicitRelation
+	Source    *domain.Source
 }
 
 type SearchInput struct {
@@ -67,6 +75,10 @@ type SearchInput struct {
 }
 
 type SearchResult struct {
+	LifecycleState           string                     `json:"lifecycle_state"`
+	RetrievalTier            string                     `json:"retrieval_tier"`
+	ArchivedAt               string                     `json:"archived_at,omitempty"`
+	ArchiveOp                string                     `json:"archive_op,omitempty"`
 	Relations                []RelationEvidence         `json:"relations,omitempty"`
 	ID                       string                     `json:"id"`
 	Kind                     domain.InformationKind     `json:"kind,omitempty"`
@@ -83,20 +95,6 @@ type SearchResult struct {
 	Signals                  []string                   `json:"signals"`
 }
 
-type PendingOrganizationAsset struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind,omitempty"`
-	Revision       uint64 `json:"revision"`
-	Excerpt        string `json:"excerpt,omitempty"`
-	Status         string `json:"status"`
-	RequiredAction string `json:"required_action"`
-}
-
-type PendingOrganization struct {
-	Total  int                        `json:"total"`
-	Assets []PendingOrganizationAsset `json:"assets"`
-}
-
 type SearchPage struct {
 	Results             []SearchResult       `json:"results"`
 	VectorDegraded      bool                 `json:"vector_degraded"`
@@ -111,9 +109,16 @@ type SearchPageCapability interface {
 }
 
 type EvidenceSearchInput struct {
-	SourceID string
-	Query    string
-	Limit    int
+	SourceID string `json:"source_id"`
+	Query    string `json:"query"`
+	Limit    int    `json:"limit,omitempty"`
+	Cursor   string `json:"cursor,omitempty"`
+}
+type EvidenceSearchPage struct {
+	Evidence       []domain.EvidenceReference `json:"evidence"`
+	VectorDegraded bool                       `json:"vector_degraded"`
+	Incomplete     bool                       `json:"incomplete,omitempty"`
+	NextCursor     string                     `json:"next_cursor,omitempty"`
 }
 
 type NavigationNode struct {
@@ -126,7 +131,20 @@ type NavigationNode struct {
 }
 
 // NavigationEdge is a product result, not a derived-index record.
+type NavigationPart struct {
+	ID       string `json:"id"`
+	Index    int    `json:"index"`
+	Complete bool   `json:"complete"`
+}
+type NavigationField struct {
+	Field    string          `json:"field"`
+	Item     int64           `json:"item"`
+	Value    json.RawMessage `json:"value,omitempty"`
+	Fragment *ReadFragment   `json:"fragment,omitempty"`
+}
 type NavigationEdge struct {
+	Part       *NavigationPart   `json:"part,omitempty"`
+	Fields     []NavigationField `json:"fields,omitempty"`
 	Grounded   *RelationEvidence `json:"grounded,omitempty"`
 	SourceID   string            `json:"source_id"`
 	TargetID   string            `json:"target_id"`
@@ -136,11 +154,24 @@ type NavigationEdge struct {
 	Depth      int               `json:"depth"`
 }
 
+// MarshalJSON preserves the two public edge shapes for in-process callers.
+func (edge NavigationEdge) MarshalJSON() ([]byte, error) {
+	if edge.Part != nil {
+		return json.Marshal(struct {
+			Part   *NavigationPart   `json:"part"`
+			Fields []NavigationField `json:"fields"`
+		}{edge.Part, edge.Fields})
+	}
+	type wholeEdge NavigationEdge
+	return json.Marshal(wholeEdge(edge))
+}
+
 type NavigationResult struct {
-	Continuation string           `json:"continuation,omitempty"`
-	Incomplete   bool             `json:"incomplete,omitempty"`
-	Nodes        []NavigationNode `json:"nodes"`
-	Edges        []NavigationEdge `json:"edges"`
+	Edges          []NavigationEdge `json:"edges"`
+	Nodes          []NavigationNode `json:"nodes"`
+	Incomplete     bool             `json:"incomplete,omitempty"`
+	ResumeRequires []string         `json:"resume_requires,omitempty"`
+	Continuation   string           `json:"continuation,omitempty"`
 }
 
 // RelationEvidence keeps the same source-read contract as ordinary evidence.
@@ -158,7 +189,7 @@ type RelationEvidence struct {
 
 type SemanticSubmissionResult struct {
 	WorkID       string            `json:"work_id"`
-	Organization OrganizationState `json:"organization,omitempty"`
+	Organization OrganizationState `json:"organization,omitempty,omitzero"`
 	Error        string            `json:"error,omitempty"`
 }
 
@@ -187,10 +218,6 @@ type ProductCapability interface {
 	LifecycleControl
 }
 
-// DeferredOrganizationV1 opts a capable host into leased organization work.
-// Omission preserves the existing synchronous preparation contract.
-const DeferredOrganizationV1 = "deferred-v1"
-
 // OrganizationJobCapability is an opt-in extension of the product contract.
 type OrganizationJobCapability interface {
 	OrganizationJobs(context.Context, OrganizationJobRequest) (OrganizationJobResult, error)
@@ -218,4 +245,21 @@ type OrganizationLease struct {
 type OrganizationJobResult struct {
 	Available bool               `json:"available"`
 	Claim     *OrganizationLease `json:"claim,omitempty"`
+}
+
+// DeferredOrganizationV1 opts a capable host into leased organization work.
+// Omission preserves the existing synchronous preparation contract.
+const DeferredOrganizationV1 = "deferred-v1"
+
+type PendingOrganizationAsset struct {
+	ID             string `json:"id"`
+	Kind           string `json:"kind,omitempty"`
+	Revision       uint64 `json:"revision"`
+	Excerpt        string `json:"excerpt,omitempty"`
+	Status         string `json:"status"`
+	RequiredAction string `json:"required_action"`
+}
+type PendingOrganization struct {
+	Total  int                        `json:"total"`
+	Assets []PendingOrganizationAsset `json:"assets"`
 }

@@ -12,7 +12,6 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
-	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
@@ -34,104 +33,100 @@ func (s *StreamingAssets) checkTool(ctx context.Context, n streamjson.Node) (*co
 	if e != nil || !ok {
 		return nil, errors.New("缺少待核对依据")
 	}
-	if e := values.DecodeSmall(&refs, 256*1024); e != nil {
+	if e = values.DecodeSmall(&refs, 256*1024); e != nil {
 		return nil, e
 	}
-	if len(refs) > contract.MaxCheckItems {
-		return nil, errors.New("每次最多核对64项依据")
+	if len(refs) < 1 || len(refs) > contract.MaxCheckItems {
+		return nil, errors.New("每次核对一至六十四项依据")
 	}
-	stamp, e := s.Store.RetrievalStamp(ctx)
-	if e != nil {
-		return nil, e
-	}
-	doc, e := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
-		if _, e := io.WriteString(w, `{"results":[`); e != nil {
+	return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
+		page := contract.CheckResult{Results: make([]contract.InformationCheck, len(refs))}
+		meta := make([]contract.AssetMeta, len(refs))
+		for i, ref := range refs {
+			item := contract.InformationCheck{Index: i, Status: "unverifiable"}
+			page.Results[i] = item
+			b, err := decodeInformationBasis(ref)
+			if err != nil || b.Schema != contract.BasisSchema || b.System != contract.InformationSystem(ctx) || b.ID == "" || len(b.ID) > 256 || b.Revision == 0 || len(b.Content) != 64 || len(b.Notes) != 64 || b.Start < 0 || b.End <= b.Start || (b.Format != 0 && b.Format != 2) {
+				continue
+			}
+			m, err := s.Store.ReadAssetMeta(ctx, b.ID, 0)
+			if errors.Is(err, boundedstore.ErrNotFound) {
+				item.Status = "unavailable"
+				page.Results[i] = item
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			same, err := s.matchesIssuedBasis(ctx, m, b)
+			if err != nil {
+				return err
+			}
+			item.SourceID = m.ID
+			if same {
+				item.Status = "unchanged"
+			} else {
+				item.Status = "changed"
+				meta[i] = m
+			}
+			page.Results[i] = item
+		}
+		used, e := jsonUnits(page)
+		if e != nil {
 			return e
 		}
-		for i, ref := range refs {
-			if i > 0 {
-				if _, e := io.WriteString(w, ","); e != nil {
-					return e
-				}
+		for i, m := range meta {
+			if m.ID == "" {
+				continue
 			}
-			if e := s.writeCheck(ctx, w, ref); e != nil {
+			room := 48000 - used - 48
+			if room < 100 {
+				break
+			}
+			notes, _, hidden, e := s.inlineNotes(ctx, m, nil, min(16000, room-90))
+			if e != nil {
 				return e
 			}
+			if len(notes) == 0 && !hidden {
+				continue
+			}
+			detail := contract.CheckDetail{Index: i, Clarifications: notes, HasUnshownClarifications: hidden}
+			size, e := jsonUnits(detail)
+			if e != nil {
+				return e
+			}
+			if size > room {
+				break
+			}
+			page.Details = append(page.Details, detail)
+			used += size + 32
 		}
-		_, e := io.WriteString(w, `]}`)
-		return e
+		return writeJSON(w, page)
 	})
-	if e != nil {
-		return nil, e
-	}
-	return s.readResult(ctx, doc, stamp), nil
 }
-func (s *StreamingAssets) writeCheck(ctx context.Context, w io.Writer, ref string) error {
-	out := contract.InformationCheck{Basis: ref, Status: "unverifiable"}
-	b, e := decodeInformationBasis(ref)
-	if e != nil || b.Schema != contract.BasisSchema || b.System == "" || b.System != contract.InformationSystem(ctx) || b.ID == "" || b.Revision == 0 || len(b.Content) != 64 || len(b.Notes) != 64 || b.Start < 0 || b.End <= b.Start {
-		return writeJSON(w, out)
+
+func (s *StreamingAssets) matchesIssuedBasis(ctx context.Context, m contract.AssetMeta, b informationBasis) (bool, error) {
+	if b.Format == 2 {
+		return s.currentProductBasis(ctx, m, b)
 	}
-	m, e := s.Store.ReadAssetMeta(ctx, b.ID, 0)
-	if errors.Is(e, boundedstore.ErrNotFound) {
-		out.Status = "unavailable"
-		return writeJSON(w, out)
-	}
-	if e != nil {
-		return e
+	if b.Format != 0 || m.Revision != b.Revision {
+		return false, nil
 	}
 	hash := sha256.New()
-	if _, e = s.writeInformation(ctx, hash, m); e != nil {
-		return e
+	if _, e := s.writeInformation(ctx, hash, m); e != nil {
+		return false, e
 	}
-	current, e := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
-		if _, e := io.WriteString(w, `{"read":false`); e != nil {
-			return e
+	if hex.EncodeToString(hash.Sum(nil)) != b.Content {
+		return false, nil
+	}
+	if b.SourceEpoch != 0 {
+		epoch, err := s.Store.SourceEpoch(ctx, m.ID)
+		if err != nil || epoch != b.SourceEpoch {
+			return false, err
 		}
-		return s.writeReadBasisRange(ctx, w, m, hex.EncodeToString(hash.Sum(nil)), -1, -1)
-	})
-	if e != nil {
-		return e
 	}
-	defer current.Close()
-	basis, e := fieldString(current.Root(), "basis", 2048)
-	if e != nil {
-		return e
-	}
-	now, e := decodeInformationBasis(basis)
-	if e != nil {
-		return e
-	}
-	out.Status = "unchanged"
-	if b.Revision == now.Revision && b.Content == now.Content && b.Notes == now.Notes && (b.SourceEpoch == 0 || b.SourceEpoch == now.SourceEpoch) {
-		return writeJSON(w, out)
-	}
-	out.Status = "changed"
-	out.SourceID = b.ID
-	notes, _, e := current.Root().Field("clarifications")
-	if e != nil {
-		return e
-	}
-	value := struct {
-		Basis          string `json:"basis"`
-		Status         string `json:"status"`
-		SourceID       string `json:"source_id"`
-		Clarifications any    `json:"clarifications"`
-	}{out.Basis, out.Status, out.SourceID, nil}
-	return s.writeProjected(ctx, w, value, map[string]func(io.Writer) error{"clarifications": notes.Copy})
-}
-func (s *StreamingAssets) readResult(ctx context.Context, doc *streamjson.Document, stamp boundedstore.RetrievalStamp) *contract.StreamResult {
-	check := func(delivery context.Context) error {
-		checking, cancel := context.WithCancel(context.WithoutCancel(ctx))
-		defer cancel()
-		stop := context.AfterFunc(delivery, cancel)
-		defer stop()
-		if e := delivery.Err(); e != nil {
-			return e
-		}
-		return s.Store.AuthorizeRetrieval(checking, stamp)
-	}
-	return &contract.StreamResult{Value: streamjson.RawSource{Node: doc.RootContext(context.WithoutCancel(ctx))}, Close: doc.Close, Check: check}
+	notes, err := s.legacyNotesDigest(ctx, m)
+	return err == nil && b.Notes == notes, err
 }
 
 func (s *StreamingAssets) verifyInputAssetBasis(ctx context.Context, assetID string, wantRev uint64, ref string) (uint64, error) {
@@ -149,37 +144,12 @@ func (s *StreamingAssets) verifyInputAssetBasis(ctx context.Context, assetID str
 	if m.Revision != wantRev {
 		return 0, errors.New("语义实际输入版本已变化")
 	}
-	hash := sha256.New()
-	if _, err = s.writeInformation(ctx, hash, m); err != nil {
-		return 0, err
+	ok, e := s.matchesIssuedBasis(ctx, m, b)
+	if e != nil {
+		return 0, e
 	}
-	current, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
-		if _, err := io.WriteString(w, `{"read":false`); err != nil {
-			return err
-		}
-		return s.writeReadBasisRange(ctx, w, m, hex.EncodeToString(hash.Sum(nil)), -1, -1)
-	})
-	if err != nil {
-		return 0, err
+	if !ok || b.SourceEpoch == 0 {
+		return 0, errors.New("该读取依据的内容或更正已发生变化")
 	}
-	defer current.Close()
-	curBasisStr, err := fieldString(current.Root(), "basis", 2048)
-	if err != nil {
-		return 0, err
-	}
-	now, err := decodeInformationBasis(curBasisStr)
-	if err != nil {
-		return 0, err
-	}
-	curEpoch, err := s.Store.SourceEpoch(ctx, assetID)
-	if err != nil {
-		return 0, err
-	}
-	if b.Revision != now.Revision || b.Content != now.Content || b.Notes != now.Notes || b.SourceEpoch == 0 || b.SourceEpoch != curEpoch {
-		return 0, errors.New("补充输入资产在读取后已发生外部更正或内容变化，请重新读取核实")
-	}
-	if curEpoch == 0 {
-		return 0, errors.New("补充输入资产缺少有效来源纪元")
-	}
-	return curEpoch, nil
+	return b.SourceEpoch, nil
 }
