@@ -40,6 +40,7 @@ type Options struct {
 
 type Store struct {
 	deliveryRoot            string
+	baseVectorWake          chan struct{}
 	authorityOnly           bool
 	db                      *sql.DB
 	writer                  *sql.Conn
@@ -712,7 +713,7 @@ func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	if options.deliveryRoot == "" {
 		options.deliveryRoot = filepath.Dir(path)
 	}
-	s := &Store{
+	s := &Store{baseVectorWake: make(chan struct{}, 1),
 		authorityOnly:   options.authorityOnly,
 		jobsChanged:     make(chan struct{}),
 		db:              db,
@@ -935,6 +936,17 @@ func (s *Store) reader(ctx context.Context) (*readConnection, func(), error) {
 }
 
 func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.writeTx(ctx, nil, fn)
+}
+
+// Asset publication, generation switches and changes to execution eligibility
+// can make a missing vector eligible while the worker is going to sleep.
+func (s *Store) writeVectorInputs(ctx context.Context, fn func(*sql.Tx) error) error {
+	changed := true
+	return s.writeTx(ctx, &changed, fn)
+}
+
+func (s *Store) writeTx(ctx context.Context, vectorInputsChanged *bool, fn func(*sql.Tx) error) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
@@ -961,6 +973,7 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	var beforeChanges int64
 	sc := seqClassOf(ctx)
 	_ = tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT total_changes()").Scan(&beforeChanges)
+	depletionBefore := s.vecDepleteSeq.Load()
 	if err = fn(tx); err != nil {
 		return err
 	}
@@ -982,6 +995,9 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 		}
 	}
 	if err = tx.Commit(); err == nil {
+		if (vectorInputsChanged != nil && *vectorInputsChanged && afterChanges > beforeChanges) || s.vecDepleteSeq.Load() != depletionBefore {
+			s.NotifyBaseVectorWork()
+		}
 		if classOf(ctx) != maintenanceWork || afterChanges > beforeChanges {
 			s.walNeedsPassive = true
 		}

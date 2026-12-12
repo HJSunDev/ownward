@@ -355,8 +355,8 @@ func TestStreamingRebuildCanonicalRepresentationAndMultiBatchDelta(t *testing.T)
 	s, db, ctx := openTestStreamingCore(t, vec1)
 
 	// R8-6: Verify EmbedCanonicalRepresentation single-source rules.
-	if vec, ok, err := EmbedCanonicalRepresentation(ctx, vec1, false, semantics.Analysis{}, strings.Repeat("x", 400), 400); err != nil || ok || len(vec) != 0 {
-		t.Fatalf("long unorganized doc must NOT embed raw text: len=%d ok=%v err=%v", len(vec), ok, err)
+	if vec, ok, err := EmbedCanonicalRepresentation(ctx, vec1, false, semantics.Analysis{}, strings.Repeat("x", 400), 400); err != nil || !ok || len(vec) != 512 {
+		t.Fatalf("long unorganized doc needs a bounded-window vector: len=%d ok=%v err=%v", len(vec), ok, err)
 	}
 	semAnalysis := semantics.Analysis{Summary: "canonical summary", Topics: []string{"k1", "k2"}}
 	semVec, ok, err := EmbedCanonicalRepresentation(ctx, vec1, true, semAnalysis, "", 10000)
@@ -403,8 +403,8 @@ func TestStreamingRebuildCanonicalRepresentationAndMultiBatchDelta(t *testing.T)
 		t.Fatal(err)
 	}
 	rawVec, vecErr := db.RawEmbedding(ctx, org)
-	if hdr.HasSemanticResult() || len(rawVec) > 0 || (vecErr != nil && !errors.Is(vecErr, sql.ErrNoRows)) {
-		t.Fatalf("R8-6 long unorganized doc must stay pending with no vector: hasSem=%v len=%d status=%s vecErr=%v", hdr.HasSemanticResult(), len(rawVec), hdr.Status, vecErr)
+	if hdr.HasSemanticResult() || len(rawVec) != 512 || hdr.Status != "local_vector_ready" || vecErr != nil {
+		t.Fatalf("long unorganized document must have one local vector: hasSem=%v len=%d status=%s vecErr=%v", hdr.HasSemanticResult(), len(rawVec), hdr.Status, vecErr)
 	}
 }
 
@@ -498,7 +498,6 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 		DELETE FROM dependencies;
 		DELETE FROM organization_contexts;
 		DELETE FROM graph_links;
-		DELETE FROM graph_explicit;
 		DELETE FROM graph_units;
 		DELETE FROM graph_names;
 		DELETE FROM organizations;
@@ -512,7 +511,7 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Maintain(rebuild=true) after full derived + lexical wipe failed: %v", err)
 	}
-	if countsAfterFullRebuild["pending"] != 2 || countsAfterFullRebuild["pending_work"] != 2 {
+	if countsAfterFullRebuild["local_vector_ready"] != 2 || countsAfterFullRebuild["pending_work"] != 2 {
 		t.Fatalf("expected pending=2 and pending_work=2 after full derived rebuild, got %+v", countsAfterFullRebuild)
 	}
 	p2, d2, i2, c2, sd2, st2 := readLexicalCounts()
@@ -550,5 +549,99 @@ func TestStreamingRebuildRestoresClearedLexicalAndAllDerivedState(t *testing.T) 
 	hitsPhaseTwo, err := db.LexicalSearch(ctx, "phase", []domain.Context{{Key: "project", Value: "bramble"}}, 5)
 	if err != nil || len(hitsPhaseTwo) != 1 || hitsPhaseTwo[0].ID != created1.ID {
 		t.Fatalf("Basic-mode LexicalSearch after rebuild failed: hits=%+v err=%v", hitsPhaseTwo, err)
+	}
+}
+
+func TestRebuildMixedFailureIsNotRetryable(t *testing.T) {
+	vec := &hookedVector{base: embedding.HashForTesting{Dimensions: 512}, spaceID: "before"}
+	s, _, ctx := openTestStreamingCore(t, vec)
+	if _, err := s.Create(ctx, contract.CreateInput{Content: "memo"}); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := errors.New("failed to retire staged input")
+	vec.spaceID = "after"
+	vec.onEmbed = func(int) error { return errors.Join(boundedstore.ErrSnapshotInterrupted, cleanup) }
+	if _, err := s.Maintain(ctx, true); !errors.Is(err, cleanup) {
+		t.Fatalf("lost cleanup failure: %v", err)
+	}
+}
+
+func TestRebuildContinuousMultiBatchCatchUp(t *testing.T) {
+	const batch = boundedstore.RebuildDeltaBatchUpserts
+	vec := &hookedVector{base: embedding.HashForTesting{Dimensions: 512}, spaceID: "old"}
+	s, db, ctx := openTestStreamingCore(t, vec)
+	seed := func(n int) {
+		for i := 0; i < n; i++ {
+			if _, err := s.Create(ctx, contract.CreateInput{Content: fmt.Sprintf("incoming %d", i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	seed(batch + 1)
+	gen, _, err := db.Generation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec.spaceID = "fresh"
+	st, _, err := db.BeginOrResumeRebuild(ctx, boundedstore.RebuildProvenance{SourceGeneration: gen, Space: vec.spaceID, KernelGeneration: s.KernelGeneration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.UpdateRebuildCheckpoint(ctx, st.Generation, "catchup", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	// Each completed batch is replaced by just as many new records. There is always one more page.
+	vec.onEmbed = func(n int) error {
+		if n > 2*batch {
+			return errors.New("stagnant inner loop bypassed the round limit")
+		}
+		if n%batch == 0 {
+			seed(batch)
+		}
+		return nil
+	}
+	if _, err = s.Maintain(ctx, true); !errors.Is(err, boundedstore.ErrRebuildBusyRetryable) {
+		t.Fatalf("multi-batch starvation: %v", err)
+	}
+	if saved, err := s.RebuildStatus(ctx); err != nil || saved == nil || saved.Generation != st.Generation {
+		t.Fatalf("lost checkpoint: %+v %v", saved, err)
+	}
+	vec.onEmbed = nil
+	if _, err = s.Maintain(ctx, true); err != nil {
+		t.Fatalf("resume static multi-batch delta: %v", err)
+	}
+	if active, _, err := db.Generation(ctx); err != nil || active != st.Generation {
+		t.Fatalf("wrong active generation: %s %v", active, err)
+	}
+}
+
+func TestRebuildSingleChangeBetweenBodyWindows(t *testing.T) {
+	vec := &hookedVector{base: embedding.HashForTesting{Dimensions: 512}, spaceID: "before"}
+	s, db, ctx := openTestStreamingCore(t, vec)
+	old, err := s.Create(ctx, contract.CreateInput{Content: strings.Repeat("archive ", 2048)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec.spaceID = "after"
+	vec.onEmbed = func(n int) error {
+		if n == 1 {
+			fresh := "single corrected edition"
+			_, err := s.Update(ctx, contract.UpdateInput{ID: old.ID, ExpectedRevision: old.Revision, Content: &fresh})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	}
+	if _, err = s.Maintain(ctx, true); err != nil {
+		t.Fatalf("single change prevented convergence: %v", err)
+	}
+	gen, space, err := db.Generation(ctx)
+	if err != nil || space != vec.spaceID {
+		t.Fatalf("generation %s: %v", space, err)
+	}
+	org, err := db.CurrentOrganization(ctx, gen, old.ID)
+	if err != nil || org.Revision != old.Revision+1 {
+		t.Fatalf("missing corrected edition: %v %v", org.Revision, err)
 	}
 }

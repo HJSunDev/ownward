@@ -1363,7 +1363,7 @@ func (s *Store) Curate(ctx context.Context, req contract.CurateRequest) (contrac
 
 	needWake := false
 	err = contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			if s.isShuttingDown() {
 				return ErrStoreShuttingDown
 			}
@@ -1923,7 +1923,7 @@ func (s *Store) Purge(ctx context.Context, req contract.PurgeRequest) (contract.
 	ctrlCtx := workContext(ctx, controlWork)
 
 	err = contract.Commit(ctrlCtx, func() error {
-		writeErr := s.write(ctrlCtx, func(tx *sql.Tx) error {
+		writeErr := s.writeVectorInputs(ctrlCtx, func(tx *sql.Tx) error {
 			if s.isShuttingDown() {
 				return ErrStoreShuttingDown
 			}

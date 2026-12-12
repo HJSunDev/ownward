@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -19,15 +20,55 @@ import (
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
+func TestVectorFailureStillAdvancesIndependentAssets(t *testing.T) {
+	vec := &hookedVector{base: embedding.HashForTesting{Dimensions: 512}}
+	s, _, ctx := openTestStreamingCore(t, vec)
+	var ids []string
+	for _, text := range []string{"first asset", "second asset"} {
+		m, err := s.Create(ctx, contract.CreateInput{Content: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, m.ID)
+	}
+	if ids[0] > ids[1] {
+		ids[0], ids[1] = ids[1], ids[0]
+	}
+	failure := errors.New("model rejected this input")
+	vec.calls.Store(0)
+	vec.onEmbed = func(n int) error {
+		if n == 1 {
+			return failure
+		}
+		return nil
+	}
+	err := s.DrainShortVectors(ctx)
+	if !errors.Is(err, failure) || !strings.Contains(err.Error(), ids[0]) {
+		t.Fatalf("missing failed asset or original cause: %v", err)
+	}
+	for i, want := range []string{"indexing", "local_vector_ready"} {
+		state, err := s.Organization(ids[i])
+		if err != nil || state.Status != want {
+			t.Fatalf("%s: got %v, %v; want %s", ids[i], state, err, want)
+		}
+	}
+	if err := s.DrainShortVectors(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Organization(ids[0])
+	if err != nil || state.Status != "local_vector_ready" {
+		t.Fatalf("recovered input still pending: %v, %v", state, err)
+	}
+}
+
 type gatedPauseEmbedder struct {
 	embedding.HashForTesting
-	entered   chan struct{}
-	release   <-chan struct{}
-	once      sync.Once
-	mu        sync.Mutex
-	seenDocs  map[string]int
-	inFlight  atomic.Int32
-	slowDelay time.Duration
+	entered  chan struct{}
+	release  <-chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	seenDocs map[string]int
+	inFlight atomic.Int32
 }
 
 func (g *gatedPauseEmbedder) EmbedDocumentsBackground(ctx context.Context, docs []string) ([][]float32, error) {
@@ -39,13 +80,6 @@ func (g *gatedPauseEmbedder) EmbedDocumentsBackground(ctx context.Context, docs 
 	if g.release != nil {
 		select {
 		case <-g.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if g.slowDelay > 0 {
-		select {
-		case <-time.After(g.slowDelay):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -117,58 +151,31 @@ func TestUnit3ShortVectorSingleBatchGateNoDuplicateAndCancel(t *testing.T) {
 	}
 }
 
-func TestUnit3CatchUpShortVectorsMonotonic400msWarmAndCold(t *testing.T) {
-	// Case A: Ready embedder with 12 pending short items -> catches up 1..8 (exact 8), leaving 4 for DrainShortVectors.
-	fastVec := &gatedPauseEmbedder{HashForTesting: embedding.HashForTesting{Dimensions: 512}}
-	sFast, _, _, ctxFast := openUnit2ProductionBudgetCore(t, fastVec)
-	for i := 0; i < 12; i++ {
-		if _, err := sFast.Create(ctxFast, contract.CreateInput{
-			Content: fmt.Sprintf("无守护追平有界正例样本 FastCatchUp%02d", i),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sFast.CatchUpShortVectors(ctxFast, 8, 400*time.Millisecond)
-	fastVec.mu.Lock()
-	caughtFast := len(fastVec.seenDocs)
-	fastVec.mu.Unlock()
-	if caughtFast < 1 || caughtFast > 8 {
-		t.Fatalf("expected ready CatchUpShortVectors to embed 1..8 items, got %d", caughtFast)
-	}
-	if err := sFast.DrainShortVectors(ctxFast); err != nil {
-		t.Fatal(err)
-	}
-	fastVec.mu.Lock()
-	totalFast := len(fastVec.seenDocs)
-	fastVec.mu.Unlock()
-	if totalFast != 12 {
-		t.Fatalf("expected DrainShortVectors to complete all 12 items without duplicate keys, got %d", totalFast)
-	}
-
-	// Case B: Cold/slow embedder exceeding softWindow -> respects single monotonic deadline from entry (~150ms),
-	// embeds 0 items without stalling lexical search or read, and leaves all items for DrainShortVectors!
-	slowVec := &gatedPauseEmbedder{
-		HashForTesting: embedding.HashForTesting{Dimensions: 512},
-		slowDelay:      600 * time.Millisecond,
-	}
-	sSlow, _, _, ctxSlow := openUnit2ProductionBudgetCore(t, slowVec)
-	target, err := sSlow.Create(ctxSlow, contract.CreateInput{Content: "冷模型超时不阻塞词法首查样本 SlowColdLexical999"})
+func TestReadDoesNotWaitForBackgroundVector(t *testing.T) {
+	vec := &gatedPauseEmbedder{HashForTesting: embedding.HashForTesting{Dimensions: 512}, entered: make(chan struct{}), release: make(chan struct{})}
+	s, _, _, ctx := openUnit2ProductionBudgetCore(t, vec)
+	item, err := s.Create(ctx, contract.CreateInput{Content: "SlowColdLexical999"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tStart := time.Now()
-	sSlow.CatchUpShortVectors(ctxSlow, 8, 120*time.Millisecond)
-	elapsed := time.Since(tStart)
-	if elapsed > 450*time.Millisecond {
-		t.Fatalf("CatchUpShortVectors violated single monotonic deadline: took %v > 450ms", elapsed)
+	worker, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.DrainShortVectors(worker) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-vec.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no background work")
 	}
-	hits, err := sSlow.Search(ctxSlow, contract.SearchInput{Query: "SlowColdLexical999", Limit: 5})
-	if err != nil || len(hits) == 0 || hits[0].ID != target.ID {
-		t.Fatalf("expected immediate lexical search hit despite 0 caught-up vectors: err=%v hits=%+v", err, hits)
+	query, end := context.WithTimeout(ctx, 2*time.Second)
+	defer end()
+	hits, err := s.Search(query, contract.SearchInput{Query: "SlowColdLexical999", Limit: 5})
+	if err != nil || len(hits) == 0 || hits[0].ID != item.ID {
+		t.Fatal("lexical search delayed", err)
 	}
-	gotRead, err := sSlow.Read(ctxSlow, target.ID)
-	if err != nil || !strings.Contains(gotRead.Content, "SlowColdLexical999") {
-		t.Fatalf("expected immediate Read success: err=%v got=%+v", err, gotRead)
+	r, err := s.Read(query, item.ID)
+	if err != nil || r.Content != "SlowColdLexical999" {
+		t.Fatal("exact read delayed", err)
 	}
 }
 
@@ -266,7 +273,7 @@ func TestUnit3RebuildBackgroundAdapterSingleChunkYield(t *testing.T) {
 			batchSizes = append(batchSizes, len(docs))
 		},
 	}
-	adapter := backgroundEmbedderAdapter{VectorCapability: vec}
+	adapter := workerWindowEmbedder{VectorCapability: vec, owner: &StreamingAssets{}, background: true}
 	inputs := []string{"chunk-a", "chunk-b", "chunk-c", "chunk-d"}
 	out, err := adapter.EmbedDocuments(context.Background(), inputs)
 	if err != nil || len(out) != 4 {
@@ -303,7 +310,7 @@ func TestUnit3ForegroundSearchBurstGraceAndFairness(t *testing.T) {
 	}
 
 	// Hold an active foreground search token and start background worker:
-	// across back-to-back searches with 10ms gaps (< 85ms tail grace), background yields!
+	// across back-to-back searches with 10ms gaps (within the search grace period), background yields!
 	leaveFirst := s.beginForegroundSearch()
 	s.StartShortVectorWorker()
 	for i := 0; i < 6; i++ {
@@ -326,16 +333,16 @@ func TestUnit3ForegroundSearchBurstGraceAndFairness(t *testing.T) {
 		t.Fatalf("expected fgSearchActive==0 after burst, got %d", s.fgSearchActive.Load())
 	}
 
-	// Once the 85ms tail grace elapses, background worker automatically resumes and drains all 12 items!
+	// Once the tail grace elapses, background worker automatically resumes and drains all 12 items!
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		cands, cErr := db.ShortVectorCandidates(ctx, MaxRawEmbeddingBytes, 16, "")
+		cands, cErr := db.BaseVectorCandidates(ctx, 16, "", time.Now().UnixMilli())
 		if cErr == nil && len(cands) == 0 {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	rem, err := db.ShortVectorCandidates(ctx, MaxRawEmbeddingBytes, 16, "")
+	rem, err := db.BaseVectorCandidates(ctx, 16, "", time.Now().UnixMilli())
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected background worker to drain all 12 items after burst ended, rem=%d err=%v", len(rem), err)
 	}
@@ -405,7 +412,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 				t.Fatalf("SemanticWorkFor(%s) failed: err=%v len=%d", id, wErr, len(works))
 			}
 			st, sErr := s.SubmitSemantic(ctx, makeSub(works[0]))
-			if sErr != nil || st.Status != "ready" {
+			if sErr != nil || st.Status != "organized" {
 				t.Fatalf("SubmitSemantic(%s) failed: err=%v st=%+v", id, sErr, st)
 			}
 			// Step partial maintenance between B1 and B2 to exercise staged reclaim window.
@@ -433,7 +440,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 				t.Fatalf("SemanticWorkFor(%s) without maintain failed: err=%v len=%d", id, wErr, len(works))
 			}
 			st, sErr := s.SubmitSemantic(ctx, makeSub(works[0]))
-			if sErr != nil || st.Status != "ready" {
+			if sErr != nil || st.Status != "organized" {
 				t.Fatalf("SubmitSemantic(%s) failed: err=%v st=%+v", id, sErr, st)
 			}
 		}
@@ -515,7 +522,7 @@ func TestUnit3SemanticWorkRestoreAndPackedBlockReclaim(t *testing.T) {
 			t.Fatalf("expected restored store SemanticWorkFor to initialize generation and return work, got err=%v len=%d", err, len(works))
 		}
 		st, err := dstSvc.SubmitSemantic(authDst, makeSub(works[0]))
-		if err != nil || st.Status != "ready" {
+		if err != nil || st.Status != "organized" {
 			t.Fatalf("SubmitSemantic on restored store failed: err=%v st=%+v", err, st)
 		}
 	})

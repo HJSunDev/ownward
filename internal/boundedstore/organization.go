@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/derived"
@@ -28,7 +29,7 @@ func decodeRecordFromStreamDoc(root streamjson.Node) (derived.Record, bool, stri
 		{"generated_at", &out.GeneratedAt}, {"provider", &out.Provider}, {"status", &out.Status},
 		{"error", &out.Error}, {"inputs_known", &out.InputsKnown}, {"input_assets", &out.InputAssets},
 		{"embedding_space", &out.EmbeddingSpace}, {"semantic_work_reference", &out.SemanticWorkReference},
-		{"semantic_receipt", &out.SemanticReceipt},
+		{"body_vector", &out.BodyVector}, {"semantic_receipt", &out.SemanticReceipt},
 	} {
 		if err := nodeDecode(root, f.key, f.value); err != nil {
 			return out, false, "", "", orgNode, err
@@ -111,7 +112,7 @@ func (s *Store) CreateGeneration(ctx context.Context, id, space string) error {
 
 func (s *Store) ActivateGeneration(ctx context.Context, id, expected string) error {
 	return contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			if err := checkAccess(ctx, tx); err != nil {
 				return err
 			}
@@ -217,19 +218,24 @@ func (s *Store) StageOrganization(ctx context.Context, generation string, source
 	return s.stageOrganization(ctx, generation, source, nil, "")
 }
 
-func (s *Store) stageOrganization(ctx context.Context, generation string, source contract.ContentSource, rawVector []byte, rawVectorSpace string) (OrganizationVersion, error) {
-	var v OrganizationVersion
+func (s *Store) stageOrganization(ctx context.Context, generation string, source contract.ContentSource, rawVector []byte, rawVectorSpace string) (v OrganizationVersion, failure error) {
+	defer func() {
+		if failure != nil && v.ID != "" {
+			failure = errors.Join(failure, s.AbandonStagedOrganization(ctx, v))
+		}
+	}()
 	v.Generation = generation
 	r, err := source.Open(ctx)
 	if err != nil {
 		return v, err
 	}
 	doc, err := streamjson.Parse(ctx, s.directory, r, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
-	r.Close()
-	if err != nil {
+	if doc != nil {
+		defer resourcebudget.CloseInto(&failure, doc.Close)
+	}
+	if err = errors.Join(err, r.Close()); err != nil {
 		return v, err
 	}
-	defer doc.Close()
 	root := doc.Root()
 	v.Asset, err = nodeString(root, "asset_id")
 	if err != nil {
@@ -321,16 +327,6 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 	}
 	v.ID = formatIntID(orgID)
 
-	complete := false
-	defer func() {
-		if !complete {
-			_ = s.write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
-				_, e := tx.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) VALUES('organization',?,'aborted')", v.ID)
-				return e
-			})
-		}
-	}()
-
 	var orgDoc *streamjson.Document
 	var indexedOrg streamjson.Node
 	if hasOrg {
@@ -340,7 +336,7 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 		if err != nil {
 			return v, err
 		}
-		defer orgDoc.Close()
+		defer resourcebudget.CloseInto(&failure, orgDoc.Close)
 		indexedOrg = orgDoc.Root()
 		rc, e := (streamjson.RawSource{Node: indexedOrg}).Open(ctx)
 		if e != nil {
@@ -490,7 +486,6 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 		_, e := tx.ExecContext(stageCtx, "UPDATE organizations SET state='ready' WHERE id=?", orgID)
 		return e
 	})
-	complete = err == nil
 	return v, err
 }
 
@@ -540,7 +535,7 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 	var rejected error
 	var pubSpace string
 	err = contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			if err := checkAccess(ctx, tx); err != nil {
 				return err
 			}
@@ -736,21 +731,51 @@ func (s *Store) AbandonStagedOrganization(ctx context.Context, v OrganizationVer
 	if err != nil {
 		return nil
 	}
-	err = s.write(withBookkeepingSeq(context.WithoutCancel(ctx)), func(tx *sql.Tx) error {
-		var state string
-		e := tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT state FROM organizations WHERE id=?", orgID).Scan(&state)
-		if errors.Is(e, sql.ErrNoRows) || (e == nil && state != "ready") {
-			return nil
+	// 事务不可用时保留持久暂存归属，重开后由 recoverStage 接管。
+	// 当前实例仍能写时，短暂重试后交给同一维护队列。
+	clean, cancel := context.WithTimeout(withBookkeepingSeq(context.WithoutCancel(ctx)), 2*time.Second)
+	defer cancel()
+	var first error
+	for attempt := 0; attempt < 3; attempt++ {
+		entered := false
+		err = s.write(clean, func(tx *sql.Tx) error {
+			entered = true
+			var state string
+			e := tx.QueryRowContext(clean, "SELECT state FROM organizations WHERE id=?", orgID).Scan(&state)
+			if errors.Is(e, sql.ErrNoRows) || e == nil && state != "staging" && state != "ready" {
+				return nil
+			}
+			if e != nil {
+				return e
+			}
+			return s.retireOrganization(clean, tx, orgID)
+		})
+		if err == nil {
+			s.wakeMaintenance()
+			return first
 		}
-		if e != nil {
-			return e
+		if !entered || s.isShuttingDown() {
+			return errors.Join(first, err)
 		}
-		return s.retireOrganization(context.WithoutCancel(ctx), tx, orgID)
+		if first == nil {
+			first = err
+		}
+		if attempt < 2 {
+			select {
+			case <-clean.Done():
+				return errors.Join(first, clean.Err())
+			case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+			}
+		}
+	}
+	handoff := s.write(clean, func(tx *sql.Tx) error {
+		_, e := tx.ExecContext(clean, "DELETE FROM staging_owners WHERE kind='organization' AND id=?", v.ID)
+		return e
 	})
-	if err == nil {
+	if handoff == nil {
 		s.wakeMaintenance()
 	}
-	return err
+	return errors.Join(first, handoff)
 }
 
 func (s *Store) CurrentOrganization(ctx context.Context, generation, asset string) (OrganizationVersion, error) {

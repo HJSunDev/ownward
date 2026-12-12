@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+
 	"slices"
 	"strings"
 	"sync"
@@ -51,7 +52,7 @@ func (s *Store) PublishAccess(ctx context.Context, h AccessHeader, expected uint
 		return errors.New("控制修订或变更批次无效")
 	}
 	return contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			var revision, deletionEpoch uint64
 			var system string
 			err := tx.QueryRowContext(ctx, "SELECT system,revision,deletion_epoch FROM access_header WHERE singleton=1").Scan(&system, &revision, &deletionEpoch)

@@ -72,7 +72,7 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 		}
 	}
 	return contract.Commit(ctx, func() error {
-		return s.write(ctx, func(tx *sql.Tx) error {
+		return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 			if s.isShuttingDown() {
 				return ErrStoreShuttingDown
 			}
@@ -230,6 +230,11 @@ func (s *Store) publish(ctx context.Context, receipt contract.MutationReceipt, v
 				}
 				if _, err = tx.ExecContext(ctx, "INSERT INTO semantic_jobs VALUES(?,?,'asset_changed') ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason", m.ID, m.Revision); err != nil {
 					return err
+				}
+				if oldPayload != "" {
+					if err = s.carryBodyVectorTx(ctx, tx, m.ID, m.Revision, newAssetSourceEpoch, oldPayload, v.Payload.ID); err != nil {
+						return err
+					}
 				}
 				if v.DeferOrganization {
 					_, err = tx.ExecContext(ctx, "INSERT INTO organization_execution(asset) VALUES(?) ON CONFLICT(asset) DO UPDATE SET request_id='',token='',expires=0,attempts=0,max_attempts=0,tokens_used=0,max_tokens=0,uncertain_state=0,last_block_reason='',covered_end_rune=0", m.ID)

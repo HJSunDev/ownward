@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func TestCompletedOrganizationReleasesClaimForDependencyCorrection(t *testing.T)
 		t.Fatal(e)
 	}
 	guard := WithOrganizationExecution(ctx, "consumer", c.Lease)
-	publishDependentOrganizationForTest(t, s, guard, c.Generation, derived.Record{AssetID: "consumer", AssetRevision: 1, SourceEpoch: 1, Status: "ready", InputsKnown: true, InputAssets: []semantics.CandidateReference{{ID: "source", Revision: 1, SourceEpoch: 1}}, Analysis: semantics.Analysis{Summary: "consumer depends on source"}})
+	publishDependentOrganizationForTest(t, s, guard, c.Generation, derived.Record{AssetID: "consumer", AssetRevision: 1, SourceEpoch: 1, Status: "organized", SemanticReceipt: &semantics.SubmissionReceipt{Schema: semantics.SubmissionReceiptSchema, WorkID: "work", AssetID: "consumer", Revision: 1, Status: semantics.SubmissionComplete, AcceptedAt: time.Now().UTC(), Capability: semantics.Capability{ID: "fixture", Version: "1"}, SHA256: strings.Repeat("a", 64)}, InputsKnown: true, InputAssets: []semantics.CandidateReference{{ID: "source", Revision: 1, SourceEpoch: 1}}, Analysis: semantics.Analysis{Summary: "consumer depends on source"}})
 	if e = s.DrainMaintenance(ctx); e != nil {
 		t.Fatal(e)
 	}

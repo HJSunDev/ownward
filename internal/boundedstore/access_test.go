@@ -65,14 +65,29 @@ func TestControlAuthorityCASAndStorageLock(t *testing.T) {
 	if cur.ReadError != nil || cur.Revision != 1 || len(cur.ConfirmSecret) != 64 {
 		t.Fatalf("unexpected initial control state: %#v", cur)
 	}
+	select {
+	case <-s.BaseVectorWake():
+	default:
+		t.Fatal("missing initial control publication notification")
+	}
 	next := cur
 	next.Revision = 2
 	next.ActiveKernelGeneration = "kern-2"
 	if _, err := auth.CompareAndSwapControl(1, next); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-s.BaseVectorWake():
+	default:
+		t.Fatal("missing control revision notification")
+	}
 	if _, err := auth.CompareAndSwapControl(1, next); err == nil {
 		t.Fatal("过期控制修订被接受")
+	}
+	select {
+	case <-s.BaseVectorWake():
+		t.Fatal("rejected control revision woke the vector worker")
+	default:
 	}
 	after := auth.ReadControl()
 	if after.ReadError != nil || after.Revision != 2 || after.ActiveKernelGeneration != "kern-2" {

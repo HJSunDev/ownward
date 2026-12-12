@@ -39,7 +39,8 @@ func (s *StreamingAssets) publishRecord(ctx context.Context, generation string, 
 	e = s.Store.PublishOrganization(ctx, v)
 	return v, e
 }
-func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (boundedstore.OrganizationVersion, error) {
+func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (prepared boundedstore.OrganizationVersion, failure error) {
+	defer s.holdCalculation(id)()
 	ctx = boundedstore.EnsureOrganizationExecution(ctx, id)
 	if e := s.Store.CheckOrganizationExecution(ctx, id); e != nil {
 		return boundedstore.OrganizationVersion{}, e
@@ -71,42 +72,29 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 	}
 	var vector []float32
 	var embeddingError string
-	if prepared, ok := shortEmbedding(ctx, id); ok && prepared.revision == m.Revision {
-		vector = prepared.vector
-		embeddingError = prepared.failure
-	} else if e == nil && current.WorkID == "" && m.ContentBytes <= semanticEmbeddingChunkBytes {
-		if hdr, hErr := s.Store.RecordHeader(ctx, current); hErr == nil && !hdr.HasSemanticResult() {
-			if existingVec, vErr := s.Store.RawEmbedding(ctx, current); vErr == nil && len(existingVec) > 0 {
-				vector = existingVec
-			}
+	var bodyVector bool
+	if current.ID != "" {
+		header, er := s.Store.RecordHeader(ctx, current)
+		if er != nil {
+			return current, er
+		}
+		bodyVector = header.BodyVector
+		vector, e = s.Store.RawEmbedding(ctx, current)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return current, e
 		}
 	}
-	if len(vector) == 0 && embeddingError == "" {
-		if m.ContentBytes <= semanticEmbeddingChunkBytes {
-			r, e := s.Store.OpenContent(ctx, id, m.Revision)
-			if e != nil {
-				return current, e
-			}
-			data, e := io.ReadAll(r)
-			r.Close()
-			if e != nil {
-				return current, e
-			}
-			values, e := s.Embedder.EmbedDocuments(ctx, []string{string(data)})
-			if e != nil {
-				embeddingError = e.Error()
-			} else if len(values) == 1 {
-				vector = values[0]
-			} else {
-				embeddingError = "本地向量能力返回数量无效"
-			}
-		} else {
-			embeddingError = "长信息等待语义结果生成检索表示"
+	if len(vector) == 0 {
+		vector, e = s.organizationBase(ctx, m, generation, current.ID)
+		bodyVector = e == nil
+		if e != nil {
+			embeddingError = e.Error()
 		}
 	}
 	refs := make([]semantics.CandidateReference, 0, 12)
 	var targetSourceEpoch uint64
-	e = s.Store.WithSnapshot(ctx, func(ctx context.Context) error {
+	releaseInputs, e := s.captureInputs(ctx, func(inputs context.Context) (failure error) {
+		ctx := boundedstore.WithDeliveryCollector(inputs, nil)
 		var epErr error
 		targetSourceEpoch, epErr = s.Store.SourceEpoch(ctx, m.ID)
 		if epErr != nil {
@@ -156,7 +144,7 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		if e != nil {
 			return e
 		}
-		defer details.Close()
+		defer resourcebudget.CloseInto(&failure, details.Close)
 		if relations, ok, e := details.Root().Field("explicit_relations"); e != nil {
 			return e
 		} else if ok && relations.Kind == '[' {
@@ -222,8 +210,9 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 				break
 			}
 		}
-		return nil
+		return s.Store.ReferencesCurrent(inputs, generation, refs)
 	})
+	defer releaseInputs(&failure)
 	if e != nil {
 		return current, e
 	}
@@ -235,7 +224,11 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 	if e = ref.Validate(); e != nil {
 		return current, e
 	}
-	record := derived.Record{AssetID: m.ID, AssetRevision: m.Revision, SourceEpoch: targetSourceEpoch, GeneratedAt: ref.CreatedAt, Provider: s.Embedder.Name(), Status: "pending", Error: embeddingError, SemanticWorkReference: &ref, InputsKnown: true, InputAssets: refs, EmbeddingSpace: space, Embedding: vector}
+	status := "indexing"
+	if len(vector) > 0 {
+		status = "local_vector_ready"
+	}
+	record := derived.Record{AssetID: m.ID, AssetRevision: m.Revision, SourceEpoch: targetSourceEpoch, GeneratedAt: ref.CreatedAt, Provider: s.Embedder.Name(), Status: status, BodyVector: bodyVector, Error: embeddingError, SemanticWorkReference: &ref, InputsKnown: true, InputAssets: refs, EmbeddingSpace: space, Embedding: vector}
 	v, e := s.publishRecord(ctx, generation, record)
 	if e != nil {
 		return v, fmt.Errorf("semantic_work %s (publish_work): %w", m.ID, e)
@@ -286,20 +279,6 @@ func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.
 	// inspect via Store.view without taking write locks unless missing work or
 	// missing post-submission vectors need preparation.
 	generation, _, genErr := s.Store.Generation(ctx)
-	var needShortEmbed []string
-	if genErr == nil {
-		for _, id := range ids {
-			cur, cErr := s.Store.CurrentOrganization(ctx, generation, id)
-			if cErr != nil || cur.WorkID == "" {
-				needShortEmbed = append(needShortEmbed, id)
-			}
-		}
-	} else {
-		needShortEmbed = ids
-	}
-	if len(needShortEmbed) > 0 {
-		ctx = s.prepareShortEmbeddings(ctx, needShortEmbed)
-	}
 	var works []boundedstore.OrganizationVersion
 	for _, id := range ids {
 		var v boundedstore.OrganizationVersion
@@ -486,62 +465,23 @@ func (s *StreamingAssets) writeSemanticCandidate(ctx context.Context, w io.Write
 	return e
 }
 
-// 只补已接受语义所缺的本地向量，原组织与回执原样保留，不重新派发AI工作。
-func (s *StreamingAssets) resumeOrganizationVector(ctx context.Context, before boundedstore.OrganizationVersion, record derived.Record) error {
-	reader, err := s.Store.OpenOrganization(ctx, before)
-	if err != nil {
-		return err
+// Technical recovery fills the same accepted row. An old semantic receipt is not
+// a new model job, and its current work identity and graph must survive a retry.
+func (s *StreamingAssets) resumeOrganizationVector(ctx context.Context, v boundedstore.OrganizationVersion, r derived.Record) error {
+	defer s.holdCalculation(v.Asset)()
+	m, e := s.Store.ReadAssetMetaScope(ctx, v.Asset, v.Revision, true)
+	if e != nil {
+		return e
 	}
-	original, err := streamjson.Parse(ctx, s.Scratch, reader, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes)
-	reader.Close()
-	if err != nil {
-		return err
+	vec, e := s.organizationBase(ctx, m, v.Generation, v.ID)
+	if e != nil {
+		return e
 	}
-	defer original.Close()
-	record.Embedding, err = s.Store.RawEmbedding(ctx, before)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+	_, space, e := s.Store.Generation(ctx)
+	if e != nil {
+		return e
 	}
-	if len(record.Embedding) == 0 {
-		record.Embedding, err = s.embedSemanticAnalysis(ctx, record.Analysis)
-		if err != nil {
-			return err
-		}
-	}
-	record.Status, record.Error = "ready", ""
-	if record.SemanticReceipt.Status == semantics.SubmissionUncertain {
-		record.Status, record.Error = "uncertain", record.SemanticReceipt.Uncertainty
-	}
-	writeOrg := func(w io.Writer) error {
-		analysis, ok, err := original.Root().Field("analysis")
-		if err != nil {
-			return err
-		}
-		if ok {
-			organization, ok, err := analysis.Field("organization")
-			if err != nil {
-				return err
-			}
-			if ok {
-				return organization.Copy(w)
-			}
-		}
-		_, err = io.WriteString(w, "null")
-		return err
-	}
-	data, err := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error {
-		return s.writeWithOrganization(ctx, w, record, writeOrg)
-	})
-	if err != nil {
-		return err
-	}
-	defer data.Close()
-	next, err := s.Store.StageOrganization(ctx, before.Generation, streamjson.RawSource{Node: data.Root()})
-	if err != nil {
-		return err
-	}
-	if next.Expected != before.ID {
-		return errors.New("向量恢复期间组织已变化")
-	}
-	return s.Store.PublishOrganization(ctx, next)
+	c := boundedstore.ShortVectorCandidate{Meta: m, Generation: v.Generation, Space: space, SourceEpoch: r.SourceEpoch, ExpectedHeadID: v.ID}
+	_, e = s.Store.AttachBaseVector(ctx, v, c, vec)
+	return e
 }

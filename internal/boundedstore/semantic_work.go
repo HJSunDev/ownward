@@ -32,7 +32,7 @@ func (s *Store) InitializeGeneration(ctx context.Context, space string) (string,
 	if e != nil {
 		return "", e
 	}
-	e = s.write(ctx, func(tx *sql.Tx) error {
+	e = s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 		if e := checkAccess(ctx, tx); e != nil {
 			return e
 		}
@@ -129,6 +129,11 @@ func (s *Store) ReferencesCurrent(ctx context.Context, generation string, refs [
 			}
 			if ref.SourceEpoch == 0 || curEpoch != ref.SourceEpoch {
 				return errors.New("语义实际输入更正状态已变化")
+			}
+			if c := activeCollector(ctx); c != nil {
+				if e := c.record(ref.ID, curEpoch, 0); e != nil {
+					return e
+				}
 			}
 			if ref.OrganizationSnapshot != "" {
 				if !hasGen {

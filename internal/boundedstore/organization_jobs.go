@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -28,7 +29,6 @@ CREATE INDEX IF NOT EXISTS organization_execution_attempt ON organization_execut
 var ErrOrganizationLease = errors.New("组织工作需有效执行凭据；请重新领取或接续当前持有者")
 
 type organizationExecution struct{ asset, token string }
-
 type organizationExecutionKey struct{}
 
 func WithOrganizationExecution(ctx context.Context, asset, token string) context.Context {
@@ -61,7 +61,7 @@ func checkOrganizationCredential(ctx context.Context, q querier, asset string, c
 	var rev, principalRev, epoch uint64
 	var expires int64
 	e := q.QueryRowContext(ctx, `SELECT a.revision, coalesce(d.generation,''),
- EXISTS(SELECT 1 FROM semantic_jobs j WHERE j.asset=a.id AND j.revision=a.revision),
+ EXISTS(SELECT 1 FROM semantic_jobs j WHERE j.asset=a.id AND j.revision=a.revision AND `+visibleSemanticJob+`),
  x.asset IS NOT NULL,
  coalesce(x.token,''), coalesce(x.system,''), coalesce(x.principal,''),
  coalesce(x.principal_revision,0), coalesce(x.deletion_epoch,0),
@@ -143,7 +143,7 @@ func organizationSlotPredicate(background bool) string {
 
 const availableOrganization = ` FROM semantic_jobs j CROSS JOIN live_assets a ON a.id=j.asset AND a.revision=j.revision
  CROSS JOIN derived_state d LEFT JOIN organization_execution x ON x.asset=j.asset
- WHERE d.singleton=1 AND (?='' OR j.asset=?) AND
+ WHERE d.singleton=1 AND ` + visibleSemanticJob + ` AND (?='' OR j.asset=?) AND
  (x.asset IS NULL OR x.token='' OR x.expires<=? OR x.revision<>a.revision OR x.generation<>d.generation
  OR NOT EXISTS(SELECT 1 FROM access_header h WHERE h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0))`
 
@@ -178,20 +178,13 @@ func (s *Store) ClaimOrganizationAfter(ctx context.Context, asset, requestID str
 		if !errors.Is(e, sql.ErrNoRows) {
 			return e
 		}
+		now := time.Now().UnixMilli()
+		args := []any{asset, asset, now}
 		if background {
-			var occupied bool
-			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_execution x
- CROSS JOIN semantic_jobs j ON j.asset=x.asset CROSS JOIN live_assets a ON a.id=x.asset AND a.revision=x.revision
- CROSS JOIN access_header h ON h.singleton=1 AND h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0
- CROSS JOIN derived_state d ON d.singleton=1 AND d.generation=x.generation
- WHERE x.background=1 AND x.token<>'' AND x.expires>?)`, time.Now().UnixMilli()).Scan(&occupied); e != nil {
-				return e
-			}
-			if occupied {
-				return nil
-			}
+			args = append(args, now)
 		}
-		e = tx.QueryRowContext(ctx, `SELECT j.asset,a.revision,d.generation`+availableOrganization+` AND j.asset>? ORDER BY j.asset LIMIT 1`, asset, asset, time.Now().UnixMilli(), after).Scan(&v.AssetID, &v.Revision, &v.Generation)
+		args = append(args, after)
+		e = tx.QueryRowContext(ctx, `SELECT j.asset,a.revision,d.generation`+availableOrganization+organizationSlotPredicate(background)+` AND j.asset>? ORDER BY j.asset LIMIT 1`, args...).Scan(&v.AssetID, &v.Revision, &v.Generation)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil
 		}
@@ -244,18 +237,21 @@ func (s *Store) ChangeOrganizationLease(ctx context.Context, asset, token string
 	}
 	ctx = WithOrganizationExecution(ctx, asset, token)
 	var out *contract.OrganizationLease
-	e := s.write(ctx, func(tx *sql.Tx) error {
+	wake := release
+	e := s.writeTx(ctx, &wake, func(tx *sql.Tx) error {
 		if e := checkOrganizationExecution(ctx, tx, asset); e != nil {
 			return e
 		}
 		if release {
-			_, e := tx.ExecContext(ctx, `UPDATE organization_execution SET token='',expires=0 WHERE asset=?`, asset)
+			_, e := tx.ExecContext(ctx, `UPDATE organization_execution SET token='',expires=0,covered_end_rune=0 WHERE asset=?`, asset)
 			return e
 		}
 		v := &contract.OrganizationLease{AssetID: asset, Lease: token, ExpiresAt: time.Now().UTC().Add(time.Duration(seconds) * time.Second)}
-		if e := tx.QueryRowContext(ctx, `SELECT revision,generation FROM organization_execution WHERE asset=?`, asset).Scan(&v.Revision, &v.Generation); e != nil {
+		var previousExpiry int64
+		if e := tx.QueryRowContext(ctx, `SELECT revision,generation,expires FROM organization_execution WHERE asset=?`, asset).Scan(&v.Revision, &v.Generation, &previousExpiry); e != nil {
 			return e
 		}
+		wake = v.ExpiresAt.UnixMilli() < previousExpiry
 		_, e := tx.ExecContext(ctx, `UPDATE organization_execution SET expires=? WHERE asset=?`, v.ExpiresAt.UnixMilli(), asset)
 		if e == nil {
 			out = v
@@ -280,53 +276,8 @@ func (s *Store) signalOrganizationJobs() {
 // Register before checking. No database snapshot, work permit or delivery lock
 // is held while waiting; expiry is also a wakeup even without another write.
 func (s *Store) WaitOrganization(ctx context.Context, asset string, seconds int) (bool, error) {
-	if seconds < 0 || seconds > 30 {
-		return false, errors.New("等待期限必须介于0和30秒")
-	}
-	s.jobsMu.Lock()
-	s.jobsWaiters++
-	s.jobsMu.Unlock()
-	defer func() { s.jobsMu.Lock(); s.jobsWaiters--; s.jobsMu.Unlock() }()
-	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
-	for {
-		s.jobsMu.Lock()
-		changed := s.jobsChanged
-		s.jobsMu.Unlock()
-		var available bool
-		var expiry sql.NullInt64
-		e := s.view(ctx, func(q queryer) error {
-			if e := checkAccess(ctx, q); e != nil {
-				return e
-			}
-			if e := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+availableOrganization+` LIMIT 1)`, asset, asset, time.Now().UnixMilli()).Scan(&available); e != nil {
-				return e
-			}
-			return q.QueryRowContext(ctx, `SELECT min(x.expires) FROM semantic_jobs j CROSS JOIN organization_execution x ON x.asset=j.asset WHERE (?='' OR j.asset=?) AND x.token<>'' AND x.expires>?`, asset, asset, time.Now().UnixMilli()).Scan(&expiry)
-		})
-		if e != nil {
-			return false, e
-		}
-		if available || seconds == 0 || !time.Now().Before(deadline) {
-			return available, nil
-		}
-		wait := time.Until(deadline)
-		if expiry.Valid {
-			if until := time.Until(time.UnixMilli(expiry.Int64)); until < wait {
-				wait = max(until, time.Millisecond)
-			}
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return false, ctx.Err()
-		case <-changed:
-			timer.Stop()
-		case <-timer.C:
-		}
-	}
+	return s.WaitOrganizationSlot(ctx, asset, seconds, false)
 }
-
 func (s *Store) WaitOrganizationSlot(ctx context.Context, asset string, seconds int, background bool) (bool, error) {
 	if seconds < 0 || seconds > 30 {
 		return false, errors.New("等待期限必须介于0和30秒")
@@ -383,4 +334,186 @@ func (s *Store) WaitOrganizationSlot(ctx context.Context, asset string, seconds 
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Store) OrganizationBlockReason(ctx context.Context, asset string, revision uint64, generation string) (string, error) {
+	var message string
+	err := s.view(ctx, func(q queryer) error {
+		return q.QueryRowContext(ctx, `SELECT coalesce((SELECT last_block_reason FROM organization_execution WHERE asset=? AND revision=? AND generation=? AND uncertain_state=1),'')`, asset, revision, generation).Scan(&message)
+	})
+	if err != nil {
+		return "", err
+	}
+	// 引用原文的说明只来自仍然有效的组织，不从执行账目取回任意文本。
+	switch message {
+	case "budget":
+		return "组织执行额度已耗尽", nil
+	case "executor":
+		return "执行器未能完成本次组织", nil
+	}
+	return "", nil
+}
+
+func (s *Store) OrganizationPrefix(ctx context.Context, asset string, rev uint64, generation, token string) (int64, error) {
+	var n int64
+	ctx = WithOrganizationExecution(ctx, asset, token)
+	err := s.view(ctx, func(q queryer) error {
+		if e := checkOrganizationExecution(ctx, q, asset); e != nil {
+			return e
+		}
+		if token == "" {
+			return nil
+		}
+		return q.QueryRowContext(ctx, `SELECT coalesce((SELECT covered_end_rune FROM organization_execution WHERE asset=? AND revision=? AND generation=? AND token=?),0)`, asset, rev, generation, token).Scan(&n)
+	})
+	return n, err
+}
+
+// CoverOrganizationPage runs on verified delivery. A repeated page is
+// idempotent; a page after a gap cannot advance the prefix.
+func (s *Store) CoverOrganizationPage(ctx context.Context, asset string, rev uint64, generation, work, token string, start, end int64) error {
+	ctx = WithOrganizationExecution(ctx, asset, token)
+	return s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+		if e := checkOrganizationExecution(ctx, tx, asset); e != nil {
+			return e
+		}
+		var current bool
+		if e := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_assets a JOIN derived_state d JOIN generations g ON g.id=d.generation JOIN organizations o ON o.gen_id=g.seq AND o.asset=a.id AND o.state='active' WHERE a.id=? AND a.revision=? AND o.revision=a.revision AND d.generation=? AND o.work_id=?)`, asset, rev, generation, work).Scan(&current); e != nil {
+			return e
+		}
+		if !current {
+			return ErrOrganizationLease
+		}
+		if token == "" {
+			return ErrOrganizationLease
+		}
+		_, e := tx.ExecContext(ctx, `UPDATE organization_execution SET covered_end_rune=max(covered_end_rune,?) WHERE asset=? AND revision=? AND generation=? AND token=? AND covered_end_rune>=?`, end, asset, rev, generation, token, start)
+		return e
+	})
+}
+
+type organizationCoverageKey struct{}
+
+func WithRequiredOrganizationCoverage(ctx context.Context, runes int64) context.Context {
+	return context.WithValue(ctx, organizationCoverageKey{}, runes)
+}
+func checkOrganizationCoverage(ctx context.Context, q querier, asset string, rev uint64, generation string) error {
+	runes, needed := ctx.Value(organizationCoverageKey{}).(int64)
+	if !needed || runes == 0 {
+		return nil
+	}
+	guard, ok := ctx.Value(organizationExecutionKey{}).(organizationExecution)
+	if !ok || guard.asset != asset {
+		return ErrOrganizationLease
+	}
+	var covered int64
+	if e := q.QueryRowContext(ctx, `SELECT coalesce((SELECT covered_end_rune FROM organization_execution WHERE asset=? AND revision=? AND generation=? AND token=?),0)`, asset, rev, generation, guard.token).Scan(&covered); e != nil {
+		return e
+	}
+	if covered < runes {
+		return errors.New("请以同一租约从头续取全部段落，或提交 uncertain")
+	}
+	return nil
+}
+
+func (s *Store) CheckOrganizationCoverage(ctx context.Context, asset string, rev uint64, generation string) error {
+	return s.view(ctx, func(q queryer) error { return checkOrganizationCoverage(ctx, q, asset, rev, generation) })
+}
+
+type OrganizationReservation struct {
+	Attempt      int
+	Prior, Limit int64
+}
+
+var ErrOrganizationBudget = errors.New("组织执行额度已耗尽")
+
+// Reserve before leaving the store for model I/O. A lost process retains the
+// reservation; only the exact attempt and token may settle its measured usage.
+func (s *Store) ReserveOrganizationCall(ctx context.Context, l contract.OrganizationLease, policy contract.OrganizationExecutionPolicy) (r OrganizationReservation, err error) {
+	if err = policy.Validate(); err != nil {
+		return r, err
+	}
+	ctx = WithOrganizationExecution(ctx, l.AssetID, l.Lease)
+	err = s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+		if e := checkOrganizationExecution(ctx, tx, l.AssetID); e != nil {
+			return e
+		}
+		var attempts, maxAttempts int
+		var used, maxTokens int64
+		if e := tx.QueryRowContext(ctx, "SELECT attempts,max_attempts,tokens_used,max_tokens FROM organization_execution WHERE asset=? AND token=?", l.AssetID, l.Lease).Scan(&attempts, &maxAttempts, &used, &maxTokens); e != nil {
+			return e
+		}
+		if maxAttempts == 0 {
+			maxAttempts = policy.MaxAttempts
+		} else {
+			maxAttempts = min(maxAttempts, policy.MaxAttempts)
+		}
+		if maxTokens == 0 {
+			maxTokens = policy.MaxTokens
+		} else {
+			maxTokens = min(maxTokens, policy.MaxTokens)
+		}
+		if attempts >= maxAttempts || used >= maxTokens {
+			return ErrOrganizationBudget
+		}
+		r = OrganizationReservation{Attempt: attempts + 1, Prior: used, Limit: maxTokens - used}
+		_, e := tx.ExecContext(ctx, "UPDATE organization_execution SET attempts=?,max_attempts=?,tokens_used=?,max_tokens=? WHERE asset=? AND token=?", r.Attempt, maxAttempts, maxTokens, maxTokens, l.AssetID, l.Lease)
+		return e
+	})
+	return
+}
+
+// Refund only a reservation that the live caller knows did not reach its executor.
+func (s *Store) CancelUndispatchedOrganizationCall(ctx context.Context, l contract.OrganizationLease, r OrganizationReservation) error {
+	return s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+		res, e := tx.ExecContext(ctx, `UPDATE organization_execution SET attempts=attempts-1,tokens_used=? WHERE asset=? AND token=? AND revision=? AND generation=? AND attempts=? AND tokens_used=?`, r.Prior, l.AssetID, l.Lease, l.Revision, l.Generation, r.Attempt, r.Prior+r.Limit)
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		if e == nil && n != 1 {
+			return ErrOrganizationLease
+		}
+		return e
+	})
+}
+func (s *Store) SettleOrganizationCall(ctx context.Context, l contract.OrganizationLease, r OrganizationReservation, used int64) error {
+	if used < 0 || used > math.MaxInt64-r.Prior {
+		return ErrOrganizationBudget
+	}
+	err := s.write(withBookkeepingSeq(ctx), func(tx *sql.Tx) error {
+		res, e := tx.ExecContext(ctx, "UPDATE organization_execution SET tokens_used=? WHERE asset=? AND token=? AND revision=? AND generation=? AND attempts=?", r.Prior+used, l.AssetID, l.Lease, l.Revision, l.Generation, r.Attempt)
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		if e == nil && n != 1 {
+			return ErrOrganizationLease
+		}
+		return e
+	})
+	if err != nil {
+		return err
+	}
+	if used > r.Limit {
+		return ErrOrganizationBudget
+	}
+	return nil
+}
+func (s *Store) BlockOrganization(ctx context.Context, l contract.OrganizationLease, exhausted bool) error {
+	reason := "executor"
+	if exhausted {
+		reason = "budget"
+	}
+	ctx = WithOrganizationExecution(ctx, l.AssetID, l.Lease)
+	return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
+		if e := checkOrganizationExecution(ctx, tx, l.AssetID); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "UPDATE organization_execution SET uncertain_state=1,last_block_reason=?,expires=0 WHERE asset=? AND token=?", reason, l.AssetID, l.Lease); e != nil {
+			return e
+		}
+		_, e := tx.ExecContext(ctx, "DELETE FROM semantic_jobs WHERE asset=? AND revision=?", l.AssetID, l.Revision)
+		return e
+	})
 }

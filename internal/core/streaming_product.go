@@ -351,6 +351,13 @@ func (s *StreamingAssets) organizationStatus(ctx context.Context, id string) (co
 			return state, e
 		}
 	}
+	reason, e := s.Store.OrganizationBlockReason(ctx, id, meta.Revision, g)
+	if e != nil {
+		return state, e
+	}
+	if reason != "" {
+		state.Error = reason
+	}
 	return state, nil
 }
 

@@ -41,7 +41,7 @@ type StreamingAssets struct {
 	materials        map[*deliveryMaterials]struct{}
 	calculating      map[*boundedstore.DeliveryBlock]struct{}
 	shortVecMu       sync.Mutex
-	shortVecWake     chan struct{}
+	computingBody    *bodyVectorWork
 	shortVecGateOnce sync.Once
 	shortVecGate     chan struct{}
 	shortVecCancel   context.CancelFunc
@@ -144,7 +144,16 @@ func (s *StreamingAssets) ExecuteStream(ctx context.Context, request contract.St
 		ctx, cancel = context.WithTimeout(ctx, contract.EvidenceSearchTimeout)
 		defer cancel()
 	}
-	return s.executeStream(ctx, request)
+	if !isOrganizationWorker(ctx) || (request.Operation != "ownward_semantic_work" && request.Operation != "ownward_semantic_submit") {
+		return s.executeStream(ctx, request)
+	}
+	var result *contract.StreamResult
+	err := s.Store.WithVectorPublicationRoom(ctx, true, func(phase context.Context) error {
+		var err error
+		result, err = s.executeStream(phase, request)
+		return err
+	})
+	return result, err
 }
 
 func (s *StreamingAssets) streamArguments(ctx context.Context, src contract.ContentSource) (streamjson.Node, *streamjson.Document, error) {
@@ -358,7 +367,6 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 	if !found {
 		return nil, errors.New("提交后缺少操作回执")
 	}
-	s.wakeShortVectors()
 	return s.mutationResult(ctx, op, request.Operation, args, actual.Results)
 }
 

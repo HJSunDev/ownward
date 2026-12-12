@@ -105,7 +105,7 @@ func (s *Store) OpenControlAuthority(ctx context.Context, initial contract.Contr
 	if e := initial.Validate(); e != nil {
 		return nil, e
 	}
-	e := s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
+	e := s.writeVectorInputs(withAuditSeq(ctx), func(tx *sql.Tx) error {
 		if _, e := tx.ExecContext(ctx, authoritySchema); e != nil {
 			return e
 		}
@@ -319,7 +319,7 @@ func (a *ControlAuthority) CompareAndSwapControl(expected uint64, next contract.
 		return contract.ControlState{}, e
 	}
 	ctx := workContext(context.Background(), controlWork)
-	e := a.store.write(ctx, func(tx *sql.Tx) error {
+	e := a.store.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 		var data []byte
 		if e := tx.QueryRowContext(ctx, "SELECT data FROM authority_header WHERE singleton=1").Scan(&data); e != nil {
 			return e

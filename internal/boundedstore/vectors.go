@@ -85,6 +85,44 @@ func decodeVectorInto(v []float32, data, digest []byte) ([]float32, error) {
 	return v, nil
 }
 
+// Small indexing and semantic workspaces cannot also own a packing workspace.
+// Pack at the outer boundary, and yield there again if a concurrent publisher
+// fills the delta after admission. No child workspace or data transaction
+// survives a retry.
+type separateVectorPackingKey struct{}
+
+var errVectorPackingNeeded = errors.New("vector publication requires a packing phase")
+
+func (s *Store) WithVectorPublicationRoom(ctx context.Context, background bool, run func(context.Context) error) error {
+	if ctx.Value(separateVectorPackingKey{}) != nil {
+		return run(ctx)
+	}
+	phase := context.WithValue(ctx, separateVectorPackingKey{}, true)
+	packCtx := ctx
+	if background {
+		packCtx = workContext(packCtx, maintenanceWork)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var full bool
+		if err := s.view(ctx, func(q queryer) error {
+			return q.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM vector_delta)>=?", vectorBlockMaxMembers).Scan(&full)
+		}); err != nil {
+			return err
+		}
+		if full {
+			if err := s.boundDelta(packCtx); err != nil {
+				return err
+			}
+		}
+		err := run(phase)
+		if !errors.Is(err, errVectorPackingNeeded) {
+			return err
+		}
+	}
+}
 func (s *Store) boundDelta(ctx context.Context) error {
 	if err := s.write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM vector_delta WHERE NOT EXISTS(
@@ -115,12 +153,24 @@ func (s *Store) boundDelta(ctx context.Context) error {
 		if count < vectorBlockMaxMembers {
 			return nil
 		}
+		if ctx.Value(separateVectorPackingKey{}) != nil {
+			return errVectorPackingNeeded
+		}
 		packed, err := s.PackVectors(ctx, space, true)
 		if err != nil {
 			return err
 		}
 		if packed == 0 {
-			return errors.New("向量增量归块未取得进展")
+			// 计数后，另一维护者可能已先清空所选空间。
+			if err := s.view(ctx, func(q queryer) error {
+				return q.QueryRowContext(ctx, "SELECT count(*) FROM vector_delta").Scan(&count)
+			}); err != nil {
+				return err
+			}
+			if count >= vectorBlockMaxMembers {
+				return errors.New("向量增量归块未取得进展")
+			}
+			return nil
 		}
 	}
 }
@@ -1350,4 +1400,156 @@ func checkedBlob(data, digest []byte) bool {
 	}
 	sum := sha256.Sum256(data)
 	return sum == *(*[32]byte)(digest)
+}
+
+// AttachBaseVector fills the missing local index of an existing organization.
+// Its work reference, accepted semantic result and graph remain owned by that
+// same row; technical indexing never replaces a concurrent semantic publication.
+func (s *Store) AttachBaseVector(ctx context.Context, v OrganizationVersion, c ShortVectorCandidate, vector []float32) (bool, error) {
+	if len(vector) != vectorDimensions {
+		return false, errors.New("向量维度不符")
+	}
+	oid, err := parseIntID(v.ID)
+	if err != nil {
+		return false, err
+	}
+	raw := make([]byte, 4*vectorDimensions)
+	for i, x := range vector {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return false, errors.New("向量包含非有限值")
+		}
+		binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(x))
+	}
+	digest := sha256.Sum256(raw)
+	data := encodeVectorBytes(raw)
+	if err = s.boundDelta(ctx); err != nil {
+		return false, err
+	}
+	published := false
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		if err := checkAccess(ctx, tx); err != nil {
+			return err
+		}
+		valid, err := organizationInputsCurrentScope(ctx, tx, oid, true)
+		if err != nil || !valid {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO vectors(organization,data,digest)
+ SELECT o.id,?,? FROM organizations o JOIN generations g ON g.seq=o.gen_id JOIN derived_state d ON d.generation=g.id
+ JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision
+ WHERE o.id=? AND o.state='active' AND o.asset=? AND o.revision=? AND o.source_epoch=? AND g.id=? AND g.space=?
+ AND NOT EXISTS(SELECT 1 FROM organization_execution x JOIN access_header h ON h.system=x.system AND h.revision=x.principal_revision AND h.stopping=0
+ WHERE x.asset=o.asset AND x.token<>'' AND x.expires>? AND x.revision=o.revision AND x.generation=g.id)`, data, digest[:], oid, c.Meta.ID, c.Meta.Revision, c.SourceEpoch, c.Generation, c.Space, s.now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		header, _, err := readOrganizationHeader(ctx, tx, oid, v.Snapshot)
+		if err != nil {
+			return err
+		}
+		var blob []byte
+		if err = tx.QueryRowContext(ctx, "SELECT data FROM organization_headers WHERE organization=?", oid).Scan(&blob); err != nil {
+			return err
+		}
+		ch, err := decodeCompactHeaderBlob(blob)
+		if err != nil {
+			return err
+		}
+		ch.BodyVector = true
+		if !header.HasSemanticResult() || header.SemanticReceipt.Status != "uncertain" {
+			ch.Error = ""
+		}
+		blob, err = encodeHeaderBlob(ch)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE organization_headers SET data=? WHERE organization=?", blob, oid); err != nil {
+			return err
+		}
+		status := "local_vector_ready"
+		if header.HasSemanticResult() && header.SemanticReceipt.Status == "complete" {
+			status = "organized"
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE organizations SET status=? WHERE id=?", status, oid); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO vector_delta(organization,space) VALUES(?,?)", oid, c.Space); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO derived_reclaim(kind,id,reason) SELECT 'vector_pack',?,'published' WHERE (SELECT count(*) FROM vector_delta WHERE space=?)>=256", c.Space, c.Space); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE derived_state SET epoch=epoch+1 WHERE singleton=1")
+		published = err == nil
+		return err
+	})
+	return published && err == nil, err
+}
+
+// carryBodyVectorTx publishes a fresh base-only row. Deep judgments and their
+// inputs stay on the old revision; the reused vector is proved by its body
+// provenance, the matching content digest and the unchanged generation space.
+func (s *Store) carryBodyVectorTx(ctx context.Context, tx *sql.Tx, asset string, revision, epoch uint64, oldPayload, newPayload string) error {
+	var old, gen int64
+	var space string
+	var blob []byte
+	err := tx.QueryRowContext(ctx, `SELECT o.id,g.seq,g.space,h.data FROM payloads prev JOIN payloads next ON next.id=? AND next.digest=prev.digest
+ JOIN derived_state d JOIN generations g ON g.id=d.generation JOIN organizations o ON o.gen_id=g.seq AND o.asset=? AND o.revision=? AND o.state='active'
+ JOIN vectors v ON v.organization=o.id JOIN organization_headers h ON h.organization=o.id WHERE prev.id=?`, newPayload, asset, revision-1, oldPayload).Scan(&old, &gen, &space, &blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ch, err := decodeCompactHeaderBlob(blob)
+	if err != nil {
+		return err
+	}
+	if !ch.BodyVector {
+		return nil
+	}
+	if err = s.retireOrganization(ctx, tx, old); err != nil {
+		return err
+	}
+	var pubSeq int64
+	if err = tx.QueryRowContext(ctx, "UPDATE store_meta SET value=value+1 WHERE key='pub_seq' RETURNING value").Scan(&pubSeq); err != nil {
+		return err
+	}
+	var id int64
+	if err = tx.QueryRowContext(ctx, `INSERT INTO organizations(gen_id,asset,revision,source_epoch,snapshot,state,status,work_id,expected,pub_seq) VALUES(?,?,?,?,'','active','local_vector_ready','',0,?) RETURNING id`, gen, asset, revision, epoch, pubSeq).Scan(&id); err != nil {
+		return err
+	}
+	base, err := encodeHeaderBlob(compactOrgHeader{BodyVector: true, GeneratedAt: s.now().UTC(), InputsKnown: true, UseGenSpace: true})
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO organization_headers VALUES(?,?)", id, base); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO vectors SELECT ?,data,digest FROM vectors WHERE organization=?", id, old); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO vector_delta VALUES(?,?)", id, space); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM organization_heads WHERE gen_id=? AND asset=?", gen, asset); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE derived_state SET epoch=epoch+1 WHERE singleton=1")
+	return err
+}
+
+// A retirement can create a vector gap after the triggering asset operation
+// has already woken the indexer. Signal at commit so a later scan can see it.
+func (s *Store) BaseVectorWake() <-chan struct{} { return s.baseVectorWake }
+func (s *Store) NotifyBaseVectorWork() {
+	select {
+	case s.baseVectorWake <- struct{}{}:
+	default:
+	}
 }

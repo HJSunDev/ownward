@@ -21,19 +21,11 @@ const CollaborationRules = productrules.Collaboration
 
 var ErrSemanticConflict = errors.New("当前语义工作已经接受了不同结果")
 
-const semanticWorkRequiredAction = "ownward_semantic_work"
-
 // A byte bound is deliberately used instead of a tokenizer-specific estimate:
 // byte length is a deterministic upper bound for byte-fallback tokenization and
 // keeps every request comfortably below the 512-token production embedding
-// window. Long assets remain authoritative and are represented after semantic
-// submission rather than being truncated for the embedding transport.
+// window. Longer sources are divided into bounded UTF-8 windows.
 const semanticEmbeddingChunkBytes = 320
-
-// MaxRawEmbeddingBytes is the sole canonical upper bound for embedding raw
-// asset content prior to semantic organization. Assets exceeding this bound
-// without a valid semantic result remain pending rather than being truncated.
-const MaxRawEmbeddingBytes = semanticEmbeddingChunkBytes
 
 type OrganizationState = contract.OrganizationState
 type MutationResult = contract.MutationResult
@@ -72,24 +64,13 @@ func fusedSignalPriority(signals map[string]struct{}) int {
 	return priority
 }
 
-func resultSignalPriority(signals []string) int {
-	priority := 0
-	if contains(signals, "semantic") {
-		priority++
-	}
-	if contains(signals, "lexical") {
-		priority += 2
-	}
-	return priority
-}
-
 func normalizeContexts(values []domain.Context) []domain.Context {
 	result := make([]domain.Context, 0, len(values))
-	seen := make(map[string]struct{}, len(values))
+	seen := make(map[domain.Context]struct{}, len(values))
 	for _, value := range values {
 		value.Key = strings.TrimSpace(value.Key)
 		value.Value = strings.TrimSpace(value.Value)
-		key := strings.ToLower(value.Key) + "\x00" + strings.ToLower(value.Value)
+		key := domain.Context{Key: domain.FoldContext(value.Key), Value: domain.FoldContext(value.Value)}
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -103,11 +84,11 @@ func mergeContexts(left, right []domain.Context) []domain.Context {
 	explicit := normalizeContexts(left)
 	explicitKeys := make(map[string]struct{}, len(explicit))
 	for _, value := range explicit {
-		explicitKeys[strings.ToLower(value.Key)] = struct{}{}
+		explicitKeys[domain.FoldContext(value.Key)] = struct{}{}
 	}
 	merged := append([]domain.Context(nil), explicit...)
 	for _, value := range normalizeContexts(right) {
-		if _, exists := explicitKeys[strings.ToLower(value.Key)]; exists {
+		if _, exists := explicitKeys[domain.FoldContext(value.Key)]; exists {
 			continue
 		}
 		merged = append(merged, value)
@@ -262,58 +243,45 @@ func aggregateSemanticVectors(vectors [][]float32) ([]float32, error) {
 	return result, nil
 }
 
-// EmbedCanonicalRepresentation computes the exact retrieval vector using the
-// single canonical product representation rule shared by live indexing,
-// streaming rebuild, and Regime B online pre-warming:
-//   - Valid semantic results embed semanticEmbeddingChunks(analysis) in bounded
-//     batches and aggregate via aggregateSemanticVectors.
-//   - Assets without semantic results embed raw text ONLY when
-//     contentBytes <= MaxRawEmbeddingBytes (never truncating long documents).
-//   - Long assets without semantic results return (nil, false, nil) and stay pending.
-func EmbedCanonicalRepresentation(ctx context.Context, embedder contract.VectorCapability, hasSemantic bool, analysis semantics.Analysis, rawShortText string, contentBytes int64) ([]float32, bool, error) {
+// EmbedCanonicalRepresentation is shared with offline representation builders.
+func EmbedCanonicalRepresentation(ctx context.Context, embedder contract.VectorCapability, hasSemantic bool, analysis semantics.Analysis, rawText string, contentBytes int64) ([]float32, bool, error) {
 	if embedder == nil {
 		return nil, false, nil
 	}
-	var chunks []string
-	if hasSemantic {
-		chunks = semanticEmbeddingChunks(analysis)
-	} else if contentBytes <= MaxRawEmbeddingBytes && int64(len(rawShortText)) <= MaxRawEmbeddingBytes && strings.TrimSpace(rawShortText) != "" {
-		chunks = []string{rawShortText}
+	if !hasSemantic {
+		if int64(len(rawText)) != contentBytes {
+			return nil, false, errors.New("原文长度与资产版本不符")
+		}
+		v, e := embedRawBody(ctx, embedder, strings.NewReader(rawText), contentBytes)
+		return v, e == nil, e
 	}
+	chunks := semanticEmbeddingChunks(analysis)
 	if len(chunks) == 0 {
 		return nil, false, nil
 	}
-	var vectors [][]float32
+	var a embeddingAccumulator
 	for at := 0; at < len(chunks); {
 		end := boundedEmbeddingBatchEnd(chunks, at)
-		out, err := embedder.EmbedDocuments(ctx, chunks[at:end])
-		if err != nil {
-			return nil, false, err
+		vs, e := embedder.EmbedDocuments(ctx, chunks[at:end])
+		if e != nil {
+			return nil, false, e
 		}
-		if len(out) != end-at {
+		if len(vs) != end-at {
 			return nil, false, errors.New("重建向量数量不一致")
 		}
-		vectors = append(vectors, out...)
+		for _, v := range vs {
+			if e = a.add(v); e != nil {
+				return nil, false, e
+			}
+		}
 		at = end
 	}
-	agg, err := aggregateSemanticVectors(vectors)
-	if err != nil {
-		return nil, false, err
-	}
-	return agg, true, nil
+	v, e := a.normalized()
+	return v, e == nil, e
 }
 
 func organizationState(record derived.Record) OrganizationState {
-	state := OrganizationState{Status: record.Status, Provider: record.Provider, Error: record.Error}
-	if record.Analysis.Organization != nil {
-		state.Relations = "organized_given_material"
-	} else {
-		state.Relations = "not_organized"
-	}
-	if record.Status == "pending" && record.HasPendingSemanticWork() {
-		state.RequiredAction = semanticWorkRequiredAction
-	}
-	return state
+	return OrganizationState{Status: record.Status, Revision: record.AssetRevision, Error: record.Error}
 }
 
 // validateSemanticSubmissionBinding checks only trust-boundary identity and

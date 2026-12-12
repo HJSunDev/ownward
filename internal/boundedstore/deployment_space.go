@@ -34,7 +34,7 @@ func (s *Store) InitializeDeploymentSpace(ctx context.Context, space string) err
 	if e != nil {
 		return e
 	}
-	return s.write(ctx, func(tx *sql.Tx) error {
+	return s.writeVectorInputs(ctx, func(tx *sql.Tx) error {
 		if _, e := tx.ExecContext(ctx, "INSERT INTO generations(id,space,state) VALUES(?,?,'active')", id, space); e != nil {
 			return e
 		}
@@ -79,7 +79,7 @@ func (s *Store) EnsureEmptyDerivedSpaceInitialized(ctx context.Context, space st
 	if err != nil {
 		return err
 	}
-	return s.write(withAuditSeq(ctx), func(tx *sql.Tx) error {
+	return s.writeVectorInputs(withAuditSeq(ctx), func(tx *sql.Tx) error {
 		var hasState bool
 		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM derived_state WHERE singleton=1)").Scan(&hasState); e != nil {
 			return e
