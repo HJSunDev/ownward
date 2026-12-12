@@ -40,7 +40,7 @@
         {
           "name": "cmd-ownward-storage_server-go",
           "path": "cmd/ownward/storage_server.go",
-          "sha256": "2d7ee39f317c3c9179f0b64247e5bfeae70d866b50f386da8a6b6133ed3e71fe"
+          "sha256": "597b036a00eaa731cd1ba7d13afcdb38f7b0701c6a22432d7323195f07344b13"
         },
         {
           "name": "cmd-ownward-streaming_connector-go",
@@ -50,7 +50,7 @@
         {
           "name": "internal-adapter-mcpserver-streaming-go",
           "path": "internal/adapter/mcpserver/streaming.go",
-          "sha256": "3a629d85e3bf0676f37867d275300eee535b23ceb243b10b8b035f430ca19281"
+          "sha256": "5da52f6f95b17ae41a31355e30ac6ff8eaafc9a81c6886cd07ef6e41b0c889dd"
         },
         {
           "name": "internal-contract-organization_executor-go",
@@ -95,7 +95,7 @@
         {
           "name": "mcp-adapter",
           "path": "internal/adapter/mcpserver/server.go",
-          "sha256": "fb33287c0c3475470ebd10fb4e01cf34b152faf3af635b98a751dd34e33eb98c"
+          "sha256": "b2a0f8973a3d843d16d62cdcd52d850edaeb370e5835a87de39af19e339c4a11"
         },
         {
           "name": "shared-lock-unix",
@@ -110,7 +110,7 @@
         {
           "name": "shared-mcp",
           "path": "cmd/ownward/shared_mcp.go",
-          "sha256": "6b1685244878674881eafaca4b2c77d7d12f4dbbb44ebbc8a895932477943c41"
+          "sha256": "0d7e9d4d5d3881817d472e47eff939a508677985f8e578eea0c970b608ca5c9e"
         },
         {
           "name": "shared-process-unix",
@@ -134,14 +134,14 @@
       "dependencies": [
         {
           "role": "kernel",
-          "identity": "57143bf889303bf3a667ed47b31cc8a603237673d199d0f4bf1dd8d4c0ec2b16"
+          "identity": "879ddd907eb8478bc55025f8535f33f23374db9bb45b54e41a28ec3bb3f3c224"
         },
         {
           "role": "product-rules",
-          "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
+          "identity": "47979a1dbe0e6649845a6dd2c960dd4721da82c801e9fdb2e7011dcd2aa9433f"
         }
       ],
-      "identity": "85b8858ab0a3a83fb2248a05244aba7fe17662472eb79c59a47d5f8822ba6677"
+      "identity": "a5c6de6b99058621d867a65d3a6d5dc429bdc0d7ede852944f8d92351213b3b7"
     },
     {
       "role": "assembly",
@@ -166,7 +166,7 @@
         {
           "name": "current-command-assembly",
           "path": "cmd/ownward/main.go",
-          "sha256": "bb14e66b28114a2821868fe5c70b3f9661d6c49c69c4b0fa4be70b03207d4eea"
+          "sha256": "8db640e21ebbaa5b731445331d45a4fa7dc62abd59599bf7453a3847e4f7aee8"
         },
         {
           "name": "explicit-assembly",
@@ -229,7 +229,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "85b8858ab0a3a83fb2248a05244aba7fe17662472eb79c59a47d5f8822ba6677"
+          "identity": "a5c6de6b99058621d867a65d3a6d5dc429bdc0d7ede852944f8d92351213b3b7"
         },
         {
           "role": "authority-substrate",
@@ -237,11 +237,11 @@
         },
         {
           "role": "kernel",
-          "identity": "57143bf889303bf3a667ed47b31cc8a603237673d199d0f4bf1dd8d4c0ec2b16"
+          "identity": "879ddd907eb8478bc55025f8535f33f23374db9bb45b54e41a28ec3bb3f3c224"
         },
         {
           "role": "product-rules",
-          "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
+          "identity": "47979a1dbe0e6649845a6dd2c960dd4721da82c801e9fdb2e7011dcd2aa9433f"
         },
         {
           "role": "semantic",
@@ -252,7 +252,7 @@
           "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
         }
       ],
-      "identity": "dbecbdcf88f18dd3b96cdc9e74e100b08ef9610853076eef46402432c80cbf14"
+      "identity": "6989a17d1f2be1de23b81443e743e46e882162d1682172f3081502c001aeccd4"
     },
     {
       "role": "authority-substrate",
@@ -697,7 +697,7 @@
         {
           "id": "ownward.product-capability",
           "version": 2,
-          "definition_sha256": "b507f669c8cab047abcb5375d855452fb9a37bc46c2048d09715f4dcde1c41d0"
+          "definition_sha256": "c91cef19b9c58af67277e3142ce3c911966f3418486ef5899da228186bb7441a"
         }
       ],
       "content": [
@@ -784,7 +784,7 @@
         {
           "name": "internal-core-streaming-go",
           "path": "internal/core/streaming.go",
-          "sha256": "7b59537a6f4331221972371abf63132395fe0db0107a045d82441e3ec9a7b218"
+          "sha256": "747355d9c4138dc861ac37eb547c8d91564e821f2c7a8244bc77b5dfea254871"
         },
         {
           "name": "internal-core-streaming_check-go",
@@ -921,7 +921,6 @@
         "derived_layout": 1,
         "derived_schema": "ownward.derived/v5",
         "mode": "collaborative",
-        "semantic_degradation": "explicit-pending",
         "vector_degradation": "preserve-last-valid"
       },
       "dependencies": [
@@ -931,7 +930,7 @@
         },
         {
           "role": "product-rules",
-          "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
+          "identity": "47979a1dbe0e6649845a6dd2c960dd4721da82c801e9fdb2e7011dcd2aa9433f"
         },
         {
           "role": "semantic",
@@ -942,7 +941,7 @@
           "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
         }
       ],
-      "identity": "57143bf889303bf3a667ed47b31cc8a603237673d199d0f4bf1dd8d4c0ec2b16"
+      "identity": "879ddd907eb8478bc55025f8535f33f23374db9bb45b54e41a28ec3bb3f3c224"
     },
     {
       "role": "product-rules",
@@ -950,21 +949,21 @@
         {
           "id": "ownward.product-rules",
           "version": 1,
-          "definition_sha256": "f76fd51d7d9ac15f1023ea64e0d542d01c06cae62f3c388e92641bef32ecce37"
+          "definition_sha256": "d36c117fbc5d7c8fee8c226b99ca28d38c3ffff878a440df35c99ea01f55020c"
         }
       ],
       "content": [
         {
           "name": "collaboration-rules",
           "path": "internal/productrules/rules.go",
-          "sha256": "2f95b84182cca757e2ded6487ff18e965c6a96d9e29508406ca4a83c625ba433"
+          "sha256": "196869e07c398a58cff0876a050851cc05c3e924fc3d6376177c884ce063917f"
         }
       ],
       "config": {
-        "version": "ownward.product-rules/v1"
+        "version": "ownward.product-rules/v6"
       },
       "dependencies": [],
-      "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
+      "identity": "47979a1dbe0e6649845a6dd2c960dd4721da82c801e9fdb2e7011dcd2aa9433f"
     },
     {
       "role": "semantic",
@@ -1226,7 +1225,7 @@
       "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
     }
   ],
-  "identity": "f5f23b504d3713ed9e543e72bcc30ff1d21c8e9d50b0bbebb76b65c32296a748",
+  "identity": "80471a7a637a593c1f40c3d9edcfc4cd32ff61c4b3654cefb95f164cda8a5450",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8"
   }

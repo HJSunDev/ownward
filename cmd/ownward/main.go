@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"io"
 	"net"
 	"net/http"
@@ -68,10 +69,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	var output *string
 	var backup *string
 	var listen *string
-	var token *string
+	var token, role *string
 	var rebuildStatus *bool
 	var rebuildCancel *bool
 	switch command {
+	case "mcp":
+		role = flags.String("role", "", "语义工作进程使用 semantic-worker")
 	case "mcp-http":
 		listen = flags.String("listen", "127.0.0.1:0", "Streamable HTTP MCP 监听地址，仅允许本机回环地址")
 		token = flags.String("token", "", "Streamable HTTP MCP 可选的 Bearer Token")
@@ -104,11 +107,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if command == "mcp" {
+		if *role != "" && *role != "semantic-worker" {
+			return errors.New("未知 MCP 角色")
+		}
 		verification, err := assembly.PreflightSharedConnector(assembly.Collaborative, vectorBundleDir)
 		if err != nil {
 			return err
 		}
-		return runSharedMCPConnector(ctx, loaded.DataDir, version, verification.Composition, stdout, stderr)
+		return runSharedMCPConnector(ctx, loaded.DataDir, version, verification.Composition, *role, stdout, stderr)
 	}
 
 	if command == "restore" {
@@ -294,8 +300,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		} else if strings.TrimSpace(os.Getenv(sharedMCPDescriptorEnvironment)) != "" {
 			idleTimeout = 15 * time.Minute
 		}
+		server := productServer(runtime)
+		defer server.Close()
 		secured := &controlHTTPServer{
-			server:          productServer(runtime),
+			server:          server,
 			control:         runtime.UserControl(),
 			product:         runtime.Management(),
 			kernel:          runtime.UnderlyingKernel(),
@@ -510,7 +518,7 @@ func callLiveDaemonJSON(ctx context.Context, endpoint, bearerToken, controlToken
 		bodyReader = bytes.NewReader(encoded)
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint+controlPrefix+subPath, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, endpointPath(endpoint, controlPrefix+subPath), bodyReader)
 	if err != nil {
 		return err
 	}
@@ -634,7 +642,7 @@ func publishDescriptorsWithOptions(endpoint, bearerToken string, opts httpMCPOpt
 		ctrlDesc := &sharedMCPControlDescriptor{
 			Schema:          "ownward.mcp-control/v1",
 			PID:             pid,
-			Endpoint:        endpoint,
+			Endpoint:        endpoint + rpcstream.ProductPath,
 			ControlToken:    opts.controlToken,
 			ServiceIdentity: identity,
 			DataIdentity:    dataIdentity,
@@ -646,13 +654,14 @@ func publishDescriptorsWithOptions(endpoint, bearerToken string, opts httpMCPOpt
 	}
 	if servicePath != "" {
 		desc := &sharedMCPDescriptor{
-			Schema:          "ownward.shared-mcp/v1",
-			PID:             pid,
-			Endpoint:        endpoint,
-			BearerToken:     bearerToken,
-			ServiceIdentity: identity,
-			DataIdentity:    dataIdentity,
-			StartedAt:       startedAt,
+			Schema:           "ownward.shared-mcp/v1",
+			PID:              pid,
+			Endpoint:         endpoint + rpcstream.ProductPath,
+			SemanticEndpoint: endpoint + rpcstream.SemanticPath,
+			BearerToken:      bearerToken,
+			ServiceIdentity:  identity,
+			DataIdentity:     dataIdentity,
+			StartedAt:        startedAt,
 		}
 		if err := atomicWriteSharedMCPDescriptor(servicePath, desc); err != nil {
 			if controlPath != "" && opts.controlToken != "" {
@@ -843,7 +852,7 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 
 	expectedControl := []byte(resolvedCtrlToken)
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" {
+		if len(r.Header.Values("Origin")) > 0 {
 			http.Error(w, "origin not supported", http.StatusForbidden)
 			return
 		}
@@ -874,7 +883,12 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 			muxHandler.ServeHTTP(w, r)
 			return
 		}
-		serviceAuthed.ServeHTTP(w, r)
+		switch r.URL.Path {
+		case rpcstream.ProductPath, rpcstream.ProductRelayPath, rpcstream.SemanticPath, rpcstream.SemanticRelayPath, sharedMCPStatusPath, controlPrefix + "identity", controlPrefix + "generation", controlPrefix + "verify-delivery":
+			serviceAuthed.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
 	if opts.idleTimeout > 0 {
@@ -907,7 +921,7 @@ func runHTTPMCPWithOptions(ctx context.Context, server httpMCPServer, address, t
 		ReadHeaderTimeout: 5 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-	if err := writeJSON(stdout, map[string]string{"endpoint": endpoint}); err != nil {
+	if err := writeJSON(stdout, map[string]string{"endpoint": endpoint + rpcstream.ProductPath, "semantic_endpoint": endpoint + rpcstream.SemanticPath}); err != nil {
 		_ = listener.Close()
 		return err
 	}

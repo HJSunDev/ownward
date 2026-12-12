@@ -72,6 +72,7 @@ PREFLIGHT_SAFETY_FACTOR = 1.25
 PREFLIGHT_MAXIMUM_WALL_SECONDS = 1800.0
 PREFLIGHT_REQUIRED_MARGIN_SECONDS = 300.0
 SEMANTIC_TOOLS = ("ownward_semantic_work", "ownward_semantic_submit")
+# 固定专项只评价整条事实的精确交付。完整产品的篇内取证另经真实宿主验证。
 QUERY_TOOLS = ("ownward_search", "ownward_read", "ownward_navigate")
 MAX_SEMANTIC_STAGE_ATTEMPTS = 3
 MAX_QUERY_ATTEMPTS = 3
@@ -241,65 +242,31 @@ def _run_external_intelligence(
         del endpoint, bearer_token
 
 
-RELATION_CONTRACT = {
-    "direction": "Every relation is stated as source_id TYPE target_id.",
-    "types": {
-        "same_as": "The source and target express the same underlying information.",
-        "broader_than": "The source is a broader category or concept than the target.",
-        "narrower_than": "The source is a narrower category or concept than the target.",
-        "part_of": "The source is a component of the target mechanism, structure, process, system, or topic.",
-        "has_part": "The source contains the target as a component.",
-        "supports": "The source provides evidence, a mechanism, a condition, a method, or a solution for the target.",
-        "contradicts": "The source and target make claims that cannot both hold in the stated context.",
-        "derived_from": "The source conclusion, choice, or practice is derived from the target basis.",
-        "applies_in": "The source is applicable in the context represented by the target.",
-        "related_to": "The source and target have a direct semantic relation for which no other type is accurate.",
-    },
-}
-
-
 def _semantic_prompt(asset_id: str, args: argparse.Namespace) -> str:
-    provider = str(getattr(args, "external_provider", "legacy-provider"))
-    roles = getattr(args, "external_roles", None)
-    semantic_model = (
-        str(roles["semantic"]["model"])
-        if isinstance(roles, dict)
-        else str(getattr(args, "codex_model", "legacy-model"))
+    role = args.external_roles["semantic"]
+    return (
+        f"Use ownward_semantic_work with asset_ids={json.dumps([asset_id])}. "
+        "Use the returned source, candidate context and organization instructions. "
+        "Submit through ownward_semantic_submit using its published schema. "
+        f"Identify your capability as external-intelligence/{args.external_provider}, version {role['model']}. "
+        "Use only the semantic work and submit tools. Correct a rejected submission at most twice. "
+        "After successful publication return processed=1 and the number submitted as uncertain."
     )
-    return f"""Act only as Ownward's external semantic capability. The tool definitions are already loaded. Immediately use the semantic tools; do not use shell, files, web, query, read, navigation, status, mutation, or any other product capability. The only valid product calls in this stage are one `ownward_semantic_work` followed by one successful `ownward_semantic_submit` (plus at most two corrected submit retries after schema rejection).
-
-Call `ownward_semantic_work` once with exactly this one asset ID:
-{json.dumps([asset_id], ensure_ascii=False)}
-
-Analyze only the returned asset and candidate contexts. Do not infer from a query, expected answer, test truth, or outside knowledge. Do one bounded pass over the strongest candidate evidence; do not exhaustively compare every candidate. Immediately call `ownward_semantic_submit` with exactly one top-level argument named `submission`. Its value must use this exact field nesting; replace placeholders only with values copied from the work item and your analysis:
-{{"submission":{{"schema":"ownward.semantic-submission/v1","work_id":"<work.id>","asset_id":"<work.asset.id>","asset_revision":<work.asset.revision>,"capability":{{"id":"external-intelligence/{provider}","version":"{semantic_model}","execution":"ownward-product-dataset-v1"}},"status":"complete","analysis":{{"summary":"<summary>","topics":[],"cues":[],"inferred_contexts":[],"relations":[]}}}}}}
-Keep `schema`, `work_id`, `asset_id`, `asset_revision`, `capability`, and `status` inside `submission`; keep `summary`, `topics`, `cues`, `inferred_contexts`, and `relations` inside `submission.analysis`. Never move those fields to the tool-call root or alongside `analysis`. Correct and retry a rejected submission at most twice.
-
-Do not create a plan or todo list. After `ownward_semantic_work`, inspect each returned candidate once. If no explicit relation is already justified by the asset and those candidates, immediately submit complete with no relation; do not keep deliberating over the relation taxonomy.
-
-Use this relation contract exactly:
-{json.dumps(RELATION_CONTRACT, ensure_ascii=False, separators=(',', ':'))}
-
-Relations must target candidates supplied for the same work item and must cite explicit evidence. Prefer the single most precise relation; topical similarity alone is not a relation. If the content is understandable but no reliable relation exists, submit complete with no relation. Submit uncertain only when the asset's basic meaning cannot be understood reliably.
-
-Hard completion contract: a successful `ownward_semantic_submit` is mandatory before returning. Never continue analysis in place of submitting. If one bounded pass cannot justify a relation, immediately use the no-relation or uncertain outcome above; an omitted submission invalidates the attempt.
-
-Return processed=1 and the number submitted as uncertain."""
 
 
 def _query_prompt(question: str) -> str:
     return f"""Use only the connected Ownward read tools. Do not use shell, files, web, prior knowledge, or mutation tools.
 
-Answer this question by actively searching Ownward, following useful relations when needed, and reading every item used as evidence:
+Answer this question by actively searching Ownward, following useful relations when needed, and verifying the content of every item used as evidence:
 {question}
 
-Return `information_ids` containing only the stable IDs that jointly support the answer, and `answer_facts` containing the exact complete `content` copied from the corresponding successful reads. The arrays must have the same length and matching order: `answer_facts[i]` must be the unedited read content of `information_ids[i]`. Never answer from or paraphrase a search or navigation summary. Do not include irrelevant or merely related facts.
+Return `information_ids` containing only the stable IDs that jointly support the answer, and `answer_facts` containing the exact complete `content` copied from the corresponding successful reads or directly usable search hits with a basis. The arrays must have the same length and matching order: `answer_facts[i]` must be the unedited read content of `information_ids[i]`. Never answer from or paraphrase a search or navigation summary. Do not include irrelevant or merely related facts.
 
 Before answering, identify every distinct fact requested by the question and ensure each one has a successfully read evidence item. Treat intermediate or modifying clauses as required parts of the answer; a response that covers only the beginning and end of a multi-part question is incomplete.
 
-Use this ID-safe sequence: search first; copy only the exact top-level `id` field of a returned result; pass that copied value unchanged to `ownward_read.id` or `ownward_navigate.start_ids`; then answer once every supporting item has been read. Never construct, infer, transform, autocomplete, or copy an ID from the question, content, source metadata, or relation text. Use only `ownward_search`, `ownward_read`, and `ownward_navigate`.
+Use this ID-safe sequence: search first; copy only the exact top-level `id` field of a returned result; use complete, directly usable content when provided with a basis, otherwise pass the observed ID to `ownward_read.id` or `ownward_navigate.ids`; then answer once every supporting item has been read. Never construct, infer, transform, autocomplete, or copy an ID from the question, content, source metadata, or relation text. Use only `ownward_search`, `ownward_read`, and `ownward_navigate`.
 
-Work efficiently: when a search already returns enough distinct candidate summaries to answer, read each candidate once and answer immediately; do not search again or navigate. Search again or navigate only when the current results do not expose enough supporting candidates. Aim to finish within eight Ownward calls, stop calling tools as soon as the supporting facts are complete, and recover from a failed read only through IDs actually observed from Ownward. The stage has a fixed wall-clock budget and every call remains in the evidence trace."""
+Read only the missing original material and applicable corrections. Search again or navigate only when the current results do not expose enough supporting candidates. Aim to finish within eight Ownward calls, stop calling tools as soon as the supporting facts are complete, and recover from a failed read only through IDs actually observed from Ownward. The stage has a fixed wall-clock budget and every call remains in the evidence trace."""
 
 
 SEMANTIC_SCHEMA = {
@@ -333,11 +300,9 @@ def _public_result_ids(call: Any) -> set[str]:
     if call.name == "ownward_search":
         values = result.get("results")
     elif call.name == "ownward_read":
-        information = result.get("information")
-        values = [information] if isinstance(information, dict) else None
+        values = [result]
     elif call.name == "ownward_navigate":
-        navigation = result.get("result")
-        values = navigation.get("nodes") if isinstance(navigation, dict) else None
+        values = result.get("nodes")
     else:
         return set()
     if not isinstance(values, list):
@@ -356,14 +321,18 @@ def _query_trace_metrics(trace: Any) -> dict[str, int]:
     allowed_calls = set(QUERY_TOOLS)
     require(all(call.name in allowed_calls for call in trace.calls), "query agent used a path outside public search/read/navigate")
     observed_ids: set[str] = set()
+    navigations: set[str] = set()
+    reads: dict[str, str] = {}
     for call in trace.calls:
         if call.name == "ownward_read":
-            referenced_ids = [call.arguments.get("id")]
+            referenced_ids = [call.arguments.get("id") or reads.get(call.arguments.get("continuation"))]
         elif call.name == "ownward_navigate":
-            referenced_ids = call.arguments.get("start_ids")
+            referenced_ids = call.arguments.get("ids", [])
+            cursor = call.arguments.get("continuation")
             query_require(
                 isinstance(referenced_ids, list)
-                and referenced_ids
+                and (bool(referenced_ids) or cursor in navigations)
+                and (not cursor or cursor in navigations)
                 and all(isinstance(value, str) and value for value in referenced_ids),
                 "query agent used invalid navigation IDs",
             )
@@ -380,6 +349,15 @@ def _query_trace_metrics(trace: Any) -> dict[str, int]:
             )
         if not call.error:
             observed_ids.update(_public_result_ids(call))
+            if isinstance(call.result, dict):
+                cursor = call.result.get("continuation")
+                if cursor and call.name == "ownward_navigate":
+                    navigations.add(cursor)
+                if cursor and call.name == "ownward_read":
+                    reads[cursor] = call.result["id"]
+                for item in call.result.get("results", []) if call.name == "ownward_search" else [call.result]:
+                    observed_ids.update(note["source_id"] for note in item.get("clarifications") or []
+                                        if isinstance(note, dict) and note.get("source_id"))
     successful = sum(1 for call in trace.calls if not call.error)
     query_require(successful > 0, "query agent produced no successful Ownward evidence")
     return {
@@ -389,14 +367,20 @@ def _query_trace_metrics(trace: Any) -> dict[str, int]:
     }
 
 
+def _delivered_items(trace: Any):
+    for call in trace.calls:
+        if call.error or not isinstance(call.result, dict):
+            continue
+        if call.name == "ownward_read":
+            yield call.result
+        elif call.name == "ownward_search":
+            for hit in call.result.get("results", []):
+                if hit.get("usable_directly") and hit.get("basis") and hit.get("content"):
+                    yield hit
+
+
 def _successfully_read_ids(trace: Any) -> set[str]:
-    return {
-        str(call.arguments["id"])
-        for call in trace.calls
-        if call.name == "ownward_read"
-        and not call.error
-        and isinstance(call.arguments.get("id"), str)
-    }
+    return {item["id"] for item in _delivered_items(trace) if item.get("id")}
 
 
 def _grounded_query_answer(trace: Any, returned_stable: list[str], facts: list[str]) -> bool:
@@ -405,12 +389,7 @@ def _grounded_query_answer(trace: Any, returned_stable: list[str], facts: list[s
         "query agent returned evidence that was not successfully read",
     )
     read_contents: dict[str, set[str]] = {}
-    for call in trace.calls:
-        if call.name != "ownward_read" or call.error or not isinstance(call.result, dict):
-            continue
-        information = call.result.get("information")
-        if not isinstance(information, dict):
-            continue
+    for information in _delivered_items(trace):
         identifier = information.get("id")
         content = information.get("content")
         if isinstance(identifier, str) and identifier and isinstance(content, str) and content:
@@ -579,7 +558,6 @@ def _sqlite_logical_sha256(db_path: Path) -> str:
                     ("organization_contexts", "organization"),
                     ("dependencies", "organization"),
                     ("graph_links", "organization"),
-                    ("graph_explicit", "organization"),
                     ("graph_units", "organization"),
                     ("graph_names", "organization"),
                     ("vectors", "organization"),
@@ -589,7 +567,7 @@ def _sqlite_logical_sha256(db_path: Path) -> str:
             else:
                 for child_tbl in (
                     "organization_headers", "organization_chunks", "organization_contexts",
-                    "dependencies", "graph_links", "graph_explicit", "graph_units", "graph_names", "vectors",
+                    "dependencies", "graph_links", "graph_units", "graph_names", "vectors",
                 ):
                     snapshot[child_tbl] = []
         raw_encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1030,7 +1008,10 @@ def _semantic_trace_identity(trace: Any, asset_id: str, revision: int) -> dict[s
         and int(submission.get("asset_revision", -1)) == revision,
         "semantic work and submission do not bind the requested asset revision",
     )
+    submitted = submission.get("status")
+    require(submitted in {"complete", "uncertain"}, "semantic receipt omitted its disposition")
     return {
+        "submission_status": submitted,
         "work_id": str(work["id"]),
         "submission_sha256": json_sha256(submission),
         "protocol_operations": list(getattr(trace, "protocol_operations", ())),
@@ -1271,9 +1252,9 @@ def _complete_semantic_unit(
         )
         require(index + 1 == len(attempts), "semantic attempts continued after an uncommitted successful submission")
         identity = _semantic_trace_identity(trace, asset_id, revision)
-        status = runtime.client.call_tool("ownward_status", {"id": asset_id})
+        status = runtime.client.call_tool("ownward_read", {"id": asset_id, "max_runes": 0})
         terminal = status.get("organization", {}).get("status")
-        require(terminal in {"ready", "uncertain"}, "interrupted semantic submit did not reach a terminal state")
+        require(terminal == ("organized" if identity["submission_status"] == "complete" else "local_vector_ready"), "interrupted semantic submit did not reach a terminal state")
         identity.update({
             "terminal_status": terminal,
             "agent_attempts": len(attempts),
@@ -1304,11 +1285,11 @@ def _complete_semantic_unit(
         try:
             semantic, semantic_trace, elapsed = _run_external_intelligence(
                 args,
-                client=runtime.client,
+                client=runtime.semantic_client,
                 stage=stage,
                 prompt=_semantic_prompt(asset_id, args),
                 schema=SEMANTIC_SCHEMA,
-                endpoint=runtime.binding.endpoint,
+                endpoint=runtime.binding.semantic_endpoint,
                 bearer_token=runtime.binding.bearer_token,
                 timeout_seconds=min(args.stage_timeout, remaining),
                 enabled_tools=SEMANTIC_TOOLS,
@@ -1373,9 +1354,9 @@ def _complete_semantic_unit(
                 f"{MAX_SEMANTIC_STAGE_ATTEMPTS} bounded attempts"
             )
         identity = _semantic_trace_identity(semantic_trace, asset_id, revision)
-        status = runtime.client.call_tool("ownward_status", {"id": asset_id})
+        status = runtime.client.call_tool("ownward_read", {"id": asset_id, "max_runes": 0})
         terminal = status.get("organization", {}).get("status")
-        require(terminal in {"ready", "uncertain"}, "semantic work did not reach a terminal state")
+        require(terminal == ("organized" if identity["submission_status"] == "complete" else "local_vector_ready"), "semantic work did not reach a terminal state")
         identity["terminal_status"] = terminal
         identity["agent_attempts"] = len(attempts)
         identity["protocol_operations"] = protocol_operations
@@ -1482,8 +1463,7 @@ def _run_scenario(
                 stable_by_node: dict[str, str] = {}
                 revisions: dict[str, int] = {}
                 for item, value in zip(items, created_results):
-                    mutation = value.get("result") if isinstance(value, dict) else None
-                    information = mutation.get("information") if isinstance(mutation, dict) else None
+                    information = value.get("result") if isinstance(value, dict) else None
                     require(isinstance(information, dict), "create batch item failed")
                     stable_by_node[str(item["node_id"])] = str(information["id"])
                     revisions[str(item["node_id"])] = int(information["revision"])
@@ -1526,8 +1506,7 @@ def _run_scenario(
                 changed = runtime.client.call_tool("ownward_update", {
                     "id": stable_by_node[node_id], "expected_revision": revisions[node_id], "content": update["content"],
                 })
-                mutation = changed.get("result") if isinstance(changed, dict) else None
-                information = mutation.get("information") if isinstance(mutation, dict) else None
+                information = changed
                 require(isinstance(information, dict) and information.get("id") == stable_by_node[node_id], "update changed stable identity")
                 revisions[node_id] = int(information["revision"])
                 progress["revisions"][node_id] = revisions[node_id]

@@ -35,6 +35,7 @@ class _Handler(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(length))
         type(self).client_ports.append(self.client_address[1])
         type(self).requests.append(payload)
+        type(self).routes.append((self.path, self.headers.get("X-Ownward-Operation"), self.headers.get("X-Ownward-Generation")))
         time.sleep(type(self).delays.get(payload.get("params", {}).get("name", ""), 0))
         if payload.get("method") == "notifications/initialized":
             self._write(202, b"")
@@ -71,6 +72,7 @@ class StreamableHTTPClientTests(unittest.TestCase):
     def setUp(self) -> None:
         _Handler.client_ports = []
         _Handler.requests = []
+        _Handler.routes = []
         _Handler.instructions = "当前服务端规则：按任务所需获取信息。\n保留来源。"
         _Handler.rules = "规则工具返回的协作说明。"
         _Handler.delays = {}
@@ -94,6 +96,22 @@ class StreamableHTTPClientTests(unittest.TestCase):
             client.close()
         self.assertEqual([item["method"] for item in _Handler.requests], ["initialize", "notifications/initialized", "tools/call", "tools/call"])
         self.assertEqual(len(set(_Handler.client_ports)), 1)
+
+    def test_product_mutations_and_semantic_work_follow_their_published_routes(self):
+        endpoint = f"http://127.0.0.1:{self.server.server_port}/mcp"
+        product = StreamableHTTPClient(endpoint, 5, operation_generation=3)
+        worker = StreamableHTTPClient(endpoint + "/semantic", 5, operation_generation=3)
+        try:
+            for name in ("create", "create_batch", "update", "curate", "purge"):
+                product.call_tool("ownward_" + name, {"client_operation_id": "operation-" + name})
+                self.assertEqual(_Handler.routes[-1], ("/mcp", "operation-" + name, "3"))
+            product.call_tool("ownward_purge", {"action": "status"})
+            self.assertEqual(_Handler.routes[-1], ("/mcp", None, None))
+            worker.call_tool("ownward_semantic_work", {"asset_ids": ["asset"]})
+            self.assertEqual(_Handler.routes[-1], ("/mcp/semantic", None, None))
+        finally:
+            worker.close()
+            product.close()
 
     def test_batch_budget_does_not_leak_into_queries_on_reused_connection(self) -> None:
         client = StreamableHTTPClient(f"http://127.0.0.1:{self.server.server_port}/mcp", 1)

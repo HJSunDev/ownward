@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +26,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
-	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -138,16 +141,20 @@ func newHostFixture(t *testing.T) hostFixture {
 }
 
 func (f hostFixture) connect(t *testing.T, name string) (*mcp.ClientSession, *hostConnector) {
+	return f.connectRole(t, name, false)
+}
+func (f hostFixture) connectRole(t *testing.T, name string, semantic bool) (*mcp.ClientSession, *hostConnector) {
 	t.Helper()
 	ctx := context.Background()
 	h, err := newHostConnector(ctx, f.descriptor, f.root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.semantic = semantic
 	transport := &connectorTransport{base: bearerTransport{token: f.descriptor.BearerToken, base: http.DefaultTransport}}
 	upstream := mcp.NewClient(&mcp.Implementation{Name: "connector-" + name}, nil)
 	us, err := upstream.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             f.descriptor.Endpoint,
+		Endpoint:             h.relayEndpoint(f.descriptor),
 		HTTPClient:           &http.Client{Transport: transport},
 		DisableStandaloneSSE: true,
 	}, nil)
@@ -169,8 +176,7 @@ func (f hostFixture) connect(t *testing.T, name string) (*mcp.ClientSession, *ho
 		if err != nil {
 			t.Fatal(err)
 		}
-		copyOfTool := *tool
-		proxy.AddTool(&copyOfTool, func(callCtx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		proxy.AddTool(tool, func(callCtx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return h.callProduct(callCtx, r, h.currentSession(us))
 		})
 	}
@@ -537,7 +543,7 @@ func TestHostSemanticSubmitExtraInputRequiresFreshBasisAndRejectsStaleQualifies(
 
 	f := hostFixture{control: c, product: p, kernel: kernel, store: store, descriptor: descriptor, root: root}
 	session, _ := f.connect(t, "major3-host")
-	worker, _ := f.connect(t, "major3-worker")
+	worker, _ := f.connectRole(t, "major3-worker", true)
 
 	createAsset := func(content string, rels []domain.ExplicitRelation) string {
 		args := map[string]any{"content": content}
@@ -1092,5 +1098,457 @@ func TestMetadataUpdateAfterBlankRedaction(t *testing.T) {
 				t.Error("ordinary empty creation accepted")
 			}
 		})
+	}
+}
+
+func TestConnectorExitKeepsScopeUntilRelease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	budget, e := resourcebudget.New(12*resourcebudget.MiB, resourcebudget.MiB)
+	if e != nil {
+		t.Fatal(e)
+	}
+	scope := rpcstream.New(t.TempDir(), budget, 64*resourcebudget.MiB)
+	defer scope.Close()
+	server := mcp.NewServer(&mcp.Implementation{Name: "review"}, nil)
+	sr, cw := io.Pipe()
+	cr, sw := io.Pipe()
+	defer sr.Close()
+	defer cw.Close()
+	defer cr.Close()
+	defer sw.Close()
+	callback := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runConnectorIO(ctx, server, scope, sr, sw, func() {
+			_, call, e := scope.Project(context.Background(), bytes.NewBufferString(`{"jsonrpc":"2.0","id":"review-release","method":"tools/call","params":{"name":"ownward_semantic_jobs","arguments":{"action":"release","asset_id":"synthetic","lease":"synthetic"}}}`))
+			if call != nil {
+				call.Close()
+			}
+			callback <- e
+		})
+	}()
+	client, e := mcp.NewClient(&mcp.Implementation{Name: "review-client"}, nil).Connect(ctx, &mcp.IOTransport{Reader: cr, Writer: cw}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	client.Close()
+	select {
+	case e := <-callback:
+		t.Logf("lease release projection during executor stop callback: %v", e)
+		if e != nil {
+			t.Error("shared scope closed before organization stop callback can release its lease")
+		}
+	case <-ctx.Done():
+		t.Fatal("connector did not stop")
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("connector shutdown incomplete")
+	}
+}
+
+func TestConnectorSingleCallDisconnectRetryPreservesOperationIdentity(t *testing.T) {
+	ctx := context.Background()
+	budget, _ := resourcebudget.New(2*resourcebudget.MiB, 128*1024)
+	scope := rpcstream.New(t.TempDir(), budget, 16*resourcebudget.MiB)
+	defer scope.Close()
+	ctx = rpcstream.WithScope(ctx, scope)
+
+	var seenOps []string
+	var callNum atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "test"}, nil)
+	server.AddTool(&mcp.Tool{Name: "ownward_create", InputSchema: map[string]any{"type": "object"}}, func(c context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		callNum.Add(1)
+		seenOps = append(seenOps, r.Params.Meta["ownward/operation"].(string))
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"result":{}}`}}}, nil
+	})
+
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == controlPrefix+"generation" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"generation": 1})
+			return
+		}
+		if callNum.Load() == 0 && r.Method == http.MethodPost {
+			recorded := httptest.NewRecorder()
+			mcpHandler.ServeHTTP(recorded, r)
+			if callNum.Load() == 1 {
+				conn, _, e := w.(http.Hijacker).Hijack()
+				if e != nil {
+					t.Error(e)
+				} else {
+					_ = conn.Close()
+				}
+				return
+			}
+			for k, vs := range recorded.Header() {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(recorded.Code)
+			_, _ = w.Write(recorded.Body.Bytes())
+			return
+		}
+		mcpHandler.ServeHTTP(w, r)
+	}))
+	defer api.Close()
+
+	h := &hostConnector{
+		descriptor: &sharedMCPDescriptor{Endpoint: api.URL},
+		system:     "test",
+	}
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: api.URL, DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	h.session = client
+
+	// 1. Single call encountering disconnect retries with the exact same in-memory op_id.
+	envelope1, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "ownward_create", "arguments": map[string]any{"content": "same content"}}})
+	projected1, call1, err := scope.Project(ctx, bytes.NewReader(envelope1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req1 struct{ Params mcp.CallToolParamsRaw }
+	if err := json.Unmarshal(projected1, &req1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.callProduct(ctx, &mcp.CallToolRequest{Params: &req1.Params}, client); err != nil {
+		t.Fatal(err)
+	}
+	call1.Close()
+
+	if len(seenOps) != 2 || seenOps[0] == "" || seenOps[0] != seenOps[1] {
+		t.Fatalf("expected single-call disconnect retry to reuse op_id, got %v", seenOps)
+	}
+
+	// 2. A second independent call with the exact same content without client_operation_id
+	// generates a distinct op_id (never merged across calls).
+	envelope2, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "ownward_create", "arguments": map[string]any{"content": "same content"}}})
+	projected2, call2, err := scope.Project(ctx, bytes.NewReader(envelope2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req2 struct{ Params mcp.CallToolParamsRaw }
+	if err := json.Unmarshal(projected2, &req2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.callProduct(ctx, &mcp.CallToolRequest{Params: &req2.Params}, h.currentSession(client)); err != nil {
+		t.Fatal(err)
+	}
+	call2.Close()
+
+	if len(seenOps) != 3 || seenOps[2] == "" || seenOps[2] == seenOps[0] {
+		t.Fatalf("expected second independent same-content call to receive fresh op_id, got %v", seenOps)
+	}
+}
+
+func TestConnectorExplicitClientOperationIDAndConflictCheck(t *testing.T) {
+	ctx := context.Background()
+	budget, _ := resourcebudget.New(2*resourcebudget.MiB, 128*1024)
+	scope := rpcstream.New(t.TempDir(), budget, 16*resourcebudget.MiB)
+	defer scope.Close()
+	ctx = rpcstream.WithScope(ctx, scope)
+
+	var seenOps []string
+	server := mcp.NewServer(&mcp.Implementation{Name: "test"}, nil)
+	server.AddTool(&mcp.Tool{Name: "ownward_create", InputSchema: map[string]any{"type": "object"}}, func(c context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		seenOps = append(seenOps, r.Params.Meta["ownward/operation"].(string))
+		return &mcp.CallToolResult{}, nil
+	})
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"generation": 1})
+	}))
+	defer control.Close()
+
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	h := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: control.URL}, system: "test", session: client}
+	for i := 0; i < 2; i++ {
+		envelope, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      i + 1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "ownward_create",
+				"arguments": map[string]any{"client_operation_id": "explicit-op-42", "content": "idempotent"},
+			},
+		})
+		projected, call, err := scope.Project(ctx, bytes.NewReader(envelope))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var req struct{ Params mcp.CallToolParamsRaw }
+		_ = json.Unmarshal(projected, &req)
+		res, err := h.callProduct(ctx, &mcp.CallToolRequest{Params: &req.Params}, client)
+		call.Close()
+		if err != nil || res.IsError {
+			t.Fatalf("unexpected error: %v %+v", err, res)
+		}
+	}
+	if len(seenOps) != 2 || seenOps[0] != "explicit-op-42" || seenOps[1] != "explicit-op-42" {
+		t.Fatalf("explicit client_operation_id not forwarded: %v", seenOps)
+	}
+
+	// Conflicting _meta and client_operation_id must be rejected cleanly.
+	envelope, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      99,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "ownward_create",
+			"arguments": map[string]any{"client_operation_id": "explicit-op-A", "content": "conflict"},
+			"_meta":     map[string]any{"ownward/operation": "explicit-op-B"},
+		},
+	})
+	projected, call, err := scope.Project(ctx, bytes.NewReader(envelope))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct{ Params mcp.CallToolParamsRaw }
+	_ = json.Unmarshal(projected, &req)
+	res, err := h.callProduct(ctx, &mcp.CallToolRequest{Params: &req.Params}, client)
+	call.Close()
+	if err != nil || res == nil || !res.IsError {
+		t.Fatalf("expected conflicting operation IDs to return IsError=true, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestLastHopJobGuard(t *testing.T) {
+	for _, action := range []string{"claim", "renew", "leased", "anonymous", "batch"} {
+		t.Run(action, func(t *testing.T) {
+			f := newHostFixture(t)
+			ctx := context.Background()
+			f.kernel.Embedder = embedding.HashForTesting{Dimensions: 512}
+			if _, e := f.store.InitializeGeneration(ctx, f.kernel.Embedder.Space().ID); e != nil {
+				t.Fatal(e)
+			}
+			create := func(text string) string {
+				m, e := f.product.Create(ctx, contract.CreateInput{Content: text})
+				if e != nil {
+					t.Fatal(e)
+				}
+				return m.ID
+			}
+			body := "one synthetic callback"
+			if action == "leased" {
+				body = strings.Repeat(body, 4200)
+			}
+			id := create(body)
+			ids := []string{id}
+			if action == "batch" {
+				ids = []string{create("independent task"), id}
+			}
+			session, h := f.connectRole(t, "guard-"+action, true)
+			req := contract.OrganizationJobRequest{Action: "claim", AssetID: id, RequestID: "claim-guard"}
+			claim := func() string {
+				r, e := f.kernel.OrganizationJobs(ctx, req)
+				if e != nil || r.Claim == nil {
+					t.Error("cannot claim", e)
+					return ""
+				}
+				return r.Claim.Lease
+			}
+			tool := "ownward_semantic_jobs"
+			var args any = req
+			var token string
+			if action == "leased" || action == "renew" {
+				token = claim()
+			}
+			if action == "renew" {
+				args = contract.OrganizationJobRequest{Action: "renew", AssetID: id, Lease: token}
+			}
+			if action == "leased" || action == "anonymous" || action == "batch" {
+				tool = "ownward_semantic_work"
+				args = map[string]any{"asset_ids": ids, "lease": token}
+			}
+			var once sync.Once
+			changed := make(chan bool, 1)
+			h.streaming.BeforeExpandHook = func(name string) {
+				if name != tool {
+					return
+				}
+				once.Do(func() {
+					if token == "" {
+						token = claim()
+					}
+					if action != "anonymous" && action != "batch" {
+						_, e := f.kernel.OrganizationJobs(ctx, contract.OrganizationJobRequest{Action: "release", AssetID: id, Lease: token})
+						if e != nil {
+							t.Error("release failed", e)
+						}
+					}
+					changed <- true
+				})
+			}
+			denied := hostCall(t, session, tool, args, false)
+			select {
+			case <-changed:
+			default:
+				t.Fatal("did not reach last hop")
+			}
+			if denied == nil || !denied.IsError {
+				t.Fatal("not a valid refusal frame")
+			}
+			hostCall(t, session, "ownward_semantic_jobs", map[string]any{"action": "wait", "wait_seconds": 0}, true)
+		})
+	}
+}
+
+func TestSemanticPageCreditFollowsFinalHostDelivery(t *testing.T) {
+	f := newHostFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	f.kernel.Embedder = embedding.HashForTesting{Dimensions: 512}
+	if _, e := f.store.InitializeGeneration(ctx, f.kernel.Embedder.Space().ID); e != nil {
+		t.Fatal(e)
+	}
+	made, e := f.product.Create(ctx, contract.CreateInput{Content: strings.Repeat("synthetic page source. ", 4100)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	id := made.ID
+	session, h := f.connectRole(t, "semantic-delivery", true)
+	var job contract.OrganizationJobResult
+	if e = decodeTool(hostCall(t, session, "ownward_semantic_jobs", map[string]any{"action": "claim", "asset_id": id, "request_id": "page-delivery"}, true), &job); e != nil || job.Claim == nil {
+		t.Fatal(job, e)
+	}
+	l := *job.Claim
+	auth, e := f.store.BeginAccess(ctx, "", contract.MaintainPermission)
+	if e != nil {
+		t.Fatal(e)
+	}
+	before := make(chan int64, 1)
+	h.streaming.BeforeExpandHook = func(tool string) {
+		if tool == "ownward_semantic_work" {
+			n, e := f.store.OrganizationPrefix(auth, id, l.Revision, l.Generation, l.Lease)
+			if e != nil {
+				n = -1
+			}
+			select {
+			case before <- n:
+			default:
+			}
+		}
+	}
+	var page mcpserver.SemanticWorkOutput
+	if e = decodeTool(hostCall(t, session, "ownward_semantic_work", map[string]any{"asset_ids": []string{id}, "lease": l.Lease}, true), &page); e != nil || len(page.Work) != 1 {
+		t.Fatal(e)
+	}
+	select {
+	case n := <-before:
+		if n != 0 {
+			t.Fatalf("first hop credited %d runes before final host output", n)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	first := page.Work[0]
+	if first.PageEndRune <= 0 || first.TargetComplete || first.NextPassageOffset == nil {
+		t.Fatal("missing continuation")
+	}
+	if e = decodeTool(hostCall(t, session, "ownward_semantic_work", map[string]any{"asset_ids": []string{id}, "lease": l.Lease, "passage_offset": *first.NextPassageOffset}, true), &page); e != nil || len(page.Work) != 1 {
+		t.Fatal(e)
+	}
+	if page.Work[0].CoveredEndRune <= first.CoveredEndRune {
+		t.Fatal("returned frame was never credited")
+	}
+}
+
+func TestConnectorBusyAndSessionRetirementPreservePendingCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server := mcp.NewServer(&mcp.Implementation{Name: "retirement"}, nil)
+	started, resume := make(chan struct{}), make(chan struct{})
+	server.AddTool(&mcp.Tool{Name: "slow", InputSchema: map[string]any{"type": "object"}}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(started)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
+	})
+	sdk := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
+	var connects atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			r.Body.Close()
+			var in struct {
+				Method string
+				Params struct{ Name string }
+			}
+			if err = json.Unmarshal(raw, &in); err != nil {
+				t.Error(err)
+				return
+			}
+			if in.Method == "initialize" {
+				connects.Add(1)
+			}
+			if in.Method == "tools/call" && in.Params.Name == "busy" {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		sdk.ServeHTTP(w, r)
+	}))
+	defer api.Close()
+	h := &hostConnector{descriptor: &sharedMCPDescriptor{Endpoint: api.URL}}
+	old, err := h.reconnectSession(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, e := h.forward(ctx, nil, &mcp.CallToolParams{Name: "slow", Arguments: map[string]any{}})
+		done <- e
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// A genuine HTTP busy response must leave the slow request on its session.
+	_, err = h.forward(ctx, nil, &mcp.CallToolParams{Name: "busy", Arguments: map[string]any{}})
+	if err == nil || connects.Load() != 1 || h.currentSession(nil) != old {
+		close(resume)
+		t.Fatal("busy response rotated the session", err, connects.Load())
+	}
+	next, err := h.reconnectSession(ctx, old)
+	if err != nil {
+		close(resume)
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if next == old || connects.Load() != 2 {
+		close(resume)
+		t.Fatal("replacement session not published")
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal("retirement interrupted the pending call", err)
+	}
+	if _, err = old.ListTools(ctx, nil); err == nil {
+		t.Fatal("retired session still accepts calls")
 	}
 }

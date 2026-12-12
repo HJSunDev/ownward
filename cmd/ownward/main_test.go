@@ -20,32 +20,42 @@ import (
 )
 
 func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
-	clearModelEnvironment(t)
-	binary, root, sourceVector := buildIsolatedRelease(t)
+	binary, root := buildIsolatedRelease(t)
+	t.Setenv("OWNWARD_ORGANIZATION_ENDPOINT", "invalid")
+	t.Setenv("OWNWARD_ORGANIZATION_COMMAND", "invalid")
+	env := isolatedZeroQuotaEnv(t, t.TempDir())
+	packaged := func(exe string, args ...string) *exec.Cmd {
+		cmd := exec.Command(exe, args...)
+		cmd.Dir, cmd.Env = root, env
+		for _, entry := range cmd.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(strings.ToUpper(key), "OWNWARD_ORGANIZATION_") {
+				t.Fatal("发布测试子进程继承了宿主组织执行器配置")
+			}
+		}
+		return cmd
+	}
 	dataDir := filepath.Join(root, "data")
-	verOut := runPackagedCLI(t, binary, root, "version")
+	verOut := runPackagedCLI(t, packaged(binary, "version"))
 	if !bytes.Contains(verOut, []byte("isolated-release")) {
 		t.Fatalf("isolated release CLI did not report version: %s", verOut)
 	}
-	maintOut := runPackagedCLI(t, binary, root, "maintain", "--data-dir", dataDir)
+	maintOut := runPackagedCLI(t, packaged(binary, "maintain", "--data-dir", dataDir))
 	if !bytes.Contains(maintOut, []byte("{")) {
 		t.Fatalf("isolated release CLI did not assemble runtime: %s", maintOut)
 	}
 
 	mcpData := filepath.Join(root, "mcp-data")
+	t.Cleanup(func() { runPackagedCLI(t, packaged(binary, "stop", "--data-dir", mcpData)) })
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "isolated-release-test", Version: "1"}, nil)
-	command := exec.Command(binary, "mcp", "--data-dir", mcpData)
-	command.Dir = root
+	command := packaged(binary, "mcp", "--data-dir", mcpData)
 	var connectorLog bytes.Buffer
 	command.Stderr = &connectorLog
 	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: command}, nil)
 	if err != nil {
 		t.Fatalf("isolated release MCP failed: %v\n%s", err, connectorLog.String())
-	}
-	if _, ok := session.InitializeResult().Capabilities.Experimental["ownward.deferred-organization"]; ok {
-		t.Fatal("connector advertised deferred organization without a registered executor")
 	}
 	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_rules", Arguments: map[string]any{}}); err != nil {
 		t.Fatalf("isolated release MCP did not assemble: %v", err)
@@ -71,17 +81,14 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 	if err := json.Unmarshal(manifestBytes, &vectorManifest); err != nil || vectorManifest.Model.Path == "" {
 		t.Fatalf("read packaged model identity: %v", err)
 	}
-	modelPath := filepath.Join(root, "bin", "embedding", filepath.FromSlash(vectorManifest.Model.Path))
-	if err := os.Remove(modelPath); err != nil {
+	// 运行中的服务可能仍映射模型。另建同一程序和清单的客户端，只替换它的模型。
+	clientDir := filepath.Join(root, "client")
+	if err := linkReleaseTree(filepath.Dir(binary), clientDir, filepath.Join("embedding", vectorManifest.Model.Path)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(modelPath, []byte("tampered-model"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
+	clientBinary := filepath.Join(clientDir, filepath.Base(binary))
 	secondClient := mcp.NewClient(&mcp.Implementation{Name: "isolated-release-reuse-test", Version: "1"}, nil)
-	command = exec.Command(binary, "mcp", "--data-dir", mcpData)
-	command.Dir = root
+	command = packaged(clientBinary, "mcp", "--data-dir", mcpData)
 	secondSession, err := secondClient.Connect(ctx, &mcp.CommandTransport{Command: command}, nil)
 	if err != nil {
 		t.Fatalf("repeated connector rehashed full model instead of reusing shared service: %v", err)
@@ -94,37 +101,22 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 	}
 	reused, err := readSharedMCPDescriptor(filepath.Join(mcpData, "runtime", "mcp-service.json"))
 	if err != nil || reused.PID != descriptor.PID || reused.ServiceIdentity != descriptor.ServiceIdentity {
-		t.Fatalf("repeated connector did not retain the matching shared service: %v %#v", err, reused)
-	}
-	ctrlDesc, err := readSharedMCPControlDescriptor(filepath.Join(mcpData, "runtime", "mcp-control.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := shutdownSharedMCPWithControl(context.Background(), ctrlDesc.Endpoint, ctrlDesc.ControlToken); err != nil {
-		t.Fatal(err)
+		t.Fatalf("repeated connector did not retain the matching shared service: %v", err)
 	}
 
 	fullValidationData := filepath.Join(root, "full-validation-data")
-	command = exec.Command(binary, "maintain", "--data-dir", fullValidationData)
-	command.Dir = root
+	command = packaged(clientBinary, "maintain", "--data-dir", fullValidationData)
 	if output, err := command.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("校验向量模型")) {
 		t.Fatalf("runtime owner did not reject tampered full model: %v %s", err, output)
 	}
 	if _, err := os.Stat(fullValidationData); !os.IsNotExist(err) {
 		t.Fatalf("full runtime verification failure created product state: %v", err)
 	}
-	if err := os.Remove(modelPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(filepath.Join(sourceVector, filepath.FromSlash(vectorManifest.Model.Path)), modelPath); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(manifestPath, append(manifestBytes, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tamperedData := filepath.Join(root, "tampered-data")
-	command = exec.Command(binary, "maintain", "--data-dir", tamperedData)
-	command.Dir = root
+	command = packaged(binary, "maintain", "--data-dir", tamperedData)
 	if output, err := command.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("内置组合身份不一致")) {
 		t.Fatalf("tampered packaged vector was not rejected: %v %s", err, output)
 	}
@@ -132,8 +124,7 @@ func TestIsolatedReleaseCLIAndMCPAssembleWithoutRepository(t *testing.T) {
 		t.Fatalf("tampered package created product state: %v", err)
 	}
 	tamperedMCP := filepath.Join(root, "tampered-mcp")
-	command = exec.Command(binary, "mcp", "--data-dir", tamperedMCP)
-	command.Dir = root
+	command = packaged(binary, "mcp", "--data-dir", tamperedMCP)
 	if output, err := command.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("内置组合身份不一致")) {
 		t.Fatalf("tampered packaged MCP was not rejected: %v %s", err, output)
 	}
@@ -291,22 +282,48 @@ func TestSharedMCPExternalBinaryConcurrentClients(t *testing.T) {
 	}
 	encoded, _ := json.Marshal(created.StructuredContent)
 	var createResult struct {
-		Result struct {
-			Information struct {
-				ID string `json:"id"`
-			} `json:"information"`
-		} `json:"result"`
+		ID string `json:"id"`
 	}
-	if err := json.Unmarshal(encoded, &createResult); err != nil || createResult.Result.Information.ID == "" {
+	if err := json.Unmarshal(encoded, &createResult); err != nil || createResult.ID == "" {
 		t.Fatalf("create result had no stable identity: %v %s", err, encoded)
 	}
-	read, err := connections[1].CallTool(ctx, &mcp.CallToolParams{Name: "ownward_read", Arguments: map[string]any{"id": createResult.Result.Information.ID}})
+	read, err := connections[1].CallTool(ctx, &mcp.CallToolParams{Name: "ownward_read", Arguments: map[string]any{"id": createResult.ID}})
 	if err != nil || read.IsError {
 		t.Fatalf("second client could not read first client result: %v %#v", err, read)
 	}
 	readJSON, _ := json.Marshal(read.StructuredContent)
 	if !bytes.Contains(readJSON, []byte("shared-core-integration-value")) {
 		t.Fatalf("clients did not observe one authoritative state: %s", readJSON)
+	}
+	worker := mcp.NewClient(&mcp.Implementation{Name: "semantic-client", Version: "1"}, nil)
+	command := exec.Command(binary, "mcp", "--role", "semantic-worker", "--data-dir", dataDir)
+	semantic, err := worker.Connect(ctx, &mcp.CommandTransport{Command: command}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer semantic.Close()
+	for _, panel := range []struct {
+		session  *mcp.ClientSession
+		count    int
+		semantic bool
+	}{{connections[0], 12, false}, {semantic, 4, true}} {
+		count := 0
+		for tool, err := range panel.session.Tools(ctx, nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(tool.Name, "ownward_semantic_") != panel.semantic || tool.OutputSchema == nil {
+				t.Fatalf("unexpected tool or missing schema on packaged stdio panel: %s", tool.Name)
+			}
+			count++
+		}
+		if count != panel.count {
+			t.Fatalf("stdio listed %d tools, want %d", count, panel.count)
+		}
+	}
+	work, err := semantic.CallTool(ctx, &mcp.CallToolParams{Name: "ownward_semantic_work", Arguments: map[string]any{"asset_ids": []string{createResult.ID}}})
+	if err != nil || work.IsError {
+		t.Fatalf("semantic worker could not open the product client's source: %v", err)
 	}
 	if err := connections[0].Close(); err != nil {
 		t.Fatal(err)
@@ -317,23 +334,17 @@ func TestSharedMCPExternalBinaryConcurrentClients(t *testing.T) {
 	}
 }
 
-func runPackagedCLI(t *testing.T, binary, directory string, args ...string) []byte {
+func runPackagedCLI(t *testing.T, command *exec.Cmd) []byte {
 	t.Helper()
-	command := exec.Command(binary, args...)
-	command.Dir = directory
 	output, err := command.CombinedOutput()
 	if err != nil {
-		t.Fatalf("run %v: %v\noutput: %s", args, err, output)
+		t.Fatalf("run %v: %v\noutput: %s", command.Args, err, output)
 	}
 	return output
 }
 
-func buildIsolatedRelease(t *testing.T) (string, string, string) {
+func buildIsolatedRelease(t *testing.T) (string, string) {
 	t.Helper()
-	// 发布测试的所有者凭据同样隔离，不写入开发者的真实凭据区。
-	configuration := t.TempDir()
-	t.Setenv("APPDATA", configuration)
-	t.Setenv("XDG_CONFIG_HOME", configuration)
 	repository, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -393,7 +404,7 @@ func buildIsolatedRelease(t *testing.T) (string, string, string) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build isolated release: %v\n%s", err, output)
 	}
-	if err := linkReleaseTree(filepath.Dir(vectorManifest), filepath.Join(binDir, "embedding")); err != nil {
+	if err := linkReleaseTree(filepath.Dir(vectorManifest), filepath.Join(binDir, "embedding"), ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, forbidden := range []string{".git", "manifests", ".tmp"} {
@@ -401,10 +412,10 @@ func buildIsolatedRelease(t *testing.T) (string, string, string) {
 			t.Fatalf("isolated release contains %s: %v", forbidden, err)
 		}
 	}
-	return binary, releaseRoot, filepath.Dir(vectorManifest)
+	return binary, releaseRoot
 }
 
-func linkReleaseTree(source, target string) error {
+func linkReleaseTree(source, target, tamper string) error {
 	return filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -420,7 +431,10 @@ func linkReleaseTree(source, target string) error {
 		if !entry.Type().IsRegular() {
 			return errors.New("release fixture contains a non-regular vector artifact")
 		}
-		if filepath.ToSlash(relative) != "manifest.json" {
+		if relative == tamper {
+			return os.WriteFile(destination, []byte("tampered-model"), 0o644)
+		}
+		if entry.Name() != "manifest.json" {
 			if err := os.Link(path, destination); err == nil {
 				return nil
 			}
@@ -441,14 +455,4 @@ func linkReleaseTree(source, target string) error {
 		}
 		return closeErr
 	})
-}
-
-func clearModelEnvironment(t *testing.T) {
-	t.Helper()
-	for _, name := range []string{
-		"OWNWARD_MODEL_BASE_URL", "OWNWARD_MODEL_API_KEY", "OWNWARD_CHAT_MODEL",
-		"OWNWARD_EMBEDDING_MODEL", "OWNWARD_EMBEDDING_DIMENSIONS",
-	} {
-		t.Setenv(name, "")
-	}
 }

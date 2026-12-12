@@ -106,7 +106,7 @@ class ProductReplayTests(unittest.TestCase):
             "schema": "ownward.semantic-submission/v1",
             "work_id": work_id,
             "asset_id": stable,
-            "asset_revision": 1,
+            "asset_revision": 1, "status": "complete",
         }
         semantic_events = [
             {"type": "thread.started", "thread_id": "semantic-session"},
@@ -165,7 +165,7 @@ class ProductReplayTests(unittest.TestCase):
             {"type": "item.completed", "item": {
                 "type": "mcp_tool_call", "server": "ownward", "tool": "ownward_read",
                 "status": "completed", "error": None, "arguments": {"id": stable},
-                "result": {"structured_content": {"information": {"id": stable, "content": fact}}},
+                "result": {"structured_content": {"id": stable, "content": fact, "basis": "b1-fixture"}},
             }},
         ]
         query = scenario / "query" / "attempt-001"

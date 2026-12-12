@@ -47,8 +47,8 @@ ALLOWED_NONEMPTY_BACKUP_TABLES = frozenset({
     "operation_receipts",
     "source_epochs",
     "reclaim_jobs",
-    "forget_operations",
-    "forget_targets",
+    "purge_operations",
+    "purge_targets",
     "lexical_documents",
     "lexical_payload_ids",
     "lexical_contexts",
@@ -73,7 +73,6 @@ STRIPPED_DERIVED_TABLES = (
     "organization_publications",
     "organization_current",
     "graph_links",
-    "graph_explicit",
     "graph_units",
     "graph_names",
     "navigation_cursors",
@@ -210,8 +209,8 @@ def authoritative_assets_from_db(db_path: Path) -> list[dict[str, Any]]:
         rows = list(cur.execute(
             "SELECT a.id, a.revision, a.created, a.updated, a.kind, a.payload, "
             "p.content_bytes, p.details_bytes, p.digest "
-            "FROM assets a JOIN payloads p ON p.id = a.payload "
-            "WHERE a.deleted = 0 ORDER BY a.id"
+            "FROM searchable_assets a JOIN payloads p ON p.id = a.payload "
+            "ORDER BY a.id"
         ))
         items: list[dict[str, Any]] = []
         for aid, rev, created, updated, kind, payload_id, expected_cb, expected_db, payload_digest in rows:
@@ -267,7 +266,7 @@ def lexical_index_from_db(db_path: Path) -> dict[str, Any]:
     try:
         cur = conn.cursor()
         tables = {str(r[0]) for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        live_rows = list(cur.execute("SELECT id, payload FROM assets WHERE deleted = 0 ORDER BY id"))
+        live_rows = list(cur.execute("SELECT id, payload FROM searchable_assets ORDER BY id"))
         reclaim_payloads: set[str] = set()
         if "reclaim_jobs" in tables:
             reclaim_payloads = {str(r[0]) for r in cur.execute("SELECT payload FROM reclaim_jobs")}
@@ -429,30 +428,22 @@ def uncertain_submission(work: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool(runtime: OwnwardRuntime, name: str, arguments: dict[str, Any]) -> Any:
-    require(runtime.client is not None, "Ownward MCP client is unavailable")
-    return runtime.client.call_tool(name, arguments)
+    client = runtime.semantic_client if name.startswith("ownward_semantic_") else runtime.client
+    require(client is not None, "Ownward MCP client is unavailable")
+    return client.call_tool(name, arguments)
 
 
-def copy_alternate_space_release(binary: Path, target: Path) -> tuple[Path, str]:
-    target.mkdir(parents=True)
-    copied_binary = target / binary.name
-    shutil.copy2(binary, copied_binary)
-    source_bundle = binary.parent / "embedding"
-    target_bundle = target / "embedding"
-    manifest = load_json(source_bundle / "manifest.json")
-    for source in source_bundle.rglob("*"):
-        relative = source.relative_to(source_bundle)
-        destination = target_bundle / relative
-        if source.is_dir():
-            destination.mkdir(parents=True, exist_ok=True)
-            continue
-        if relative.as_posix() == "manifest.json":
-            continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.link(source, destination)
-        except OSError:
-            shutil.copy2(source, destination)
+def authoritative_read(runtime: OwnwardRuntime, asset_id: str) -> dict[str, Any]:
+    read = tool(runtime, "ownward_read", {"id": asset_id})
+    require(read.get("id") == asset_id and not read["has_more"], "incomplete authoritative fixture read")
+    return {key: read.get(key) for key in (
+        "id", "revision", "created_at", "updated_at", "content", "contexts", "explicit_relations",
+        "source", "lifecycle_state", "retrieval_tier", "original",
+    )}
+
+
+def change_fixture_vector_space(target_bundle: Path) -> str:
+    manifest = load_json(target_bundle / "manifest.json")
     manifest["capability"] = str(manifest["capability"]) + "-lifecycle-alternate"
     space = dict(manifest["space"])
     space["id"] = ""
@@ -461,7 +452,7 @@ def copy_alternate_space_release(binary: Path, target: Path) -> tuple[Path, str]
     alternate_space = "emb_" + hashlib.sha256(encoded).hexdigest()[:32]
     manifest["space"]["id"] = alternate_space
     write_json(target_bundle / "manifest.json", manifest)
-    return copied_binary, alternate_space
+    return alternate_space
 
 
 def parse_args() -> argparse.Namespace:
@@ -504,7 +495,10 @@ def main() -> None:
             environment=environment,
         )
     finally:
-        shutil.rmtree(account_env_root, ignore_errors=True)
+        try:
+            shutil.rmtree(account_env_root)
+        except OSError as error:
+            print(f"Isolated fixture cleanup pending at {account_env_root}: {error}", file=sys.stderr)
 
 
 def _run_verification(
@@ -530,7 +524,7 @@ def _run_verification(
         ]})
         results = created.get("results")
         require(isinstance(results, list) and len(results) == 2, "batch creation did not return two results")
-        asset_ids = [str(value["result"]["information"]["id"]) for value in results]
+        asset_ids = [str(value["result"]["id"]) for value in results]
         works = tool(runtime, "ownward_semantic_work", {"asset_ids": asset_ids}).get("work")
         require(isinstance(works, list) and len(works) == 2, "semantic work was not created for both assets")
         by_id = {str(work["asset"]["id"]): work for work in works}
@@ -538,7 +532,9 @@ def _run_verification(
         uncertain = uncertain_submission(by_id[asset_ids[1]])
         accepted = tool(runtime, "ownward_semantic_submit_batch", {"submissions": [complete, uncertain]})
         accepted_results = accepted.get("results")
-        require(isinstance(accepted_results, list) and [value.get("organization", {}).get("status") for value in accepted_results] == ["ready", "uncertain"], "complete and uncertain semantic results were not preserved")
+        require(isinstance(accepted_results, list) and [value.get("organization", {}).get("status") for value in accepted_results] == ["organized", "local_vector_ready"], "complete and uncertain semantic results were not preserved")
+        require(accepted_results[1]["organization"].get("error") == uncertain["uncertainty"],
+                "uncertain semantic result lost the reason supplied by its author")
         conflicting = json.loads(json.dumps(complete))
         conflicting["analysis"]["summary"] = "Conflicting replacement"
         conflict_rejected = False
@@ -549,40 +545,40 @@ def _run_verification(
         require(conflict_rejected, "conflicting semantic result was accepted")
 
         updated = tool(runtime, "ownward_update", {"id": asset_ids[0], "expected_revision": 1, "content": "Project Atlas migration requires verified backups and a tested restoration."})
-        require(updated["result"]["information"]["revision"] == 2, "asset revision did not advance")
+        require(updated["revision"] == 2, "asset revision did not advance")
         stale_rejected = False
         try:
             tool(runtime, "ownward_semantic_submit", {"submission": complete})
         except MCPError:
             stale_rejected = True
         require(stale_rejected, "semantic result from the old asset revision was accepted")
-        pending = tool(runtime, "ownward_status", {"id": asset_ids[0]})
-        require(pending["organization"]["status"] == "pending", "missing semantic capability was not exposed as pending")
+        pending = tool(runtime, "ownward_read", {"id": asset_ids[0], "max_runes": 0})
+        require(pending["organization"]["status"] in {"indexing", "local_vector_ready"}, "missing semantic capability was not exposed as pending")
         updated_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [asset_ids[0]]})["work"][0]
         updated_submission = complete_submission(updated_work, summary="Atlas backup and restoration requirement", execution="reevaluation", inferred_context=True)
         reevaluated = tool(runtime, "ownward_semantic_submit", {"submission": updated_submission})
-        require(reevaluated["organization"]["status"] == "ready", "semantic reevaluation did not recover organization")
+        require(reevaluated["organization"]["status"] == "organized", "semantic reevaluation did not recover organization")
         contract.update({"asset_ids": asset_ids, "initial_works": works, "accepted": accepted, "conflict_rejected": conflict_rejected, "stale_rejected": stale_rejected, "pending_without_semantics": pending, "updated_work": updated_work, "reevaluated": reevaluated})
 
     # Updating asset_ids[0] to revision 2 invalidates dependent candidate references on asset_ids[1] (derived/v5 dependency_changed);
     # drain maintenance and reevaluate asset_ids[1] against current inputs before verifying generation-switching rebuild.
     drained, _ = run_json([str(args.binary), "maintain", "--data-dir", str(data)], timeout=120, env=environment)
-    require(drained is not None and drained.get("ready") == 1, "post-update maintenance lost ready semantic state")
+    require(drained is not None and drained.get("organized") == 1, "post-update maintenance lost ready semantic state")
     if drained.get("pending_work", 0) > 0:
         with OwnwardRuntime(args.binary, data, environment) as runtime:
-            dep_pending = tool(runtime, "ownward_status", {"id": asset_ids[1]})
-            require(dep_pending["organization"]["status"] == "pending", "dependency invalidation did not expose dependent asset as pending")
+            dep_pending = tool(runtime, "ownward_read", {"id": asset_ids[1], "max_runes": 0})
+            require(dep_pending["organization"]["status"] in {"indexing", "local_vector_ready"}, "dependency invalidation did not expose dependent asset as pending")
             dep_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [asset_ids[1]]})["work"][0]
             dep_reevaluated = tool(runtime, "ownward_semantic_submit", {"submission": uncertain_submission(dep_work)})
-            require(dep_reevaluated["organization"]["status"] == "uncertain", "dependent uncertain semantic reevaluation failed")
+            require(dep_reevaluated["organization"]["status"] == "local_vector_ready" and bool(dep_reevaluated["organization"].get("error")), "dependent uncertain semantic reevaluation failed")
             contract["dependency_reevaluated"] = dep_reevaluated
 
     rebuild_command = [str(args.binary), "rebuild", "--data-dir", str(data)]
     first_rebuild, _ = run_json(rebuild_command, timeout=300, env=environment)
-    require(first_rebuild is not None and first_rebuild.get("ready") == 1 and first_rebuild.get("uncertain") == 1, "initial generation rebuild lost semantic state")
+    require(first_rebuild is not None and first_rebuild.get("organized") == 1 and first_rebuild.get("local_vector_ready") == 1, "initial generation rebuild lost semantic state")
     before = generation_snapshot(data)
 
-    outage_root = args.evidence_dir / ".vector-outage"
+    outage_root = account_env_root / "release-fixture"
     outage_binary = outage_root / args.binary.name
     outage_root.mkdir()
     shutil.copy2(args.binary, outage_binary)
@@ -598,29 +594,37 @@ def _run_verification(
     try:
         with OwnwardRuntime(outage_binary, data, environment) as outage_runtime:
             runtime_entry.replace(unavailable_runtime)
-            durable = tool(outage_runtime, "ownward_read", {"id": asset_ids[0]})["information"]
+            durable = tool(outage_runtime, "ownward_read", {"id": asset_ids[0]})
             require(durable.get("revision") == 2, "embedding failure affected the authoritative asset")
             unavailable = tool(outage_runtime, "ownward_create", {
                 "content": "Project Atlas recovery review is scheduled for Friday."
-            })["result"]
-            require(unavailable.get("organization", {}).get("status") == "pending", "embedding outage did not preserve a pending asset")
-            unavailable_id = str(unavailable["information"]["id"])
+            })
+            require(unavailable.get("organization", {}).get("status") == "indexing", "embedding outage did not preserve a pending asset")
+            unavailable_id = str(unavailable["id"])
     finally:
         if unavailable_runtime.is_file() and not runtime_entry.exists():
             unavailable_runtime.replace(runtime_entry)
-    shutil.rmtree(outage_root)
 
     recovered_rebuild, _ = run_json(rebuild_command, timeout=300, env=environment)
-    require(recovered_rebuild is not None and recovered_rebuild.get("pending") == 1, "embedding recovery did not rebuild the pending asset")
+    require(recovered_rebuild is not None and recovered_rebuild.get("pending_work") == 2
+            and recovered_rebuild.get("local_vector_ready") == 2 and recovered_rebuild.get("organized") == 1,
+            "rebuild must requeue the uncertain source and the source written during the vector outage")
+    _, recovered_db = _resolve_active_sqlite(data)
+    conn = sqlite3.connect(recovered_db.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        pending_ids = {row[0] for row in conn.execute("SELECT asset FROM semantic_jobs")}
+        require(pending_ids == {asset_ids[1], unavailable_id}, "rebuild requeued the wrong source identities")
+    finally:
+        conn.close()
     with OwnwardRuntime(args.binary, data, environment) as runtime:
         recovered_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [unavailable_id]})["work"][0]
         recovered_submission = complete_submission(recovered_work, summary="Friday recovery review", execution="embedding-recovery")
         recovered_semantics = tool(runtime, "ownward_semantic_submit", {"submission": recovered_submission})
-        require(recovered_semantics["organization"]["status"] == "ready", "recovered embedding did not complete semantic organization")
+        require(recovered_semantics["organization"]["status"] == "organized", "recovered embedding did not complete semantic organization")
         contract["embedding_recovery"] = {"work": recovered_work, "result": recovered_semantics}
 
-    alternate_root = args.evidence_dir / ".alternate-release"
-    alternate_binary, alternate_space = copy_alternate_space_release(args.binary, alternate_root)
+    alternate_binary = outage_binary
+    alternate_space = change_fixture_vector_space(outage_root / "embedding")
     require(alternate_space != bundle_manifest["space"]["id"], "alternate vector space was not distinct")
     isolation_before = generation_snapshot(data)
     mismatch_rejected = False
@@ -637,22 +641,21 @@ def _run_verification(
         "rejected_before_open": True,
         "state_unchanged": True,
     }
-    shutil.rmtree(alternate_root)
 
     final_rebuild, _ = run_json(rebuild_command, timeout=300, env=environment)
-    require(final_rebuild is not None and final_rebuild.get("ready") == 2 and final_rebuild.get("uncertain") == 1, "final capability recovery did not restore all organization states")
+    require(final_rebuild is not None and final_rebuild.get("organized") == 2 and final_rebuild.get("local_vector_ready") == 1, "final capability recovery did not restore all organization states")
     after = generation_snapshot(data)
     require(after["pointer_sha256"] != before["pointer_sha256"], "successful recovery did not switch generations")
     require(len(after["generation_directories"]) == 1, "old derived generations were not reclaimed")
     require(after["manifest"].get("embedding_space") == bundle_manifest["space"]["id"], "active generation is not bound to the release vector space")
     source_information: dict[str, dict[str, Any]] = {}
     with OwnwardRuntime(args.binary, data, environment) as runtime:
-        statuses = [tool(runtime, "ownward_status", {"id": value})["organization"]["status"] for value in [*asset_ids, unavailable_id]]
-        require(statuses == ["ready", "uncertain", "ready"], "final module states differ after restart")
+        statuses = [tool(runtime, "ownward_read", {"id": value, "max_runes": 0})["organization"]["status"] for value in [*asset_ids, unavailable_id]]
+        require(statuses == ["organized", "local_vector_ready", "organized"], "final module states differ after restart")
         search = tool(runtime, "ownward_search", {"query": "Which project needs backup and restoration verification?", "limit": 5})
         require(any("semantic" in item.get("signals", []) for item in search.get("results", [])), "recovered vector capability did not participate in retrieval")
         source_information = {
-            value: tool(runtime, "ownward_read", {"id": value})["information"]
+            value: authoritative_read(runtime, value)
             for value in [*asset_ids, unavailable_id]
         }
         contract["final_statuses"] = statuses
@@ -737,7 +740,7 @@ def _run_verification(
         env=environment,
     )
     require(
-        assets_only_rebuild is not None and assets_only_rebuild.get("pending") == 3 and assets_only_rebuild.get("pending_work") == 3,
+        assets_only_rebuild is not None and assets_only_rebuild.get("local_vector_ready") == 3 and assets_only_rebuild.get("pending_work") == 3,
         f"assets-only full derived rebuild did not restore pending organization work: {assets_only_rebuild}",
     )
     require(
@@ -783,8 +786,8 @@ def _run_verification(
     )
     require(
         restore_result is not None
-        and restore_result.get("organization", {}).get("pending") == 3,
-        "blank restore did not expose assets awaiting current semantic reorganization",
+        and restore_result.get("restored") == str(backup_path) and bool(restore_result.get("system_id")),
+        "blank restore did not confirm the requested archive and restored system identity",
     )
     restored_assets = authoritative_assets_snapshot(restored_data)
     restored_lexical = lexical_index_snapshot(restored_data)
@@ -805,12 +808,12 @@ def _run_verification(
 
     with OwnwardRuntime(args.binary, restored_data, environment) as runtime:
         restored_information = {
-            value: tool(runtime, "ownward_read", {"id": value})["information"]
+            value: authoritative_read(runtime, value)
             for value in [*asset_ids, unavailable_id]
         }
         require(restored_information == source_information, "restored information identity, content, revision, or explicit semantics changed")
-        restore_initial_statuses = [tool(runtime, "ownward_status", {"id": value})["organization"]["status"] for value in [*asset_ids, unavailable_id]]
-        require(restore_initial_statuses == ["pending", "pending", "pending"], "restored assets did not expose the required semantic work")
+        restore_initial_statuses = [tool(runtime, "ownward_read", {"id": value, "max_runes": 0})["organization"]["status"] for value in [*asset_ids, unavailable_id]]
+        require(len(restore_initial_statuses) == 3 and all(state in {"indexing", "local_vector_ready"} for state in restore_initial_statuses), "restored assets did not expose the required semantic work")
         restored_works = tool(runtime, "ownward_semantic_work", {"asset_ids": [*asset_ids, unavailable_id]})["work"]
         require(len(restored_works) == 3, "current semantic capability could not obtain every restored work item")
         restored_by_id = {str(work["asset"]["id"]): work for work in restored_works}
@@ -821,11 +824,11 @@ def _run_verification(
         ]
         restored_organization = tool(runtime, "ownward_semantic_submit_batch", {"submissions": restored_submissions})
         require(
-            [value.get("organization", {}).get("status") for value in restored_organization.get("results", [])] == ["ready", "uncertain", "ready"],
+            [value.get("organization", {}).get("status") for value in restored_organization.get("results", [])] == ["organized", "local_vector_ready", "organized"],
             "current semantic capability did not rebuild restored organization state",
         )
-        restored_statuses = [tool(runtime, "ownward_status", {"id": value})["organization"]["status"] for value in [*asset_ids, unavailable_id]]
-        require(restored_statuses == ["ready", "uncertain", "ready"], "restored organization states differ after semantic reorganization")
+        restored_statuses = [tool(runtime, "ownward_read", {"id": value, "max_runes": 0})["organization"]["status"] for value in [*asset_ids, unavailable_id]]
+        require(restored_statuses == ["organized", "local_vector_ready", "organized"], "restored organization states differ after semantic reorganization")
         rules = tool(runtime, "ownward_rules", {})
         require(isinstance(rules, dict) and str(rules.get("rules", "")).strip(), "restored product did not expose collaboration rules")
         restored_search = tool(runtime, "ownward_search", {"query": "Project Atlas backup and restoration requirement", "limit": 5})
@@ -834,26 +837,26 @@ def _run_verification(
             "content": "Project Atlas restored environment requires a quarterly recovery drill.",
             "source": {"actor": "module-lifecycle", "ref": "post-restore"},
         })
-        created_id = str(created_after_restore["result"]["information"]["id"])
+        created_id = str(created_after_restore["id"])
         created_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [created_id]})["work"][0]
         created_submission = complete_submission(created_work, summary="Quarterly recovery drill", execution="post-restore-create", inferred_context=True)
         created_organized = tool(runtime, "ownward_semantic_submit", {"submission": created_submission})
-        require(created_organized["organization"]["status"] == "ready", "restored environment could not organize a new asset")
+        require(created_organized["organization"]["status"] == "organized", "restored environment could not organize a new asset")
         updated_after_restore = tool(runtime, "ownward_update", {
             "id": created_id,
             "expected_revision": 1,
             "content": "Project Atlas restored environment requires a monthly recovery drill.",
         })
-        require(updated_after_restore["result"]["information"]["revision"] == 2, "restored environment could not update an asset")
+        require(updated_after_restore["revision"] == 2, "restored environment could not update an asset")
         updated_work = tool(runtime, "ownward_semantic_work", {"asset_ids": [created_id]})["work"][0]
         updated_submission = complete_submission(updated_work, summary="Monthly recovery drill", execution="post-restore-update", inferred_context=True)
         updated_organized = tool(runtime, "ownward_semantic_submit", {"submission": updated_submission})
-        require(updated_organized["organization"]["status"] == "ready", "restored environment could not reorganize an updated asset")
-        updated_read = tool(runtime, "ownward_read", {"id": created_id})["information"]
+        require(updated_organized["organization"]["status"] == "organized", "restored environment could not reorganize an updated asset")
+        updated_read = tool(runtime, "ownward_read", {"id": created_id})
         require(updated_read["revision"] == 2 and "monthly recovery drill" in updated_read["content"], "restored update was not durably readable")
 
     with OwnwardRuntime(args.binary, restored_data, environment) as runtime:
-        independent_read = tool(runtime, "ownward_read", {"id": created_id})["information"]
+        independent_read = tool(runtime, "ownward_read", {"id": created_id})
         independent_search = tool(runtime, "ownward_search", {"query": "monthly recovery drill", "limit": 5})
         require(
             independent_read["revision"] == 2 and any(item.get("id") == created_id for item in independent_search.get("results", [])),
@@ -904,7 +907,6 @@ def _run_verification(
     write_json(recovery_path, recovery_contract)
     shutil.rmtree(data)
     shutil.rmtree(restored_data)
-    shutil.rmtree(account_env_root, ignore_errors=True)
     checks = [
         "derived-generation-atomic-switch", "derived-generation-failure-fallback", "old-generation-reclamation",
         "embedding-capability-generation-consistency", "embedding-space-isolation", "embedding-unavailable-safe-degradation",

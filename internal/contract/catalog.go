@@ -43,7 +43,7 @@ var definitions = []Definition{
 	{SemanticCapabilityContract, 1, "对来源绑定的开放内容产生可校验候选判断，不直接写资产或派生状态", []string{"identity", "analyze_work"}, []string{"ownward.semantic-work/v1", "ownward.semantic-submission/v1"}, "internal/contract/semantic.go"},
 	{VectorCapabilityContract, 1, "在声明的同一向量空间中生成文档与查询表示", []string{"space", "embed_documents", "embed_query", "close"}, []string{"ownward.embedding-bundle/v3"}, "internal/contract/vector.go"},
 	{AccessAdapterContract, 2, "把外部协议映射到统一产品能力与直通存量维护，不自行扩充产品语义", []string{"rules", "create", "create_batch", "update", "curate", "purge", "read", "read_with_basis", "check_information", "evidence_search", "evidence_read", "search", "navigate", "semantic_work", "semantic_submit", "semantic_status"}, []string{"mcp/2025-06-18"}, "internal/contract/access.go"},
-	{ProductRulesContract, 1, "向所有接入发布同一套信息范围、检索和沉淀规则", []string{"rules"}, []string{"ownward.product-rules/v1"}, "internal/contract/rules.go"},
+	{ProductRulesContract, 1, "向所有接入发布同一套信息范围、检索和沉淀规则", []string{"rules"}, []string{"ownward.product-rules/v6"}, "internal/contract/rules.go"},
 	{AssemblyContract, 1, "在资源打开前校验当前同进程组合，并以唯一入口显式装配既有产品语义及退化行为", []string{"verify", "open", "close"}, []string{"ownward.composition/v1"}, "internal/composition/manifest.go"},
 }
 

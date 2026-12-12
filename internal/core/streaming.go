@@ -227,7 +227,7 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 	work, _ := resourcebudget.New(workspace, 0)
 	ctx = resourcebudget.WithContext(ctx, work)
 	permission := contract.MaintainPermission
-	if request.Operation == "ownward_status" || request.Operation == "ownward_check" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_purge" {
+	if request.Operation == "ownward_check" || request.Operation == "ownward_rules" || request.Operation == "ownward_read" || request.Operation == "ownward_evidence_search" || request.Operation == "ownward_evidence_read" || request.Operation == "ownward_search" || request.Operation == "ownward_navigate" || request.Operation == "ownward_purge" {
 		permission = contract.ReadPermission
 	}
 	ctx, err = s.Store.BeginAccess(ctx, contract.AuthenticationDigest(ctx), permission)
@@ -264,17 +264,6 @@ func (s *StreamingAssets) executeStream(ctx context.Context, request contract.St
 	}
 	if request.Operation == "ownward_rules" {
 		return s.directJSONResult(ctx, map[string]any{"version": productrules.Version, "rules": CollaborationRules})
-	}
-	if request.Operation == "ownward_status" {
-		id, e := fieldString(args, "id", 256)
-		if e != nil {
-			return nil, e
-		}
-		state, e := s.Organization(id)
-		if e != nil {
-			return nil, e
-		}
-		return s.directJSONResult(ctx, map[string]any{"organization": state})
 	}
 	if request.Operation == "ownward_search" {
 		defer s.beginForegroundSearch()()

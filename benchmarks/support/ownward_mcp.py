@@ -321,6 +321,7 @@ class RuntimeBinding:
     bearer_token: str
     binary: str
     data_directory: str
+    semantic_endpoint: str
 
 
 class OwnwardRuntime:
@@ -417,6 +418,7 @@ class OwnwardRuntime:
         deadline = time.monotonic() + self.startup_seconds
         output = ""
         endpoint = ""
+        semantic_endpoint = ""
         try:
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
@@ -434,12 +436,13 @@ class OwnwardRuntime:
                     continue
                 if isinstance(metadata, dict):
                     endpoint = str(metadata.get("endpoint", "")).strip()
+                    semantic_endpoint = str(metadata.get("semantic_endpoint", "")).strip()
                 break
             if not endpoint.startswith("http://127.0.0.1:"):
                 raise MCPError("Ownward MCP did not publish a loopback endpoint")
             parsed = _loopback_endpoint(endpoint)
-            if parsed.path != "/mcp" or parsed.query:
-                raise MCPError("Ownward did not publish the MCP route")
+            if parsed.path != "/mcp" or parsed.query or semantic_endpoint != endpoint + "/semantic":
+                raise MCPError("Ownward did not publish matching product and semantic routes")
             operation_generation = _fetch_operation_generation(
                 endpoint,
                 self._bearer_token,
@@ -451,11 +454,13 @@ class OwnwardRuntime:
                 self._bearer_token,
                 operation_generation=operation_generation,
             )
-            self.semantic_client = self.client
+            self.semantic_client = StreamableHTTPClient(
+                semantic_endpoint, self.operation_seconds, self._bearer_token, operation_generation=operation_generation
+            )
         except BaseException:
             self.close()
             raise
-        self.binding = RuntimeBinding(endpoint, self._bearer_token, str(self.binary), str(self.data_directory))
+        self.binding = RuntimeBinding(endpoint, self._bearer_token, str(self.binary), str(self.data_directory), semantic_endpoint)
         return self
 
     def close(self) -> None:
@@ -469,6 +474,7 @@ class OwnwardRuntime:
                     # The isolated process is stopped below. A lost grant also expires in storage.
                     pass
             self.semantic_leases.clear()
+            self.semantic_client.close()
             self.semantic_client = None
         if self.client is not None:
             self.client.close()

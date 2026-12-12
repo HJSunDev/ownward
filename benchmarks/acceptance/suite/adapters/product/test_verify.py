@@ -342,20 +342,18 @@ class ProductAdapterTests(unittest.TestCase):
             external_roles={"semantic": {"model": "model", "reasoning_effort": "effort"}},
         ))
         query = verify._query_prompt("question")
-        self.assertIn("successful `ownward_semantic_submit` is mandatory", semantic)
-        self.assertIn("do not exhaustively compare every candidate", semantic)
-        self.assertIn("Do not create a plan or todo list", semantic)
-        self.assertIn("immediately submit complete with no relation", semantic)
-        self.assertIn("Immediately use the semantic tools", semantic)
-        self.assertIn("exactly one top-level argument named `submission`", semantic)
-        self.assertIn('"analysis":{"summary":"<summary>","topics":[],"cues":[],"inferred_contexts":[],"relations":[]}', semantic)
-        self.assertIn("Never move those fields to the tool-call root", semantic)
+        self.assertIn("ownward_semantic_work", semantic)
+        self.assertIn("ownward_semantic_submit using its published schema", semantic)
+        self.assertIn("organization instructions", semantic)
+        self.assertIn("at most twice", semantic)
         self.assertIn("identify every distinct fact requested by the question", query)
         self.assertIn("intermediate or modifying clauses as required parts", query)
         self.assertEqual(3, verify.MAX_SEMANTIC_STAGE_ATTEMPTS)
         self.assertIn("copy only the exact top-level `id` field", query)
         self.assertIn("Never construct, infer, transform, autocomplete, or copy an ID", query)
-        self.assertIn("read each candidate once and answer immediately", query)
+        self.assertIn("use complete, directly usable content when provided with a basis", query)
+        self.assertIn("Read only the missing original material and applicable corrections", query)
+        self.assertIn("stop calling tools as soon as the supporting facts are complete", query)
         self.assertIn("Search again or navigate only when", query)
         self.assertIn("answer_facts[i]", query)
         self.assertIn("Never answer from or paraphrase a search or navigation summary", query)
@@ -372,7 +370,7 @@ class ProductAdapterTests(unittest.TestCase):
         )
         failed = verify.session_trace.ToolCall("ownward_read", {"id": "observed"}, None, True)
         recovered = verify.session_trace.ToolCall(
-            "ownward_read", {"id": "observed"}, {"information": {"id": "observed", "content": "fact"}}, False,
+            "ownward_read", {"id": "observed"}, {"id": "observed", "content": "fact"}, False,
         )
         trace = SimpleNamespace(calls=[search, failed, recovered], bypassed=False)
         self.assertEqual(
@@ -388,7 +386,7 @@ class ProductAdapterTests(unittest.TestCase):
             SimpleNamespace(calls=[summarized, recovered]), ["observed"], ["A paraphrased fact"],
         ))
         second_read = verify.session_trace.ToolCall(
-            "ownward_read", {"id": "second"}, {"information": {"id": "second", "content": "second fact"}}, False,
+            "ownward_read", {"id": "second"}, {"id": "second", "content": "second fact"}, False,
         )
         self.assertFalse(verify._grounded_query_answer(
             SimpleNamespace(calls=[recovered, second_read]), ["observed", "second"], ["second fact", "fact"],
@@ -403,12 +401,12 @@ class ProductAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not observed from an earlier public result"):
                 verify._query_trace_metrics(SimpleNamespace(calls=[search, fabricated], bypassed=False))
         invalid_navigation = verify.session_trace.ToolCall(
-            "ownward_navigate", {"start_ids": ["observed", "missing"]}, None, True,
+            "ownward_navigate", {"ids": ["observed", "missing"]}, None, True,
         )
         with self.assertRaisesRegex(RuntimeError, "not observed from an earlier public result"):
             verify._query_trace_metrics(SimpleNamespace(calls=[search, invalid_navigation], bypassed=False))
         mismatched_read = verify.session_trace.ToolCall(
-            "ownward_read", {"id": "observed"}, {"information": {"id": "other"}}, False,
+            "ownward_read", {"id": "observed"}, {"id": "other"}, False,
         )
         with self.assertRaisesRegex(RuntimeError, "did not bind the requested information ID"):
             verify._query_trace_metrics(SimpleNamespace(calls=[search, mismatched_read], bypassed=False))
@@ -514,8 +512,8 @@ class ProductAdapterTests(unittest.TestCase):
         )
         submit = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         valid = SimpleNamespace(
@@ -534,10 +532,11 @@ class ProductAdapterTests(unittest.TestCase):
             return {"processed": 1, "uncertain": 0}, trace, 2.0
 
         runtime = SimpleNamespace(
-            binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
-            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "ready"}})),
+            binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
+            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "organized"}})),
         )
-        args = SimpleNamespace(stage_timeout=240, codex_model="model")
+        args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(verify, "_run_external_intelligence", side_effect=run):
             root = Path(directory)
             elapsed, identity, evidence = verify._complete_semantic_unit(
@@ -563,8 +562,8 @@ class ProductAdapterTests(unittest.TestCase):
         )
         submit = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         valid = SimpleNamespace(calls=[work, submit], bypassed=False, bypass_operations=(), protocol_operations=())
@@ -579,10 +578,11 @@ class ProductAdapterTests(unittest.TestCase):
             return {"processed": 1, "uncertain": 0}, partial if stage.name == "attempt-001" else valid, 2.0
 
         runtime = SimpleNamespace(
-            binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
-            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "ready"}})),
+            binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
+            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "organized"}})),
         )
-        args = SimpleNamespace(stage_timeout=240, codex_model="model")
+        args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(verify, "_run_external_intelligence", side_effect=run):
             root = Path(directory)
             elapsed, identity, evidence = verify._complete_semantic_unit(
@@ -609,8 +609,8 @@ class ProductAdapterTests(unittest.TestCase):
         )
         submit = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         valid = SimpleNamespace(calls=[work, submit], bypassed=False, bypass_operations=(), protocol_operations=())
@@ -642,10 +642,11 @@ class ProductAdapterTests(unittest.TestCase):
                 return {"processed": 1, "uncertain": 0}, valid, 2.0
 
             runtime = SimpleNamespace(
-                binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
-                client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "ready"}})),
+                binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
+                client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "organized"}})),
             )
-            args = SimpleNamespace(stage_timeout=240, codex_model="model")
+            args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
             with mock.patch.object(verify, "_run_external_intelligence", side_effect=run):
                 elapsed, identity, evidence = verify._complete_semantic_unit(
                     args, runtime, root, root / "semantic-initial" / "unit",
@@ -679,19 +680,20 @@ class ProductAdapterTests(unittest.TestCase):
                 {"type": "item.completed", "item": {
                     "type": "mcp_tool_call", "server": "ownward", "tool": "ownward_semantic_submit",
                     "status": "completed", "error": None,
-                    "arguments": {"submission": {
+                    "arguments": {"submission": {"status": "complete",
                         "work_id": work_id, "asset_id": asset_id, "asset_revision": 1,
                     }},
-                    "result": {"structured_content": {"organization": {"status": "ready"}}},
+                    "result": {"structured_content": {"organization": {"status": "organized"}}},
                 }},
             ]
             (first / "events.jsonl").write_text("\n".join(json.dumps(item) for item in events), encoding="utf-8")
             (first / "stderr.txt").write_text("", encoding="utf-8")
             runtime = SimpleNamespace(
-                binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
-                client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "ready"}})),
+                binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
+                client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "organized"}})),
             )
-            args = SimpleNamespace(stage_timeout=240, codex_model="model")
+            args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
             with mock.patch.object(verify, "_run_external_intelligence") as run:
                 elapsed, identity, evidence = verify._complete_semantic_unit(
                     args, runtime, root, root / "semantic-initial" / "unit",
@@ -715,8 +717,8 @@ class ProductAdapterTests(unittest.TestCase):
         rejected = verify.session_trace.ToolCall("ownward_semantic_submit", {"submission": {}}, None, True)
         successful = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         identity = verify._semantic_trace_identity(SimpleNamespace(calls=[work, rejected, successful]), asset_id, 1)
@@ -740,8 +742,8 @@ class ProductAdapterTests(unittest.TestCase):
         )
         successful = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         trace = SimpleNamespace(calls=[work, successful], bypassed=False)
@@ -756,12 +758,13 @@ class ProductAdapterTests(unittest.TestCase):
                 (stage / "stderr.txt").write_text("", encoding="utf-8")
                 raise verify.ExternalIntelligenceStageTimeout("timeout", trace, 240.0)
 
-            client = SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "ready"}}))
+            client = SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "organized"}}))
             runtime = SimpleNamespace(
-                binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
+                binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
                 client=client,
             )
-            args = SimpleNamespace(stage_timeout=240, codex_model="model")
+            args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
             with mock.patch.object(verify, "_run_external_intelligence", side_effect=timeout):
                 elapsed, identity, evidence = verify._complete_semantic_unit(
                     args, runtime, root, root / "semantic-initial" / "unit", asset_id, 1, time.monotonic() + 300,
@@ -785,10 +788,11 @@ class ProductAdapterTests(unittest.TestCase):
         )
         trace = SimpleNamespace(calls=[work], bypassed=False)
         runtime = SimpleNamespace(
-            binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
-            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "pending"}})),
+            binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
+            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "indexing"}})),
         )
-        args = SimpleNamespace(stage_timeout=240, codex_model="model")
+        args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             verify, "_run_external_intelligence", side_effect=verify.ExternalIntelligenceStageTimeout("timeout", trace, 240.0),
         ):
@@ -809,8 +813,8 @@ class ProductAdapterTests(unittest.TestCase):
         )
         mismatched = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": "other", "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": "other", "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         with self.assertRaisesRegex(RuntimeError, "do not bind"):
@@ -818,16 +822,17 @@ class ProductAdapterTests(unittest.TestCase):
 
         successful = verify.session_trace.ToolCall(
             "ownward_semantic_submit",
-            {"submission": {"work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
-            {"organization": {"status": "ready"}},
+            {"submission": {"status": "complete", "work_id": work_id, "asset_id": asset_id, "asset_revision": 1}},
+            {"organization": {"status": "organized"}},
             False,
         )
         trace = SimpleNamespace(calls=[work, successful], bypassed=False)
         runtime = SimpleNamespace(
-            binding=SimpleNamespace(endpoint="http://127.0.0.1:1", bearer_token="token"),
-            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "pending"}})),
+            binding=SimpleNamespace(endpoint="http://127.0.0.1:1/mcp", semantic_endpoint="http://127.0.0.1:1/mcp/semantic", bearer_token="token"),
+            semantic_client=mock.Mock(),
+            client=SimpleNamespace(call_tool=mock.Mock(return_value={"organization": {"status": "indexing"}})),
         )
-        args = SimpleNamespace(stage_timeout=240, codex_model="model")
+        args = SimpleNamespace(stage_timeout=240, external_provider="fixture", external_roles={"semantic": {"model": "model"}})
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             verify, "_run_external_intelligence", side_effect=verify.ExternalIntelligenceStageTimeout("timeout", trace, 240.0),
         ):
@@ -1468,6 +1473,17 @@ class ProductAdapterTests(unittest.TestCase):
                 self.assertNotEqual(with_postings, without_postings)
             finally:
                 conn2.close()
+
+    def test_isolated_account_does_not_inherit_an_executor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inherited = {"OWNWARD_ORGANIZATION_COMMAND": "unused", "ownward_organization_endpoint": "unset",
+                         "OWNWARD_DATA_DIR": "unused", "KEEP": "fixture"}
+            env = verify.support.isolated_account_environment(inherited, root / "profile")
+            runtime = verify.support.OwnwardRuntime(root / "missing.exe", root / "data", {**env, **inherited})
+            for settings in (env, runtime._prepare_runtime_environment()):
+                self.assertEqual({"KEEP"}, inherited.keys() & settings.keys())
+            runtime.close()
 
     def test_ownward_runtime_isolates_synthetic_host_account_and_cleans_up_on_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

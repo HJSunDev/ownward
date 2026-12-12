@@ -29,7 +29,8 @@ class VerifyTests(unittest.TestCase):
                 CREATE TABLE store_compat(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE payloads(id TEXT PRIMARY KEY, content_bytes INTEGER NOT NULL, details_bytes INTEGER NOT NULL, digest TEXT NOT NULL);
                 CREATE TABLE content_chunks(payload TEXT NOT NULL, part INTEGER NOT NULL, ordinal INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(payload,part,ordinal));
-                CREATE TABLE assets(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE assets(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, lifecycle_state INTEGER NOT NULL DEFAULT 0);
+                CREATE VIEW searchable_assets AS SELECT * FROM assets WHERE lifecycle_state IN (0,1);
                 CREATE TABLE explicit_links(payload TEXT NOT NULL, ordinal INTEGER NOT NULL, target TEXT NOT NULL, qualifies INTEGER NOT NULL, start_rune INTEGER NOT NULL, end_rune INTEGER NOT NULL, PRIMARY KEY(payload,ordinal));
                 CREATE TABLE lexical_documents(payload TEXT PRIMARY KEY, asset TEXT NOT NULL, length INTEGER NOT NULL);
                 CREATE TABLE lexical_payload_ids(id INTEGER PRIMARY KEY, payload TEXT NOT NULL UNIQUE);

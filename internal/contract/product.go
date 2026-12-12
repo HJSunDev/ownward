@@ -17,13 +17,9 @@ var ErrSearchSnapshotChanged = errors.New("检索快照或排序模式已变化�
 // OrganizationState is the stable product-level view of derived organization.
 // It deliberately exposes neither the derived store nor a kernel implementation.
 type OrganizationState struct {
-	Revision          uint64 `json:"revision,omitempty"`
-	ExecutionIdentity string `json:"execution_identity,omitempty"`
-	Relations         string `json:"relations,omitempty"`
-	Status            string `json:"status"`
-	Provider          string `json:"provider,omitempty"`
-	Error             string `json:"error,omitempty"`
-	RequiredAction    string `json:"required_action,omitempty"`
+	Status   string `json:"status"`
+	Revision uint64 `json:"revision,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 type MutationResult struct {
@@ -253,7 +249,3 @@ type OrganizationJobResult struct {
 	Available bool               `json:"available"`
 	Claim     *OrganizationLease `json:"claim,omitempty"`
 }
-
-// DeferredOrganizationV1 opts a capable host into leased organization work.
-// Omission preserves the existing synchronous preparation contract.
-const DeferredOrganizationV1 = "deferred-v1"

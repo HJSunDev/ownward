@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/HJSunDev/ownward/internal/core"
+	"github.com/HJSunDev/ownward/internal/organization"
+	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"io"
 	"net"
 	"net/http"
@@ -22,9 +25,6 @@ import (
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
-	"github.com/HJSunDev/ownward/internal/core"
-	"github.com/HJSunDev/ownward/internal/organization"
-	"github.com/HJSunDev/ownward/internal/rpcstream"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -129,7 +129,7 @@ func protectDataDirectory(dataDir string) error {
 
 // runSharedMCPConnector connects `ownward mcp` stdio to the shared local daemon.
 // It strictly loads ONLY `mcp-service.json` (`bearer_token`) and never reads `mcp-control.json`.
-func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, compositionIdentity string, stdout, stderr io.Writer) error {
+func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, compositionIdentity, role string, stdout, stderr io.Writer) error {
 	descriptor, err := ensureSharedMCPService(ctx, dataDir, binaryVersion, compositionIdentity, stderr)
 	if err != nil {
 		return err
@@ -138,7 +138,7 @@ func runSharedMCPConnector(ctx context.Context, dataDir, binaryVersion, composit
 	if err != nil {
 		return err
 	}
-
+	host.semantic = role == "semantic-worker"
 	host.binaryVersion = binaryVersion
 	host.compositionIdentity = compositionIdentity
 	host.stderr = stderr
@@ -185,7 +185,7 @@ func newConnectorServer(version string, result *mcp.InitializeResult) *mcp.Serve
 	if result != nil {
 		instructions = result.Instructions
 	}
-	return mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 1, Instructions: instructions, Capabilities: &mcp.ServerCapabilities{}})
+	return mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 64, Instructions: instructions, Capabilities: &mcp.ServerCapabilities{}})
 }
 
 func ensureSharedMCPService(ctx context.Context, dataDir, binaryVersion, compositionIdentity string, stderr io.Writer) (*sharedMCPDescriptor, error) {

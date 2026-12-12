@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,40 +53,44 @@ func TestStreamingStorageExposesUnifiedCatalogAndLifecycleTools(t *testing.T) {
 	})
 
 	server := NewStreamingStorage(kernel, "test", scratch, budget, 256*resourcebudget.MiB)
-	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	serverSession, err := server.MCP().Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "catalog-test"}, nil)
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = clientSession.Close()
-		_ = serverSession.Wait()
-	}()
-
-	toolsByName := make(map[string]*mcp.Tool, 17)
-	for tool, err := range clientSession.Tools(ctx, nil) {
+	t.Cleanup(server.Close)
+	host := httptest.NewServer(server.HTTPHandler())
+	t.Cleanup(host.Close)
+	catalog := func(path string) map[string]*mcp.Tool {
+		client := mcp.NewClient(&mcp.Implementation{Name: "catalog-test", Version: "1"}, nil)
+		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: host.URL + path, DisableStandaloneSSE: true}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		toolsByName[tool.Name] = tool
-		if tool.Annotations == nil || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint {
-			t.Fatalf("tool %s must declare closed-world boundary: %#v", tool.Name, tool.Annotations)
+		defer session.Close()
+		tools := make(map[string]*mcp.Tool)
+		for tool, err := range session.Tools(ctx, nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools[tool.Name] = tool
+			if tool.Annotations == nil || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint {
+				t.Fatal("tool is not closed-world", tool.Name)
+			}
+		}
+		return tools
+	}
+	toolsByName := catalog("/mcp")
+	worker := catalog("/mcp/semantic")
+	if len(toolsByName) != 12 || len(worker) != 4 {
+		t.Fatalf("tool counts %d/%d", len(toolsByName), len(worker))
+	}
+	for _, name := range []string{"ownward_semantic_jobs", "ownward_semantic_work", "ownward_semantic_submit", "ownward_semantic_submit_batch"} {
+		if worker[name] == nil || toolsByName[name] != nil {
+			t.Fatal("role collision", name)
 		}
 	}
-	if len(toolsByName) != 17 {
-		t.Fatalf("unexpected tool count: %d", len(toolsByName))
-	}
-	for _, retired := range []string{"ownward_forget_request", "ownward_forget_status"} {
+	for _, retired := range []string{"ownward_forget_request", "ownward_forget_status", "ownward_status"} {
 		if toolsByName[retired] != nil {
 			t.Fatalf("retired tool %s still registered", retired)
 		}
 	}
-	for _, name := range []string{"ownward_rules", "ownward_read", "ownward_check", "ownward_evidence_search", "ownward_evidence_read", "ownward_status", "ownward_search", "ownward_navigate"} {
+	for _, name := range []string{"ownward_rules", "ownward_read", "ownward_check", "ownward_evidence_search", "ownward_evidence_read", "ownward_search", "ownward_navigate"} {
 		if tool := toolsByName[name]; tool == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
 			t.Fatalf("tool %s must be read-only and idempotent: %#v", name, tool)
 		}
@@ -99,7 +104,7 @@ func TestStreamingStorageExposesUnifiedCatalogAndLifecycleTools(t *testing.T) {
 		t.Fatalf("ownward_purge must be declared destructive and idempotent: %#v", tool)
 	}
 
-	semanticSchema, err := json.Marshal(toolsByName["ownward_semantic_submit"].InputSchema)
+	semanticSchema, err := json.Marshal(worker["ownward_semantic_submit"].InputSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +114,7 @@ func TestStreamingStorageExposesUnifiedCatalogAndLifecycleTools(t *testing.T) {
 		}
 	}
 	assertRelationEnums(t, semanticSchema)
-	semanticBatchSchema, err := json.Marshal(toolsByName["ownward_semantic_submit_batch"].InputSchema)
+	semanticBatchSchema, err := json.Marshal(worker["ownward_semantic_submit_batch"].InputSchema)
 	if err != nil {
 		t.Fatal(err)
 	}

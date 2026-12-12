@@ -245,12 +245,3 @@ func ClosedWorldAnnotations(readOnly, destructive, idempotent bool) *mcp.ToolAnn
 		OpenWorldHint:   &openWorld,
 	}
 }
-
-type StatusInput struct {
-	ID string `json:"id" jsonschema:"稳定的信息标识"`
-}
-type StatusOutput struct {
-	Organization contract.OrganizationState `json:"organization"`
-}
-
-const DescStatus = "按稳定信息标识只读查询当前派生组织与本地向量处理状态（pending、ready、uncertain 或 not_enabled）及建议接续动作（如 ownward_semantic_jobs），用于核对长信息语义抽取与向量索引是否已完成，全程零数据库写入。"

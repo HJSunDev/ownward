@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/HJSunDev/ownward/internal/semantics"
 	"io"
 	"net/http"
 	"strconv"
@@ -13,26 +14,23 @@ import (
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
-	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type StorageServer struct {
-	server    *mcp.Server
-	bridge    *rpcstream.HTTPBridge
-	dir       string
-	budget    *resourcebudget.Budget
-	diskBytes int64
+	product, semantic *rpcstream.HTTPBridge
 }
 
 func NewStreamingStorage(service contract.StreamingProduct, version, dir string, budget *resourcebudget.Budget, diskBytes int64) *StorageServer {
 	resourcebudget.LimitRuntime(20 * resourcebudget.MiB)
-	server := mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 1, Instructions: core.CollaborationRules, Capabilities: &mcp.ServerCapabilities{Experimental: map[string]any{"ownward.bounded-storage": map[string]any{"version": 1}}}})
-	s := &StorageServer{server: server, dir: dir, budget: budget, diskBytes: diskBytes}
+	newServer := func(instructions string) *mcp.Server {
+		return mcp.NewServer(&mcp.Implementation{Name: "ownward", Version: version}, &mcp.ServerOptions{PageSize: 1, Instructions: instructions, Capabilities: &mcp.ServerCapabilities{Experimental: map[string]any{"ownward.bounded-storage": map[string]any{"version": 1}}}})
+	}
+	server := newServer(core.CollaborationRules)
+	semantic := newServer("按工作租约读取原文及其完整分页，根据工作单公布的语义契约提交。")
 	registerStream[RulesInput, RulesOutput](server, service, "ownward_rules", DescRules, true, false, true)
-	registerStream[StatusInput, StatusOutput](server, service, "ownward_status", DescStatus, true, false, true)
 	registerStream[CheckInput, CheckOutput](server, service, "ownward_check", DescCheck, true, false, true)
 	registerStream[CreateInput, CreateOutput](server, service, "ownward_create", DescCreate, false, false, false)
 	registerStream[CreateBatchInput, CreateBatchOutput](server, service, "ownward_create_batch", DescCreateBatch, false, false, false)
@@ -41,34 +39,36 @@ func NewStreamingStorage(service contract.StreamingProduct, version, dir string,
 	registerStream[NavigateInput, NavigateOutput](server, service, "ownward_navigate", DescNavigate, true, false, true)
 	registerStream[EvidenceSearchInput, EvidenceSearchOutput](server, service, "ownward_evidence_search", DescEvidenceSearch, true, false, true)
 	registerStream[EvidenceReadInput, EvidenceReadOutput](server, service, "ownward_evidence_read", DescEvidenceRead, true, false, true)
-	registerStream[contract.OrganizationJobRequest, contract.OrganizationJobResult](server, service, "ownward_semantic_jobs", DescSemanticJobs, false, false, false)
-	registerStream[SemanticWorkInput, SemanticWorkOutput](server, service, "ownward_semantic_work", DescSemanticWork, false, false, true)
-	registerStream[SemanticSubmitInput, SemanticSubmitOutput](server, service, "ownward_semantic_submit", DescSemanticSubmit, false, false, true)
-	registerStream[SemanticSubmitBatchInput, SemanticSubmitBatchOutput](server, service, "ownward_semantic_submit_batch", DescSemanticSubmitBatch, false, false, true)
+	registerStream[contract.OrganizationJobRequest, contract.OrganizationJobResult](semantic, service, "ownward_semantic_jobs", DescSemanticJobs, false, false, false)
+	registerStream[SemanticWorkInput, SemanticWorkOutput](semantic, service, "ownward_semantic_work", DescSemanticWork, false, false, true)
+	registerStream[SemanticSubmitInput, SemanticSubmitOutput](semantic, service, "ownward_semantic_submit", DescSemanticSubmit, false, false, true)
+	registerStream[SemanticSubmitBatchInput, SemanticSubmitBatchOutput](semantic, service, "ownward_semantic_submit_batch", DescSemanticSubmitBatch, false, false, true)
 	registerStream[UpdateInput, UpdateOutput](server, service, "ownward_update", DescUpdate, false, false, false)
 	registerStream[CurateInput, CurateOutput](server, service, "ownward_curate", DescCurate, false, false, false)
 	registerStream[PurgeInput, PurgeOutput](server, service, "ownward_purge", DescPurge, false, true, false)
-	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true})
-	s.bridge = rpcstream.HTTP(h, dir, budget, resourcebudget.NewDisk(diskBytes), 64)
-	b := s.bridge
-	if receiver, ok := service.(interface {
-		ConfirmSemanticPage(context.Context, string) error
-	}); ok {
-		b.ConfirmSemanticPage = receiver.ConfirmSemanticPage
+	disk := resourcebudget.NewDisk(diskBytes)
+	newBridge := func(panel *mcp.Server, backlog int) *rpcstream.HTTPBridge {
+		h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return panel }, &mcp.StreamableHTTPOptions{JSONResponse: true})
+		b := rpcstream.HTTP(h, dir, budget, disk, backlog, panel == semantic)
+		if receiver, ok := service.(interface {
+			ConfirmSemanticPage(context.Context, string) error
+		}); ok {
+			b.ConfirmSemanticPage = receiver.ConfirmSemanticPage
+		}
+		if authority, ok := service.(interface {
+			VerifyDeliveryLease(context.Context, contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error)
+		}); ok {
+			b.Delivery = authority.VerifyDeliveryLease
+		}
+		if holder, ok := service.(interface {
+			PinDelivery(context.Context, string) (io.Closer, error)
+		}); ok {
+			b.PinDelivery = holder.PinDelivery
+		}
+		panel.AddReceivingMiddleware(b.Middleware)
+		return b
 	}
-	if authority, ok := service.(interface {
-		VerifyDeliveryLease(context.Context, contract.DeliveryLeaseRequest) (contract.DeliveryLeaseResponse, error)
-	}); ok {
-		b.Delivery = authority.VerifyDeliveryLease
-	}
-	if holder, ok := service.(interface {
-		PinDelivery(context.Context, string) (io.Closer, error)
-	}); ok {
-		b.PinDelivery = holder.PinDelivery
-	}
-
-	server.AddReceivingMiddleware(s.bridge.Middleware)
-	return s
+	return &StorageServer{product: newBridge(server, 64), semantic: newBridge(semantic, 16)}
 }
 
 func registerStream[T, O any](server *mcp.Server, service contract.StreamingProduct, name, description string, read, destructive, idempotent bool) {
@@ -199,16 +199,6 @@ func registerStream[T, O any](server *mcp.Server, service contract.StreamingProd
 	})
 }
 
-func (s *StorageServer) MCP() *mcp.Server          { return s.server }
-func (s *StorageServer) HTTPHandler() http.Handler { return s.bridge }
-func (s *StorageServer) RunIO(ctx context.Context, input io.ReadCloser, output io.WriteCloser) error {
-	scope := rpcstream.New(s.dir, s.budget, s.diskBytes)
-	defer scope.Close()
-	return s.server.Run(rpcstream.WithScope(ctx, scope), &rpcstream.IO{Scope: scope, Reader: input, Writer: output})
-}
-
-func (s *StorageServer) Close() { s.bridge.Close() }
-
 func setProductBounds(schema *jsonschema.Schema, name string) {
 	items := func(field string, low, high int) {
 		if v := schema.Properties[field]; v != nil {
@@ -250,3 +240,21 @@ func setProductBounds(schema *jsonschema.Schema, name string) {
 		items("bases", 1, 64)
 	}
 }
+
+func (s *StorageServer) HTTPHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values("Origin")) > 0 {
+			http.Error(w, "origin not supported", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case rpcstream.ProductPath, rpcstream.ProductRelayPath:
+			s.product.ServeHTTP(w, r)
+		case rpcstream.SemanticPath, rpcstream.SemanticRelayPath:
+			s.semantic.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+func (s *StorageServer) Close() { s.product.Close(); s.semantic.Close() }
