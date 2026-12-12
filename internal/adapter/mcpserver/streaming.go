@@ -13,6 +13,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/rpcstream"
+	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -156,6 +157,10 @@ func registerStream[T, O any](server *mcp.Server, service contract.StreamingProd
 		buildOnce := func(execCtx context.Context) (*mcp.CallToolResult, error) {
 			result, e := call.Execute(execCtx, service)
 			if e != nil {
+				var invalid *semantics.ValidationError
+				if errors.As(e, &invalid) {
+					return &mcp.CallToolResult{IsError: true, StructuredContent: invalid, Content: []mcp.Content{&mcp.TextContent{Text: invalid.Error()}}}, nil
+				}
 				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: e.Error()}}}, nil
 			}
 			out, e := call.Result(execCtx, func(w io.Writer) error {

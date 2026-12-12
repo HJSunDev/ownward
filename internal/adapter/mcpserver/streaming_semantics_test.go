@@ -39,7 +39,13 @@ func TestStreamingSemanticEndToEnd(t *testing.T) {
 	id := created.ID
 	var work SemanticWorkOutput
 	f.decode(f.call("ownward_semantic_work", "work", map[string]any{"asset_ids": []string{id}}), &work)
-	if len(work.Work) != 1 || work.Work[0].Asset.Content != text {
+	var delivered strings.Builder
+	if len(work.Work) == 1 {
+		for _, p := range work.Work[0].Passages {
+			delivered.WriteString(p.Text)
+		}
+	}
+	if len(work.Work) != 1 || delivered.String() != text || !work.Work[0].TargetComplete {
 		t.Fatalf("missing source work: %+v", work)
 	}
 	w := work.Work[0]
@@ -47,7 +53,7 @@ func TestStreamingSemanticEndToEnd(t *testing.T) {
 	sub.Analysis.Organization.Links = []semantics.GroundedLink{}
 	var accepted SemanticSubmitOutput
 	f.decode(f.call("ownward_semantic_submit", "submit", map[string]any{"submission": sub}), &accepted)
-	if accepted.Organization.Status != "ready" {
+	if accepted.Organization.Status != "organized" {
 		t.Fatalf("not ready: %+v", accepted)
 	}
 	var replay SemanticSubmitOutput
@@ -78,5 +84,30 @@ func TestStreamingSemanticEndToEnd(t *testing.T) {
 	}
 	if out := f.call("ownward_semantic_submit", "stale", map[string]any{"submission": sub}); !out.IsError {
 		t.Fatal("stale work accepted")
+	}
+}
+
+func TestMCPPagedSelectorValidation(t *testing.T) {
+	f := newStreamReplayFixture(t, streamTestVector{})
+	var made CreateOutput
+	f.decode(f.call("ownward_create", "passage-source", map[string]any{"content": "first source\nsecond source\n"}), &made)
+	id := made.ID
+	var work SemanticWorkOutput
+	f.decode(f.call("ownward_semantic_work", "", map[string]any{"asset_ids": []string{id}}), &work)
+	if len(work.Work) != 1 || len(work.Work[0].Passages) != 2 {
+		t.Fatal("missing numbered passages")
+	}
+	i := 1
+	end := 2
+	sub := semantics.Submission{Schema: semantics.SubmissionSchema, WorkID: work.Work[0].ID, AssetID: id, Revision: 1, Status: semantics.SubmissionComplete, Capability: semantics.Capability{ID: "fixture", Version: "1"}, Analysis: semantics.Analysis{Summary: "second source", Organization: &semantics.Organization{Schema: semantics.OrganizationSchema, Units: []semantics.SemanticUnit{{ID: "unit", PassageStart: &i, PassageEnd: &end}}, Links: []semantics.GroundedLink{}}}}
+	rejected := f.call("ownward_semantic_submit", "", map[string]any{"submission": sub})
+	if !rejected.IsError || rejected.StructuredContent == nil {
+		t.Fatalf("invalid ranges need a structured correction: %+v", rejected)
+	}
+	end = 1
+	var accepted SemanticSubmitOutput
+	f.decode(f.call("ownward_semantic_submit", "", map[string]any{"submission": sub}), &accepted)
+	if accepted.Organization.Status != "organized" {
+		t.Fatal(accepted)
 	}
 }

@@ -1,6 +1,7 @@
 package semantics
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,29 +17,36 @@ const OrganizationSchema = "ownward.organization/v2"
 
 // Organization 是可重建的原文组织；字段仅承接外部智能的判断。
 type Organization struct {
-	Schema   string         `json:"schema"`
-	Snapshot string         `json:"snapshot,omitempty"`
-	Units    []SemanticUnit `json:"units"`
-	Links    []GroundedLink `json:"links"`
+	InferredContexts []InferredContext `json:"inferred_contexts,omitempty"`
+	Schema           string            `json:"schema"`
+	Snapshot         string            `json:"snapshot,omitempty"`
+	Units            []SemanticUnit    `json:"units"`
+	Links            []GroundedLink    `json:"links"`
 }
 
 type SemanticUnit struct {
-	ID        string                `json:"id"`
-	Statement string                `json:"statement,omitempty"`
-	Selector  domain.TextSelector   `json:"selector,omitempty"`
-	Context   []domain.TextSelector `json:"context,omitempty"`
-	Mentions  []Mention             `json:"mentions,omitempty"`
+	PassageStart *int                  `json:"passage_start,omitempty"`
+	PassageEnd   *int                  `json:"passage_end,omitempty"`
+	ID           string                `json:"id"`
+	Statement    string                `json:"statement,omitempty"`
+	Selector     domain.TextSelector   `json:"selector,omitempty"`
+	Context      []domain.TextSelector `json:"context,omitempty"`
+	Mentions     []Mention             `json:"mentions,omitempty"`
 }
 
 type Mention struct {
-	ID       string              `json:"id"`
-	Name     string              `json:"name"`
-	Role     string              `json:"role,omitempty"`
-	Selector domain.TextSelector `json:"selector,omitempty"`
+	PassageStart *int                `json:"passage_start,omitempty"`
+	PassageEnd   *int                `json:"passage_end,omitempty"`
+	ID           string              `json:"id"`
+	Name         string              `json:"name"`
+	Role         string              `json:"role,omitempty"`
+	Selector     domain.TextSelector `json:"selector,omitempty"`
 }
 
 // GraphEndpoint 可引用原资产或一个已发布的单元/提及，引用始终携带原文入口。
 type GraphEndpoint struct {
+	PassageStart       *int                `json:"passage_start,omitempty"`
+	PassageEnd         *int                `json:"passage_end,omitempty"`
 	ObjectName         string              `json:"object_name,omitempty"`
 	ObjectRole         string              `json:"object_role,omitempty"`
 	AssetID            string              `json:"asset_id"`
@@ -101,6 +109,9 @@ func NormalizeOrganization(asset domain.Information, value *Organization, candid
 		return nil, nil
 	}
 	result := CloneOrganization(value)
+	if e := resolveTypedPassages(asset, candidates, result); e != nil {
+		return nil, e
+	}
 	if result.Schema != OrganizationSchema || len(result.Units) > 128 || len(result.Links) > 128 {
 		return nil, errors.New("关系组织格式或工作量无效")
 	}
@@ -379,4 +390,87 @@ func normalizeEndpoint(endpoint *GraphEndpoint, candidates map[string]Candidate)
 		ids = append(ids, unit.ID)
 	}
 	return fmt.Errorf("资产 %q 未声明单元 %q；可用 unit_id: %v。原文引用应使用 selector 并省略 unit_id/mention_id", endpoint.AssetID, endpoint.UnitID, ids)
+}
+
+// The detached Go adapter accepts the same range syntax when it has the
+// referenced text; the store-backed streaming adapter resolves larger inputs on disk.
+func resolveTypedPassages(asset domain.Information, candidates []Candidate, org *Organization) error {
+	resolve := func(id, pointer string, first, last **int, selector *domain.TextSelector) error {
+		if *first == nil && *last == nil {
+			return nil
+		}
+		invalid := func(reason string) error {
+			return &ValidationError{Pointer: pointer, Message: reason, Hint: "使用工作包的段落编号或原文 selector"}
+		}
+		if *first == nil || *last == nil || **first < 0 || **last < **first || selector.Exact != "" || selector.Prefix != "" || selector.Suffix != "" {
+			return invalid("定位范围不完整或冲突")
+		}
+		body := asset.Content
+		if id != asset.ID {
+			found := false
+			for _, c := range candidates {
+				if c.ID == id {
+					body = c.Content
+					found = true
+					break
+				}
+			}
+			if !found {
+				return invalid("缺少该资产原文")
+			}
+		}
+		start, end, _, e := PassageBounds(context.Background(), strings.NewReader(body), **first, **last)
+		if e != nil {
+			return invalid(e.Error())
+		}
+		runes := []rune(body)
+		exact := string(runes[start:end])
+		for margin := int64(0); ; margin = max(16, 2*margin) {
+			lo, hi := max(0, start-margin), min(int64(len(runes)), end+margin)
+			sel := domain.TextSelector{Exact: exact, Prefix: string(runes[lo:start]), Suffix: string(runes[end:hi])}
+			a, b, e := sel.Resolve(body)
+			if e == nil && int64(a) == start && int64(b) == end {
+				*selector = sel
+				*first = nil
+				*last = nil
+				return nil
+			}
+			if lo == 0 && hi == int64(len(runes)) {
+				return invalid("段落无法唯一定位")
+			}
+		}
+	}
+	for i := range org.Units {
+		u := &org.Units[i]
+		path := fmt.Sprintf("/analysis/organization/units/%d", i)
+		if e := resolve(asset.ID, path, &u.PassageStart, &u.PassageEnd, &u.Selector); e != nil {
+			return e
+		}
+		for j := range u.Mentions {
+			m := &u.Mentions[j]
+			if e := resolve(asset.ID, fmt.Sprintf("%s/mentions/%d", path, j), &m.PassageStart, &m.PassageEnd, &m.Selector); e != nil {
+				return e
+			}
+		}
+	}
+	for i := range org.Links {
+		l := &org.Links[i]
+		path := fmt.Sprintf("/analysis/organization/links/%d", i)
+		for _, pair := range []struct {
+			ep   *GraphEndpoint
+			name string
+		}{{&l.Source, "source"}, {&l.Target, "target"}} {
+			v := pair.ep
+			if e := resolve(v.AssetID, path+"/"+pair.name, &v.PassageStart, &v.PassageEnd, &v.Selector); e != nil {
+				return e
+			}
+		}
+		for j := range l.Conditions {
+			v := &l.Conditions[j]
+			if e := resolve(v.AssetID, fmt.Sprintf("%s/conditions/%d", path, j), &v.PassageStart, &v.PassageEnd, &v.Selector); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
 }

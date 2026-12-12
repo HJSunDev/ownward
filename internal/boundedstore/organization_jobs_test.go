@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -313,5 +314,101 @@ func TestOrganizationBackgroundLimitFairnessAndControlRevisionAdvance(t *testing
 	}
 	if e = s.CheckOrganizationExecution(WithOrganizationExecution(fresh, "b", next.Lease), "b"); !errors.Is(e, ErrOrganizationLease) {
 		t.Fatal("stale revision work remained valid", e)
+	}
+}
+
+func TestOrganizationBudgetSurvivesLeaseReplacement(t *testing.T) {
+	s, ctx := organizationJobFixture(t)
+	putOrganizationJob(t, s, ctx, "budget", 1)
+	claim := func(id string) *contract.OrganizationLease {
+		l, e := s.ClaimOrganization(ctx, "budget", id, 120)
+		if e != nil || l == nil {
+			t.Fatal(l, e)
+		}
+		return l
+	}
+	release := func(l *contract.OrganizationLease) {
+		if _, e := s.ChangeOrganizationLease(ctx, l.AssetID, l.Lease, 120, true); e != nil {
+			t.Fatal(e)
+		}
+	}
+	policy := contract.OrganizationExecutionPolicy{TimeoutSeconds: 60, MaxAttempts: 2, MaxSubmissions: 2, MaxTokens: 100}
+	l := claim("first")
+	r, e := s.ReserveOrganizationCall(ctx, *l, policy)
+	if e != nil || r.Limit != 100 {
+		t.Fatal(r, e)
+	}
+	if e = s.SettleOrganizationCall(ctx, *l, r, 40); e != nil {
+		t.Fatal(e)
+	}
+	release(l)
+	l = claim("second")
+	r, e = s.ReserveOrganizationCall(ctx, *l, policy)
+	if e != nil || r.Limit != 60 || r.Attempt != 2 {
+		t.Fatal(r, e)
+	}
+	// A lost execution cannot refund a cost with no confirmed usage.
+	release(l)
+	l = claim("third")
+	if _, e = s.ReserveOrganizationCall(ctx, *l, policy); !errors.Is(e, ErrOrganizationBudget) {
+		t.Fatal(e)
+	}
+	if e = s.BlockOrganization(ctx, *l, true); e != nil {
+		t.Fatal(e)
+	}
+	if ready, e := s.WaitOrganization(ctx, l.AssetID, 0); e != nil || ready {
+		t.Fatal(ready, e)
+	}
+}
+
+func TestBaseVectorCohortUsesKeysetOrder(t *testing.T) {
+	s, ctx := organizationJobFixture(t)
+	err := s.view(ctx, func(q queryer) error {
+		rows, e := q.QueryContext(ctx, "EXPLAIN QUERY PLAN "+baseVectorCohortSQL, 0, "asset", time.Now().UnixMilli(), 1)
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if e = rows.Scan(&id, &parent, &unused, &detail); e != nil {
+				return e
+			}
+			if strings.Contains(detail, "TEMP B-TREE FOR ORDER BY") {
+				t.Errorf("base vector cohort would repeatedly sort on each page: %s", detail)
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCandidateJobWaitsForItsGeneration(t *testing.T) {
+	s, ctx := organizationJobFixture(t)
+	putOrganizationJob(t, s, ctx, "future", 1)
+	g, _, e := s.Generation(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.write(ctx, func(tx *sql.Tx) error {
+		_, e := tx.ExecContext(ctx, "UPDATE semantic_jobs SET reason=? WHERE asset='future'", "rebuild:"+g+"-next")
+		return e
+	}); e != nil {
+		t.Fatal(e)
+	}
+	ids, e := s.PendingAssets(ctx, 4)
+	if e != nil || len(ids) != 0 {
+		t.Fatal(ids, e)
+	}
+	claim, e := s.ClaimOrganization(ctx, "future", "premature", 30)
+	if e != nil || claim != nil {
+		t.Fatal(claim, e)
+	}
+	ready, e := s.WaitOrganization(ctx, "future", 0)
+	if e != nil || ready {
+		t.Fatal(ready, e)
 	}
 }

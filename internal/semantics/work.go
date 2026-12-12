@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/HJSunDev/ownward/internal/domain"
 )
@@ -27,6 +29,18 @@ const (
 // Work 是内核交给外部语义能力的有界工作单元。它只包含当前资产和候选上下文，
 // 不包含用户正在执行的任务、检索问题或验收答案。
 type Work struct {
+	OmittedCandidateIDs []string  `json:"omitted_candidate_ids,omitempty"`
+	SourceEpoch         uint64    `json:"source_epoch,omitempty"`
+	Passages            []Passage `json:"passages"`
+	TotalPassages       int       `json:"total_passages"`
+	TotalRunes          int64     `json:"total_runes"`
+	PageStartRune       int64     `json:"page_start_rune"`
+	PageEndRune         int64     `json:"page_end_rune"`
+	CoveredEndRune      int64     `json:"covered_end_rune"`
+	TargetComplete      bool      `json:"target_complete"`
+	NextPassageOffset   *int      `json:"next_passage_offset,omitempty"`
+	Omitted             []string  `json:"omitted_fields,omitempty"`
+
 	Schema                   string             `json:"schema"`
 	ID                       string             `json:"id"`
 	Generation               string             `json:"generation"`
@@ -55,6 +69,8 @@ type CandidateReference struct {
 // exact work and candidate identities without duplicating authoritative asset
 // content in derived state.
 type WorkReference struct {
+	TargetPassages *int                 `json:"target_passages,omitempty"`
+	TargetRunes    *int64               `json:"target_runes,omitempty"`
 	Schema         string               `json:"schema"`
 	ID             string               `json:"id"`
 	Generation     string               `json:"generation"`
@@ -154,15 +170,35 @@ func (w Work) Validate() error {
 	if w.Schema != WorkSchema || strings.TrimSpace(w.ID) == "" || strings.TrimSpace(w.Generation) == "" || w.CreatedAt.IsZero() {
 		return errors.New("语义工作元数据无效")
 	}
-	if err := w.Asset.Validate(); err != nil {
-		return fmt.Errorf("语义工作资产无效: %w", err)
+	if w.Passages == nil {
+		if e := w.Asset.Validate(); e != nil {
+			return fmt.Errorf("语义工作资产无效: %w", e)
+		}
+	} else {
+		if e := w.Asset.ValidateMetadata(); e != nil {
+			return fmt.Errorf("语义工作资产无效: %w", e)
+		}
+		if w.TotalPassages < 0 || w.CoveredEndRune < 0 || w.CoveredEndRune > w.TotalRunes || w.PageStartRune < 0 || w.PageEndRune > w.TotalRunes || w.TargetComplete != (w.CoveredEndRune == w.TotalRunes) {
+			return errors.New("语义工作覆盖状态无效")
+		}
+		end := w.PageStartRune
+		for i, p := range w.Passages {
+			n := int64(utf8.RuneCountInString(p.Text))
+			if p.Index < 0 || p.Index >= w.TotalPassages || (i > 0 && p.Index != w.Passages[i-1].Index+1) || p.StartRune != end || n < 1 || n > 2048 || p.EndRune != end+n {
+				return errors.New("工作包段落与正文位置不符")
+			}
+			end = p.EndRune
+		}
+		if end != w.PageEndRune || len(w.Passages) == 0 && w.TotalRunes != 0 {
+			return errors.New("工作包未交付有效的目标区间")
+		}
 	}
 	if len(w.Candidates) > 32 {
 		return errors.New("语义工作候选超过限制")
 	}
 	seen := make(map[string]struct{}, len(w.Candidates))
 	for _, candidate := range w.Candidates {
-		if strings.TrimSpace(candidate.ID) == "" || candidate.Revision == 0 || candidate.ID == w.Asset.ID || strings.TrimSpace(candidate.Content) == "" {
+		if strings.TrimSpace(candidate.ID) == "" || candidate.Revision == 0 || candidate.ID == w.Asset.ID {
 			return errors.New("语义工作候选无效")
 		}
 		if _, exists := seen[candidate.ID]; exists {
@@ -180,20 +216,20 @@ func ReferenceWork(work Work) (WorkReference, error) {
 	reference := WorkReference{
 		Schema: WorkReferenceSchema, ID: work.ID, Generation: work.Generation,
 		AssetID: work.Asset.ID, Revision: work.Asset.Revision, CreatedAt: work.CreatedAt,
-		TargetSnapshot: work.TargetSnapshot,
-		Candidates:     make([]CandidateReference, 0, len(work.Candidates)),
+		TargetSnapshot: work.TargetSnapshot, SourceEpoch: work.SourceEpoch,
+		Candidates: make([]CandidateReference, 0, len(work.Candidates)),
 	}
 	if work.Previous != nil {
 		previous := *work.Previous
 		reference.Previous = &previous
 	}
 	for _, candidate := range work.Candidates {
-		snapshot := ""
+		snapshot := candidate.OrganizationSnapshot
 		if candidate.Organization != nil {
 			snapshot = candidate.Organization.Snapshot
 		}
 		reference.Candidates = append(reference.Candidates, CandidateReference{
-			ID: candidate.ID, Revision: candidate.Revision, Similarity: candidate.Similarity,
+			ID: candidate.ID, Revision: candidate.Revision, Similarity: candidate.Similarity, SourceEpoch: candidate.SourceEpoch,
 			OrganizationSnapshot: snapshot,
 		})
 	}
@@ -297,6 +333,16 @@ func NormalizeSubmissionFields(reference WorkReference, asset domain.Information
 }
 
 func normalizeSubmission(workID string, asset domain.Information, candidatesList []CandidateReference, value Submission, acceptedAt time.Time) (Submission, error) {
+	if org := value.Analysis.Organization; org != nil && org.InferredContexts != nil {
+		if value.Analysis.Contexts != nil && !slices.Equal(value.Analysis.Contexts, org.InferredContexts) {
+			return Submission{}, &ValidationError{Pointer: "/analysis/inferred_contexts", Message: "conflicting inferred contexts", Hint: "provide one set of inferred contexts"}
+		}
+		value.Analysis.Contexts = org.InferredContexts
+		graph := *org
+		graph.InferredContexts = nil
+		value.Analysis.Organization = &graph
+	}
+
 	if value.Schema != SubmissionSchema || value.WorkID != workID || value.AssetID != asset.ID || value.Revision != asset.Revision {
 		return Submission{}, errors.New("语义结果与当前工作不一致")
 	}
@@ -387,3 +433,11 @@ func submissionDigest(value Submission) (string, error) {
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:]), nil
 }
+
+type ValidationError struct {
+	Pointer string `json:"pointer"`
+	Message string `json:"message"`
+	Hint    string `json:"hint"`
+}
+
+func (e *ValidationError) Error() string { v, _ := json.Marshal(e); return string(v) }

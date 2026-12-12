@@ -2,6 +2,7 @@ package semantics
 
 import (
 	"github.com/HJSunDev/ownward/internal/domain"
+	"math"
 	"strings"
 	"testing"
 )
@@ -133,5 +134,23 @@ func TestImplicitMentionPreservesOriginalCaseAndRejectsAmbiguity(t *testing.T) {
 	org.Units[0].Mentions[0].Name = "unknown"
 	if _, err := NormalizeOrganization(asset, org, nil); err == nil {
 		t.Fatal("invented name accepted")
+	}
+}
+
+func TestAnalysisNormalizationRetainsContextOfEvidence(t *testing.T) {
+	quote := "The archive inspection was deferred. " + strings.Repeat("Context for the decision. ", 9) + "Only the south wing was reopened."
+	source := domain.Information{Content: quote}
+	analysis := NormalizeAnalysis(source, Analysis{Cues: []Cue{{Text: quote, Kind: "decision"}}})
+	if len(analysis.Cues) != 1 || analysis.Cues[0].Text != quote {
+		t.Fatal("normalization detached a bounded quote from its original condition")
+	}
+}
+
+func TestAnalysisNormalizationDiscardsInvalidConfidence(t *testing.T) {
+	analysis := normalizeAnalysis(domain.Information{Content: "content"}, Analysis{
+		Contexts: []InferredContext{{Key: "project", Value: "Ownward", Confidence: math.NaN(), Evidence: "evidence"}},
+	})
+	if len(analysis.Contexts) != 0 {
+		t.Fatalf("non-finite context confidence was retained: %#v", analysis.Contexts)
 	}
 }

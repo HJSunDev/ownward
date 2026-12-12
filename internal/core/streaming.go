@@ -30,6 +30,9 @@ func marshalDerivedRecordBytes(rec derived.Record) ([]byte, error) {
 // StreamingAssets 是新存储格式的资产执行端口；存储格式交付前不切换旧用户资料。
 type StreamingAssets struct {
 	locators         locatorPool
+	pageStartsMu     sync.Mutex
+	pageStarts       [32]semanticPageAnchor
+	pageStartNext    int
 	Store            *boundedstore.Store
 	Budget           *resourcebudget.Budget
 	Scratch          string

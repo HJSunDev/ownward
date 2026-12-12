@@ -22,11 +22,12 @@ type semanticResolver struct {
 	documents  map[string]*streamjson.Document
 }
 
-func (r *semanticResolver) close() {
-	r.streamingTexts.close()
+func (r *semanticResolver) close() error {
+	err := r.streamingTexts.close()
 	for _, d := range r.documents {
-		d.Close()
+		err = errors.Join(err, d.Close())
 	}
+	return err
 }
 func (r *semanticResolver) Whole(id string) (semanticstream.Text, error) {
 	body, e := r.body(id)
@@ -63,7 +64,9 @@ func (r *semanticResolver) Candidate(id string, wanted semanticstream.Text) (uin
 		return ref.Revision, nil, nil
 	}
 	for key, doc := range r.documents {
-		doc.Close()
+		if err := resourcebudget.CloseOwned(doc.Close); err != nil {
+			return 0, nil, err
+		}
 		delete(r.documents, key)
 	}
 	v, e := r.s.Store.CurrentOrganization(r.ctx, r.generation, id)
@@ -84,12 +87,12 @@ func (r *semanticResolver) Candidate(id string, wanted semanticstream.Text) (uin
 	}
 	a, _, e := doc.Root().Field("analysis")
 	if e != nil {
-		doc.Close()
+		resourcebudget.CloseInto(&e, doc.Close)
 		return 0, nil, e
 	}
 	o, _, e := a.Field("organization")
 	if e != nil {
-		doc.Close()
+		resourcebudget.CloseInto(&e, doc.Close)
 		return 0, nil, e
 	}
 	org := &semanticstream.Organization{Schema: semantics.OrganizationSchema, Snapshot: ref.OrganizationSnapshot}
@@ -113,7 +116,7 @@ func (r *semanticResolver) Candidate(id string, wanted semanticstream.Text) (uin
 		return true, nil
 	})
 	if e != nil {
-		doc.Close()
+		resourcebudget.CloseInto(&e, doc.Close)
 		return 0, nil, e
 	}
 	r.documents[id] = doc
@@ -225,6 +228,39 @@ func (r *semanticResolver) Mention(id string, u semanticstream.Unit, name semant
 		}
 		if width >= int64(body.length) {
 			return semanticstream.Selector{}, errors.New("对象定位不能唯一恢复")
+		}
+	}
+}
+
+func (r *semanticResolver) PassageSelector(id string, first, last int) (semanticstream.Selector, error) {
+	body, e := r.body(id)
+	if e != nil {
+		return semanticstream.Selector{}, e
+	}
+	src, e := body.Open(r.ctx)
+	if e != nil {
+		return semanticstream.Selector{}, e
+	}
+	defer src.Close()
+	start, end, total, e := semantics.PassageBounds(r.ctx, src, first, last)
+	if e != nil {
+		return semanticstream.Selector{}, e
+	}
+	slice := func(a, b int64) semanticstream.Text {
+		return semanticstream.Text{Source: runeSliceSource{body: body, start: a, end: b}}
+	}
+	for margin := int64(0); ; margin = max(16, margin*2) {
+		left, right := max(0, start-margin), min(total, end+margin)
+		sel := semanticstream.Selector{Exact: slice(start, end), Prefix: slice(left, start), Suffix: slice(end, right)}
+		span, err := r.Resolve(id, sel)
+		if err == nil && span.Start == start && span.End == end {
+			return sel, nil
+		}
+		if r.ctx.Err() != nil {
+			return semanticstream.Selector{}, r.ctx.Err()
+		}
+		if left == 0 && right == total {
+			return semanticstream.Selector{}, errors.New("段落不能形成唯一的原文定位")
 		}
 	}
 }

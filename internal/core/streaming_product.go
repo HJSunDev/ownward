@@ -18,9 +18,7 @@ import (
 )
 
 var _ contract.ProductCapability = (*StreamingAssets)(nil)
-
 var _ contract.SearchPageCapability = (*StreamingAssets)(nil)
-
 var _ contract.KernelLifecycle = (*StreamingAssets)(nil)
 
 func readResultValue(ctx context.Context, r *contract.StreamResult, out any) (err error) {
@@ -65,9 +63,7 @@ func streamValue[T any](ctx context.Context, s *StreamingAssets, operation strin
 	}
 	return out, e
 }
-
 func (s *StreamingAssets) Rules(context.Context) string { return CollaborationRules }
-
 func createValue(v contract.CreateInput) map[string]any {
 	out := map[string]any{"content": v.Content, "contexts": v.Contexts, "explicit_relations": v.Relations, "source": v.Source}
 	if strings.TrimSpace(v.ClientOperationID) != "" {
@@ -75,11 +71,9 @@ func createValue(v contract.CreateInput) map[string]any {
 	}
 	return out
 }
-
 func (s *StreamingAssets) Create(ctx context.Context, v contract.CreateInput) (contract.MutationResult, error) {
 	return streamValue[contract.MutationResult](ctx, s, "ownward_create", createValue(v))
 }
-
 func (s *StreamingAssets) CreateBatch(ctx context.Context, v []contract.CreateInput) ([]contract.MutationBatchResult, error) {
 	items := make([]map[string]any, len(v))
 	for i, x := range v {
@@ -91,7 +85,6 @@ func (s *StreamingAssets) CreateBatch(ctx context.Context, v []contract.CreateIn
 	}](ctx, s, "ownward_create_batch", map[string]any{"items": items})
 	return out.Results, e
 }
-
 func (s *StreamingAssets) Update(ctx context.Context, v contract.UpdateInput) (contract.MutationResult, error) {
 	input := map[string]any{"id": v.ID, "expected_revision": v.ExpectedRevision}
 	if v.Patches != nil {
@@ -117,7 +110,6 @@ func (s *StreamingAssets) Update(ctx context.Context, v contract.UpdateInput) (c
 	}
 	return streamValue[contract.MutationResult](ctx, s, "ownward_update", input)
 }
-
 func (s *StreamingAssets) ReadInformation(ctx context.Context, id string, options ...contract.ReadOptions) (contract.InformationRead, error) {
 	in := contract.ReadInput{ID: id}
 	if len(options) > 0 {
@@ -206,12 +198,10 @@ func (s *StreamingAssets) ReadEvidenceWithBasis(ctx context.Context, id string) 
 	}
 	return item, nil
 }
-
 func (s *StreamingAssets) ReadEvidence(ctx context.Context, id string) (domain.Evidence, error) {
 	v, e := s.ReadEvidenceWithBasis(ctx, id)
 	return domain.Evidence{Schema: domain.EvidenceSchema, ID: v.ID, SourceID: v.SourceID, SourceRevision: v.SourceRevision, StartRune: v.StartRune, EndRune: v.EndRune, SourcePrelude: v.SourcePrelude, Content: v.Text}, e
 }
-
 func (s *StreamingAssets) SearchPage(ctx context.Context, v contract.SearchInput) (contract.SearchPage, error) {
 	req := map[string]any{"query": v.Query, "contexts": v.Contexts, "limit": v.Limit, "scope": v.Scope, "disable_relation_expansion": v.DisableRelationExpansion}
 	if strings.TrimSpace(v.Cursor) != "" {
@@ -255,16 +245,13 @@ func (s *StreamingAssets) Search(ctx context.Context, v contract.SearchInput) ([
 	}
 	return collected, nil
 }
-
 func (s *StreamingAssets) SearchEvidence(ctx context.Context, v contract.EvidenceSearchInput) ([]domain.EvidenceReference, error) {
 	page, e := s.SearchEvidencePage(ctx, v)
 	return page.Evidence, e
 }
-
 func (s *StreamingAssets) SearchEvidencePage(ctx context.Context, v contract.EvidenceSearchInput) (contract.EvidenceSearchPage, error) {
 	return streamValue[contract.EvidenceSearchPage](ctx, s, "ownward_evidence_search", v)
 }
-
 func (s *StreamingAssets) Navigate(ctx context.Context, ids, types []string, depth, limit int) (contract.NavigationResult, error) {
 	args := map[string]any{"relation_types": types}
 	if len(ids) == 1 && strings.HasPrefix(ids[0], "nav3:") {
@@ -280,36 +267,119 @@ func (s *StreamingAssets) Navigate(ctx context.Context, ids, types []string, dep
 	}
 	return streamValue[contract.NavigationResult](ctx, s, "ownward_navigate", args)
 }
-
 func (s *StreamingAssets) SemanticWork(ctx context.Context, limit int) ([]semantics.Work, error) {
 	return s.typedSemanticWork(ctx, map[string]any{"limit": limit})
 }
-
 func (s *StreamingAssets) SemanticWorkFor(ctx context.Context, ids []string) ([]semantics.Work, error) {
 	return s.typedSemanticWork(ctx, map[string]any{"asset_ids": ids})
 }
-
 func (s *StreamingAssets) typedSemanticWork(ctx context.Context, args any) ([]semantics.Work, error) {
 	out, e := streamValue[struct {
 		Work []semantics.Work `json:"work"`
 	}](ctx, s, "ownward_semantic_work", args)
+	for i := range out.Work {
+		item := &out.Work[i]
+		if item.PageStartRune == 0 && item.PageEndRune == item.TotalRunes && item.Asset.Content == "" {
+			var body strings.Builder
+			for _, p := range item.Passages {
+				body.WriteString(p.Text)
+			}
+			item.Asset.Content = body.String()
+		}
+	}
 	return out.Work, e
 }
+func (s *StreamingAssets) LeasedWorkPage(ctx context.Context, l contract.OrganizationLease, offset int) (semantics.Work, error) {
+	page, _, _, e := s.semanticPageForExecutor(ctx, l, offset, false)
+	return page, e
+}
 
+// RetainSemanticInput binds the first page and its full work-reference closure
+// to the durable delivery registry before copying any material for model I/O.
+// Subsequent pages of this work carry only slices of the same target.
+func (s *StreamingAssets) RetainSemanticInput(ctx context.Context, l contract.OrganizationLease) (semantics.Work, string, io.Closer, error) {
+	return s.semanticPageForExecutor(ctx, l, 0, true)
+}
+func (s *StreamingAssets) semanticPageForExecutor(ctx context.Context, l contract.OrganizationLease, offset int, retain bool) (page semantics.Work, id string, pin io.Closer, err error) {
+	args, e := json.Marshal(map[string]any{"asset_ids": []string{l.AssetID}, "lease": l.Lease, "passage_offset": offset})
+	if e != nil {
+		return page, "", nil, e
+	}
+	result, e := s.ExecuteStream(ctx, contract.StreamRequest{Operation: "ownward_semantic_work", Arguments: boundedstore.StringSource(args)})
+	if e != nil {
+		return page, "", nil, e
+	}
+	if retain {
+		lease, e := result.AcquireDelivery(ctx)
+		if e != nil {
+			resourcebudget.CloseInto(&e, result.Close)
+			return page, "", nil, e
+		}
+		id = lease.LeaseID
+		pin, e = s.PinDelivery(ctx, id)
+		defer func(leaseID string, guard io.Closer) {
+			if err != nil {
+				if guard != nil {
+					err = errors.Join(err, guard.Close())
+				}
+				_, ce := s.VerifyDeliveryLease(context.WithoutCancel(ctx), contract.DeliveryLeaseRequest{Action: "release", LeaseID: leaseID})
+				err = errors.Join(err, ce)
+				id = ""
+			}
+		}(id, pin)
+		if e != nil {
+			resourcebudget.CloseInto(&e, result.Close)
+			return page, "", nil, e
+		}
+	}
+	var envelope struct {
+		Work []semantics.Work `json:"work"`
+	}
+	if e = readResultValue(ctx, result, &envelope); e != nil {
+		return page, "", nil, e
+	}
+	if len(envelope.Work) != 1 {
+		return page, "", nil, boundedstore.ErrOrganizationLease
+	}
+	if result.ConfirmPage != nil {
+		if e = result.ConfirmPage(ctx); e != nil {
+			return page, "", nil, e
+		}
+	}
+	return envelope.Work[0], id, pin, nil
+}
 func (s *StreamingAssets) SubmitSemantic(ctx context.Context, value semantics.Submission) (contract.OrganizationState, error) {
+	return s.submitSemanticValue(ctx, value)
+}
+
+// SubmitExecutorResult binds only kernel-owned identity fields. Keep the model
+// payload opaque until the same streaming parser used by standard MCP reads it.
+func (s *StreamingAssets) SubmitExecutorResult(ctx context.Context, l contract.OrganizationLease, workID string, capability semantics.Capability, raw []byte) (contract.OrganizationState, error) {
+	var fields map[string]json.RawMessage
+	if e := json.Unmarshal(raw, &fields); e != nil || fields == nil {
+		return contract.OrganizationState{}, &semantics.ValidationError{Pointer: "", Message: "model result must be a JSON object", Hint: "submit status and analysis"}
+	}
+	for key, value := range map[string]any{"schema": semantics.SubmissionSchema, "work_id": workID, "asset_id": l.AssetID, "asset_revision": l.Revision, "execution_lease": l.Lease, "capability": capability} {
+		v, e := json.Marshal(value)
+		if e != nil {
+			return contract.OrganizationState{}, e
+		}
+		fields[key] = v
+	}
+	return s.submitSemanticValue(ctx, fields)
+}
+func (s *StreamingAssets) submitSemanticValue(ctx context.Context, value any) (contract.OrganizationState, error) {
 	out, e := streamValue[struct {
 		Organization contract.OrganizationState `json:"organization"`
 	}](ctx, s, "ownward_semantic_submit", map[string]any{"submission": value})
 	return out.Organization, e
 }
-
 func (s *StreamingAssets) SubmitSemanticBatch(ctx context.Context, values []semantics.Submission) ([]contract.SemanticSubmissionResult, error) {
 	out, e := streamValue[struct {
 		Results []contract.SemanticSubmissionResult `json:"results"`
 	}](ctx, s, "ownward_semantic_submit_batch", map[string]any{"submissions": values})
 	return out.Results, e
 }
-
 func (s *StreamingAssets) CheckInformation(ctx context.Context, bases []string) ([]contract.InformationCheck, error) {
 	out, e := streamValue[contract.CheckResult](ctx, s, "ownward_check", map[string]any{"bases": bases})
 	if e != nil {
@@ -326,7 +396,6 @@ func (s *StreamingAssets) CheckInformation(ctx context.Context, bases []string) 
 	}
 	return out.Results, nil
 }
-
 func (s *StreamingAssets) Organization(id string) (state contract.OrganizationState, err error) {
 	return s.organizationStatus(context.Background(), id)
 }
@@ -362,12 +431,10 @@ func (s *StreamingAssets) organizationStatus(ctx context.Context, id string) (co
 	}
 	return state, nil
 }
-
 func (s *StreamingAssets) SemanticStatus() map[string]int {
 	out, _ := s.Store.SemanticCounts(context.Background())
 	return out
 }
-
 func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[string]int, error) {
 	if e := s.Store.CheckAccess(ctx); e != nil {
 		return nil, e
@@ -406,7 +473,6 @@ func (s *StreamingAssets) Maintain(ctx context.Context, rebuild bool) (map[strin
 	}
 	return s.Store.SemanticCounts(ctx)
 }
-
 func (s *StreamingAssets) Close() error {
 	s.StopShortVectorWorker()
 	return errors.Join(s.cleanDeliveryMaterials(true), s.Store.Close())

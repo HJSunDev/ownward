@@ -20,7 +20,7 @@ import (
 )
 
 func (s *StreamingAssets) detailsDocument(ctx context.Context, m contract.AssetMeta) (*streamjson.Document, error) {
-	r, e := s.Store.OpenDetails(ctx, m.ID, m.Revision)
+	r, e := s.Store.OpenDetailsScope(ctx, m.ID, m.Revision, m.LifecycleState == contract.LifecycleArchived)
 	if e != nil {
 		return nil, e
 	}
@@ -36,8 +36,10 @@ func (s *StreamingAssets) publishRecord(ctx context.Context, generation string, 
 	if e != nil {
 		return v, e
 	}
-	e = s.Store.PublishOrganization(ctx, v)
-	return v, e
+	if e = s.Store.PublishOrganization(ctx, v); e != nil {
+		return v, errors.Join(e, s.Store.AbandonStagedOrganization(ctx, v))
+	}
+	return v, nil
 }
 func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (prepared boundedstore.OrganizationVersion, failure error) {
 	defer s.holdCalculation(id)()
@@ -221,6 +223,16 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 		return current, e
 	}
 	ref := semantics.WorkReference{Schema: semantics.WorkReferenceSchema, ID: "sw_" + hex.EncodeToString(nonce[:]), Generation: generation, AssetID: m.ID, Revision: m.Revision, SourceEpoch: targetSourceEpoch, Candidates: refs, CreatedAt: time.Now().UTC()}
+	body, e := s.Store.OpenContentForUpdate(ctx, id, m.Revision, false)
+	if e != nil {
+		return current, e
+	}
+	passages, total, e := semantics.VisitPassages(ctx, body, func(semantics.Passage) error { return nil })
+	if e = errors.Join(e, body.Close()); e != nil {
+		return current, e
+	}
+	ref.TargetRunes = &total
+	ref.TargetPassages = &passages
 	if e = ref.Validate(); e != nil {
 		return current, e
 	}
@@ -238,12 +250,16 @@ func (s *StreamingAssets) prepareStreamingWork(ctx context.Context, id string) (
 
 func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.Node) (*contract.StreamResult, error) {
 	var input struct {
-		Lease    string   `json:"lease"`
-		Limit    int      `json:"limit"`
-		AssetIDs []string `json:"asset_ids"`
+		PassageOffset int      `json:"passage_offset"`
+		Lease         string   `json:"lease"`
+		Limit         int      `json:"limit"`
+		AssetIDs      []string `json:"asset_ids"`
 	}
 	if e := args.DecodeSmall(&input, 64*1024); e != nil {
 		return nil, e
+	}
+	if input.PassageOffset < 0 || (input.PassageOffset > 0 && len(input.AssetIDs) != 1) {
+		return nil, errors.New("续页需要唯一的目标及非负 passage_offset")
 	}
 	if len(input.AssetIDs) > 20 {
 		return nil, errors.New("定向语义工作不能超过二十项")
@@ -306,7 +322,7 @@ func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.
 				return nil, e
 			}
 		}
-		if record.HasSemanticResult() && record.Status == "pending" {
+		if record.HasSemanticResult() && record.Status == "indexing" {
 			execCtx := boundedstore.EnsureOrganizationExecution(ctx, id)
 			if input.Lease != "" {
 				if e := s.resumeOrganizationVector(execCtx, v, record); e != nil {
@@ -323,146 +339,86 @@ func (s *StreamingAssets) semanticWorkTool(ctx context.Context, args streamjson.
 			works = append(works, v)
 		}
 	}
-	result, err := s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
-		io.WriteString(w, `{"work":[`)
-		for i, v := range works {
-			if i > 0 {
-				io.WriteString(w, ",")
-			}
-			current, e := s.Store.CurrentOrganization(ctx, v.Generation, v.Asset)
-			if e != nil {
-				return e
-			}
-			if current.ID != v.ID {
-				return errors.New("语义工作已变化")
-			}
-			record, e := s.Store.RecordHeader(ctx, v)
-			if e != nil {
-				return e
-			}
-			ref := record.SemanticWorkReference
-			if ref == nil {
-				return errors.New("语义工作引用缺失")
-			}
-			if e = s.Store.ReferencesCurrent(ctx, v.Generation, ref.Candidates); e != nil {
-				return e
-			}
-			io.WriteString(w, "{")
-			for i, f := range []struct {
-				k string
-				v any
-			}{{"schema", semantics.WorkSchema}, {"id", ref.ID}, {"generation", ref.Generation}, {"source_epoch", ref.SourceEpoch}, {"created_at", ref.CreatedAt}, {"organization_schema", semantics.OrganizationSchema}, {"organization_instructions", semantics.OrganizationInstruction()}, {"target_snapshot", ref.TargetSnapshot}} {
-				if i > 0 {
-					io.WriteString(w, ",")
-				}
-				io.WriteString(w, `"`+f.k+`":`)
-				if e = writeJSON(w, f.v); e != nil {
-					return e
-				}
-			}
-			io.WriteString(w, `,"asset":`)
-			m, e := s.Store.ReadAssetMeta(ctx, ref.AssetID, ref.Revision)
-			if e != nil {
-				return e
-			}
-			if _, e = s.writeInformation(ctx, w, m); e != nil {
-				return e
-			}
-			if ref.Previous != nil {
-				io.WriteString(w, `,"previous_analysis":`)
-				if e = writeJSON(w, ref.Previous); e != nil {
-					return e
-				}
-			}
-			io.WriteString(w, `,"candidates":[`)
-			for j, c := range ref.Candidates {
-				if j > 0 {
-					io.WriteString(w, ",")
-				}
-				if e = s.writeSemanticCandidate(ctx, w, ref.Generation, c); e != nil {
-					return e
-				}
-			}
-			io.WriteString(w, "]}")
+	if len(works) == 0 {
+		return s.directJSONResult(ctx, map[string]any{"work": []semantics.Work{}})
+	}
+	var delivered semanticDelivery
+	result, err := s.buildRetrieval(ctx, func(readCtx context.Context, w io.Writer) error {
+		delivered = semanticDelivery{}
+		remaining := semanticPageBytes - 64
+		if _, e := io.WriteString(w, `{"work":[`); e != nil {
+			return e
 		}
-		_, e := io.WriteString(w, "]}")
+		var rest []string
+		for i, v := range works {
+			// Reserve the envelope and IDs for an unfinished multi-asset request.
+			reserve := 0
+			for _, later := range works[i+1:] {
+				reserve += len(later.Asset)*6 + 4
+			}
+			reading, trial := boundedstore.DeliveryItem(readCtx)
+			page, e := s.workPage(reading, v, input.PassageOffset, input.Lease, remaining-reserve)
+			if e == nil {
+				e = trial.Accept()
+			}
+			if ce := trial.Close(); ce != nil {
+				return errors.Join(e, ce)
+			}
+			if errors.Is(e, errWorkFieldBudget) && i > 0 {
+				for _, later := range works[i:] {
+					rest = append(rest, later.Asset)
+				}
+				break
+			}
+			if e != nil {
+				return e
+			}
+			body, e := json.Marshal(page)
+			if e != nil {
+				return e
+			}
+			if i > 0 {
+				if _, e = io.WriteString(w, ","); e != nil {
+					return e
+				}
+			}
+			if _, e = w.Write(body); e != nil {
+				return e
+			}
+			remaining -= len(body) + 1
+			boundedstore.RecordDeliveryJob(readCtx, v.Asset, input.Lease)
+			if input.Lease != "" {
+				delivered = semanticDelivery{Asset: v.Asset, Generation: v.Generation, Work: page.ID, Revision: v.Revision, Lease: input.Lease, Start: page.PageStartRune, End: page.PageEndRune}
+			}
+
+		}
+		if _, e := io.WriteString(w, "]"); e != nil {
+			return e
+		}
+		if len(rest) > 0 {
+			if _, e := io.WriteString(w, `,"remaining_asset_ids":`); e != nil {
+				return e
+			}
+			if e := writeJSON(w, rest); e != nil {
+				return e
+			}
+		}
+		_, e := io.WriteString(w, "}")
 		return e
 	})
 	if err != nil {
-		return nil, fmt.Errorf("semantic_work (build_retrieval): %w", err)
+		return nil, err
 	}
-	if input.Lease != "" && len(works) > 0 {
-		check := result.Check
-		result.Check = func(delivery context.Context) error {
-			if err := check(delivery); err != nil {
-				return err
-			}
-			checking, cancel := context.WithCancel(context.WithoutCancel(ctx))
-			defer cancel()
-			stop := context.AfterFunc(delivery, cancel)
-			defer stop()
-			return s.Store.CheckOrganizationExecution(checking, input.AssetIDs[0])
+	if delivered.Lease != "" {
+		ticket, e := s.sealPage(ctx, delivered)
+		if e != nil {
+			resourcebudget.CloseInto(&e, result.Close)
+			return nil, e
 		}
+		result.PageReceipt = ticket
+		result.ConfirmPage = func(delivery context.Context) error { return s.ConfirmSemanticPage(delivery, ticket) }
 	}
 	return result, nil
-}
-func (s *StreamingAssets) writeSemanticCandidate(ctx context.Context, w io.Writer, generation string, c semantics.CandidateReference) error {
-	m, e := s.Store.ReadAssetMeta(ctx, c.ID, c.Revision)
-	if e != nil {
-		return e
-	}
-	io.WriteString(w, `{"id":`)
-	if e = writeJSON(w, c.ID); e != nil {
-		return e
-	}
-	io.WriteString(w, `,"revision":`)
-	writeJSON(w, c.Revision)
-	if c.SourceEpoch != 0 {
-		io.WriteString(w, `,"source_epoch":`)
-		writeJSON(w, c.SourceEpoch)
-	}
-	io.WriteString(w, `,"semantic_similarity":`)
-	writeJSON(w, c.Similarity)
-	io.WriteString(w, `,"content":`)
-	r, e := s.Store.OpenContent(ctx, c.ID, c.Revision)
-	if e != nil {
-		return e
-	}
-	e = streamjson.WriteString(ctx, w, r)
-	r.Close()
-	if e != nil {
-		return e
-	}
-	details, e := s.detailsDocument(ctx, m)
-	if e != nil {
-		return e
-	}
-	defer details.Close()
-	n, ok, e := details.Root().Field("contexts")
-	if e != nil {
-		return e
-	}
-	if ok {
-		io.WriteString(w, `,"explicit_contexts":`)
-		if e = n.Copy(w); e != nil {
-			return e
-		}
-	}
-	if c.OrganizationSnapshot != "" {
-		v, e := s.Store.CurrentOrganization(ctx, generation, c.ID)
-		if e != nil {
-			return e
-		}
-		if v.Snapshot != c.OrganizationSnapshot {
-			return errors.New("候选组织已变化")
-		}
-		io.WriteString(w, `,"organization":`)
-		if e = s.Store.CopyOrganizationInventory(ctx, v, w); e != nil {
-			return e
-		}
-	}
-	_, e = io.WriteString(w, "}")
-	return e
 }
 
 // Technical recovery fills the same accepted row. An old semantic receipt is not

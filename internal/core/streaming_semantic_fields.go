@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -164,38 +165,35 @@ func (s *StreamingAssets) readSemanticHeader(ctx context.Context, node streamjso
 	}); e != nil {
 		return sub, zero, e
 	}
-	if e = semanticArray(analysis, "inferred_contexts", func(n streamjson.Node) (bool, error) {
-		var c semantics.InferredContext
-		var e error
-		for _, f := range []struct {
-			k     string
-			v     *string
-			limit int
-		}{{"key", &c.Key, 128}, {"value", &c.Value, 256}, {"evidence", &c.Evidence, 240}} {
-			*f.v, e = semanticText(ctx, n, f.k, f.limit)
-			if e != nil {
-				return false, e
+	contextSource := analysis
+	orgForContexts, hasOrg, e := analysis.Field("organization")
+	if e != nil {
+		return sub, zero, e
+	}
+	if hasOrg && orgForContexts.Kind == '{' {
+		if _, nested, e := orgForContexts.Field("inferred_contexts"); e != nil {
+			return sub, zero, e
+		} else if nested {
+			if _, outer, e := analysis.Field("inferred_contexts"); e != nil {
+				return sub, zero, e
+			} else if outer {
+				a, e := s.readInferredContexts(ctx, analysis, asset)
+				if e != nil {
+					return sub, zero, e
+				}
+				b, e := s.readInferredContexts(ctx, orgForContexts, asset)
+				if e != nil {
+					return sub, zero, e
+				}
+				if !slices.Equal(a, b) {
+					return sub, zero, &semantics.ValidationError{Pointer: "/analysis/inferred_contexts", Message: "conflicting inferred contexts", Hint: "provide one set of inferred contexts"}
+				}
 			}
+			contextSource = orgForContexts
 		}
-		if e = semanticOptional(n, "confidence", &c.Confidence, 64); e != nil {
-			return false, e
-		}
-		checked := semantics.NormalizeAnalysisFields(asset, semantics.Analysis{Contexts: []semantics.InferredContext{c}})
-		if len(checked.Contexts) == 0 {
-			return false, nil
-		}
-		c = checked.Contexts[0]
-		allowed, e := s.Store.InferredContextAllowed(ctx, asset.ID, strings.TrimSpace(c.Key), strings.TrimSpace(c.Value))
-		if e != nil {
-			return false, e
-		}
-		if !allowed {
-			return false, nil
-		}
-		sub.Analysis.Contexts = append(sub.Analysis.Contexts, c)
-		sub.Analysis = semantics.NormalizeAnalysisFields(asset, sub.Analysis)
-		return len(sub.Analysis.Contexts) == 16, nil
-	}); e != nil {
+	}
+	sub.Analysis.Contexts, e = s.readInferredContexts(ctx, contextSource, asset)
+	if e != nil {
 		return sub, zero, e
 	}
 	if e = semanticArray(analysis, "relations", func(n streamjson.Node) (bool, error) {
@@ -259,4 +257,41 @@ func (s *StreamingAssets) streamReceipt(ctx context.Context, sub semantics.Submi
 	}
 	base.SHA256 = hex.EncodeToString(h.Sum(nil))
 	return base, nil
+}
+
+func (s *StreamingAssets) readInferredContexts(ctx context.Context, source streamjson.Node, asset domain.Information) ([]semantics.InferredContext, error) {
+	var result semantics.Analysis
+	err := semanticArray(source, "inferred_contexts", func(n streamjson.Node) (bool, error) {
+		var c semantics.InferredContext
+		var e error
+		for _, f := range []struct {
+			k     string
+			v     *string
+			limit int
+		}{{"key", &c.Key, 128}, {"value", &c.Value, 256}, {"evidence", &c.Evidence, 240}} {
+			*f.v, e = semanticText(ctx, n, f.k, f.limit)
+			if e != nil {
+				return false, e
+			}
+		}
+		if e = semanticOptional(n, "confidence", &c.Confidence, 64); e != nil {
+			return false, e
+		}
+		checked := semantics.NormalizeAnalysisFields(asset, semantics.Analysis{Contexts: []semantics.InferredContext{c}})
+		if len(checked.Contexts) == 0 {
+			return false, nil
+		}
+		c = checked.Contexts[0]
+		allowed, e := s.Store.InferredContextAllowed(ctx, asset.ID, strings.TrimSpace(c.Key), strings.TrimSpace(c.Value))
+		if e != nil {
+			return false, e
+		}
+		if !allowed {
+			return false, nil
+		}
+		result.Contexts = append(result.Contexts, c)
+		result = semantics.NormalizeAnalysisFields(asset, result)
+		return len(result.Contexts) == 16, nil
+	})
+	return result.Contexts, err
 }

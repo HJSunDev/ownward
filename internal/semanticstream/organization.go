@@ -3,13 +3,17 @@ package semanticstream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
-type Selector struct{ Exact, Prefix, Suffix Text }
+type Selector struct {
+	Exact, Prefix, Suffix    Text
+	PassageStart, PassageEnd *int
+}
 type Mention struct {
 	ID, Name, Role Text
 	Selector       Selector
@@ -45,6 +49,14 @@ func readSelector(n streamjson.Node) (s Selector, e error) {
 	if n.Kind == 0 || n.Kind == 'n' {
 		return s, nil
 	}
+	if r, found, err := passageRange(n); err != nil || found {
+		if exact, ok, e := n.Field("exact"); e != nil {
+			return s, e
+		} else if ok && exact.Kind != 'n' {
+			return s, errors.New("段落定位与精确定位冲突")
+		}
+		return r, err
+	}
 	s.Exact, e = textField(n, "exact")
 	if e != nil {
 		return
@@ -56,10 +68,66 @@ func readSelector(n streamjson.Node) (s Selector, e error) {
 	s.Suffix, e = textField(n, "suffix")
 	return
 }
+func passageRange(n streamjson.Node) (Selector, bool, error) {
+	var s Selector
+	for _, f := range []struct {
+		key string
+		dst **int
+	}{{"passage_start", &s.PassageStart}, {"passage_end", &s.PassageEnd}} {
+		field, ok, e := n.Field(f.key)
+		if e != nil {
+			return s, false, e
+		}
+		if ok {
+			var v int
+			if e = field.DecodeSmall(&v, 32); e != nil {
+				return s, false, e
+			}
+			*f.dst = &v
+		}
+	}
+	found := s.PassageStart != nil || s.PassageEnd != nil
+	if found && (s.PassageStart == nil || s.PassageEnd == nil || *s.PassageStart < 0 || *s.PassageEnd < *s.PassageStart) {
+		return s, false, errors.New("段落范围要求起止编号均有效")
+	}
+	return s, found, nil
+}
+
 func selectorField(n streamjson.Node) (Selector, error) {
-	v, ok, e := n.Field("selector")
-	if e != nil || !ok {
+	rangeSelector, ranged, e := passageRange(n)
+	if e != nil {
 		return Selector{}, e
+	}
+	v, ok, e := n.Field("selector")
+	if e != nil {
+		return Selector{}, e
+	}
+	if ranged {
+		if ok && v.Kind != 'n' {
+			if v.Kind != '{' {
+				return Selector{}, errors.New("selector 应为对象")
+			}
+			alternative, e := readSelector(v)
+			if e != nil {
+				return Selector{}, e
+			}
+			if alternative.PassageStart != nil {
+				return Selector{}, errors.New("段落范围重复")
+			}
+			for _, part := range []Text{alternative.Exact, alternative.Prefix, alternative.Suffix} {
+				empty, e := part.Empty(context.Background())
+				if e != nil {
+					return Selector{}, e
+				}
+				if !empty {
+					return Selector{}, errors.New("定位只能选择段落范围或 selector")
+				}
+			}
+		}
+		return rangeSelector, nil
+	}
+	if !ok {
+		return Selector{}, nil
 	}
 	return readSelector(v)
 }
@@ -208,6 +276,9 @@ func ReadOrganization(n streamjson.Node) (o *Organization, e error) {
 	// accepted content; supplied copies are not retained as trusted identities.
 	e = each(n, "units", 128, func(n streamjson.Node) error {
 		u, e := ReadUnit(n)
+		if e != nil {
+			return validation(fmt.Sprintf("/analysis/organization/units/%d", len(o.Units)), e)
+		}
 		if e == nil {
 			o.Units = append(o.Units, u)
 		}
@@ -218,6 +289,9 @@ func ReadOrganization(n streamjson.Node) (o *Organization, e error) {
 	}
 	e = each(n, "links", 128, func(n streamjson.Node) error {
 		l, e := readLink(n, false)
+		if e != nil {
+			return validation(fmt.Sprintf("/analysis/organization/links/%d", len(o.Links)), e)
+		}
 		if e == nil {
 			o.Links = append(o.Links, l)
 		}

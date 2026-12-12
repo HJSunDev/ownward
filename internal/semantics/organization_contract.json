@@ -1,6 +1,6 @@
 {
   "schema": "ownward.organization/v2",
-  "instruction": "Identify reusable connections supported by each source and its listed candidates; shared vocabulary alone is insufficient. Keep distinct events, participants and conditions separate. Each relation must involve the current source, linking it to a listed candidate or connecting its own passages. Preserve the relation's meaning and conditions, and record it once. Create units only for connected passages and necessary context; if a needed unit is the whole source, cover it with one unit. If no useful connection is supported, units and links may be empty. A mention locates a person, object or concept in the text, with its role and an unambiguous selector. same_object connects two such mentions, not entire events. Reference unit and mention IDs only from this work's output or supplied candidate inventories; otherwise use a source selector. Omit statement and empty optional fields. Return organization with the retrieval metadata.",
+  "instruction": "Identify reusable connections supported by each source and its listed candidates; shared vocabulary alone is insufficient. Keep distinct events, participants and conditions separate. Each relation must involve the current source, linking it to a listed candidate or connecting its own passages. Preserve the relation's meaning and conditions, and record it once. Create units only for connected passages and necessary context; if a needed unit is the whole source, cover it with one unit. If no useful connection is supported, units and links may be empty. A mention locates a person, object or concept in the text, with its role and an unambiguous selector. same_object connects two such mentions, not entire events. Reference unit and mention IDs only from this work's output or supplied candidate inventories; otherwise use a source selector. Omit statement and empty optional fields. Return organization with the retrieval metadata. Paragraphs are numbered from zero. A passage_start / passage_end pair denotes an inclusive range in the referenced asset, as an alternative to a selector. Read each page to the end before declaring a complete result. Return inferred_contexts for facts limited to a particular project, environment, tool or time. Return [] for general facts. For multi-page completion, claim a lease, start at passage_offset 0 and continue with the same lease until target_complete.",
   "output_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -23,8 +23,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "id",
-            "selector"
+            "id"
           ],
           "properties": {
             "id": {
@@ -126,11 +125,40 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "passage_start": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "passage_end": {
+                    "type": "integer",
+                    "minimum": 0
                   }
                 }
               }
+            },
+            "passage_start": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "passage_end": {
+              "type": "integer",
+              "minimum": 0
             }
-          }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "selector"
+              ]
+            },
+            {
+              "required": [
+                "passage_start",
+                "passage_end"
+              ]
+            }
+          ]
         }
       },
       "links": {
@@ -206,6 +234,14 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "passage_start": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "passage_end": {
+                      "type": "integer",
+                      "minimum": 0
                     }
                   }
                 },
@@ -249,6 +285,14 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "passage_start": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "passage_end": {
+                      "type": "integer",
+                      "minimum": 0
                     }
                   }
                 },
@@ -295,6 +339,14 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "passage_start": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "passage_end": {
+                        "type": "integer",
+                        "minimum": 0
                       }
                     }
                   }
@@ -364,6 +416,14 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "passage_start": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "passage_end": {
+                          "type": "integer",
+                          "minimum": 0
                         }
                       }
                     },
@@ -372,7 +432,6 @@
                       "additionalProperties": false,
                       "required": [
                         "asset_id",
-                        "selector",
                         "object_name"
                       ],
                       "properties": {
@@ -403,8 +462,29 @@
                         },
                         "object_role": {
                           "type": "string"
+                        },
+                        "passage_start": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "passage_end": {
+                          "type": "integer",
+                          "minimum": 0
                         }
-                      }
+                      },
+                      "anyOf": [
+                        {
+                          "required": [
+                            "selector"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "passage_start",
+                            "passage_end"
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -452,6 +532,14 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "passage_start": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "passage_end": {
+                          "type": "integer",
+                          "minimum": 0
                         }
                       }
                     },
@@ -460,7 +548,6 @@
                       "additionalProperties": false,
                       "required": [
                         "asset_id",
-                        "selector",
                         "object_name"
                       ],
                       "properties": {
@@ -491,8 +578,29 @@
                         },
                         "object_role": {
                           "type": "string"
+                        },
+                        "passage_start": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "passage_end": {
+                          "type": "integer",
+                          "minimum": 0
                         }
-                      }
+                      },
+                      "anyOf": [
+                        {
+                          "required": [
+                            "selector"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "passage_start",
+                            "passage_end"
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -539,6 +647,14 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "passage_start": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "passage_end": {
+                        "type": "integer",
+                        "minimum": 0
                       }
                     }
                   }
@@ -546,6 +662,36 @@
               }
             }
           ]
+        }
+      },
+      "inferred_contexts": {
+        "type": "array",
+        "maxItems": 16,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "value",
+            "confidence",
+            "evidence"
+          ],
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            },
+            "confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "evidence": {
+              "type": "string"
+            }
+          }
         }
       }
     }

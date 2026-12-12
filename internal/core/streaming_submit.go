@@ -39,17 +39,12 @@ func (s *StreamingAssets) sourcePrefix(ctx context.Context, m contract.AssetMeta
 	return string(out), nil
 }
 
-func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node streamjson.Node, batchPeerEpochs ...map[contract.AssetVersion]uint64) (OrganizationState, error) {
+func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node streamjson.Node, peerEpochs map[contract.AssetVersion]uint64, retained *[]func(*error)) (out OrganizationState, failure error) {
 	var v boundedstore.OrganizationVersion
 	var record derived.Record
 	var normalized semantics.Submission
 	var generation string
 	var orgDocument *streamjson.Document
-	defer func() {
-		if orgDocument != nil {
-			orgDocument.Close()
-		}
-	}()
 	var input semantics.Submission
 	var receipt semantics.SubmissionReceipt
 	var assetID string
@@ -78,7 +73,8 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 		}
 		return orgDocument.Root().Copy(w)
 	}
-	e := s.Store.WithSnapshot(ctx, func(ctx context.Context) error {
+	var requiredRunes *int64
+	releaseInputs, e := s.captureInputs(ctx, func(ctx context.Context) (failure error) {
 		var e error
 		generation, _, e = s.Store.Generation(ctx)
 		if e != nil {
@@ -110,12 +106,20 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 		if e != nil {
 			return e
 		}
+		whole, e := s.unpackWorkID(ctx, ref, input.WorkID)
+		if e != nil {
+			return e
+		}
+		input.WorkID = ref.ID
+		if lease == "" && record.SemanticReceipt == nil && input.Status == semantics.SubmissionComplete && !whole {
+			return errors.New("跨页完成须持有同一租约并读完全文")
+		}
 		if len(input.InputAssets) > 660 {
 			return errors.New("语义调用的输入引用超过有界批量范围")
 		}
 		claimedEpochs := map[contract.AssetVersion]uint64{}
-		if len(batchPeerEpochs) > 0 && batchPeerEpochs[0] != nil {
-			for k, ep := range batchPeerEpochs[0] {
+		if peerEpochs != nil {
+			for k, ep := range peerEpochs {
 				claimedEpochs[k] = ep
 			}
 		}
@@ -187,8 +191,25 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 		if e != nil {
 			return e
 		}
+		if lease != "" && normalized.Status == semantics.SubmissionComplete && record.SemanticReceipt == nil {
+			requiredRunes = ref.TargetRunes
+			if requiredRunes == nil {
+				src, er := s.Store.OpenContent(ctx, m.ID, m.Revision)
+				if er != nil {
+					return er
+				}
+				_, n, er := semantics.VisitPassages(ctx, src, func(semantics.Passage) error { return nil })
+				if er = errors.Join(er, src.Close()); er != nil {
+					return er
+				}
+				requiredRunes = &n
+			}
+			if er := s.Store.CheckOrganizationCoverage(boundedstore.WithRequiredOrganizationCoverage(ctx, *requiredRunes), m.ID, m.Revision, generation); er != nil {
+				return er
+			}
+		}
 		resolver := &semanticResolver{streamingTexts: &streamingTexts{ctx: ctx, s: s, bodies: map[string]*streamedBody{}, revisions: map[string]uint64{asset.ID: asset.Revision}}, generation: generation, references: map[string]semantics.CandidateReference{}, documents: map[string]*streamjson.Document{}}
-		defer resolver.close()
+		defer resourcebudget.CloseInto(&failure, resolver.close)
 		for _, r := range refs {
 			resolver.revisions[r.ID] = r.Revision
 			old, ok := resolver.references[r.ID]
@@ -224,25 +245,50 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 		}
 		return nil
 	})
+	defer func() {
+		if failure == nil && out.Error != "" {
+			*retained = append(*retained, releaseInputs)
+		} else {
+			releaseInputs(&failure)
+		}
+	}()
+	if orgDocument != nil {
+		defer resourcebudget.CloseInto(&failure, orgDocument.Close)
+	}
 	if e != nil {
 		return OrganizationState{}, e
 	}
-	if completedReplay {
-		if record.SemanticReceipt == nil {
-			return OrganizationState{}, boundedstore.ErrOrganizationLease
-		}
-		return organizationState(record), nil
+	if requiredRunes != nil {
+		ctx = boundedstore.WithRequiredOrganizationCoverage(ctx, *requiredRunes)
 	}
-	if record.SemanticReceipt != nil && len(record.Embedding) > 0 {
-		return organizationState(record), nil
+	if completedReplay && record.SemanticReceipt == nil {
+		return OrganizationState{}, boundedstore.ErrOrganizationLease
+	}
+	if record.SemanticReceipt != nil {
+		if len(record.Embedding) == 0 && s.Embedder != nil {
+			if e := s.resumeOrganizationVector(ctx, v, record); e != nil {
+				if ctx.Err() != nil {
+					return OrganizationState{}, ctx.Err()
+				}
+				return organizationState(record), nil
+			}
+		}
+		return s.organizationStatus(ctx, assetID)
 	}
 	// Model work never holds a SQLite read snapshot.
 	var embeddingErr error
 	if len(record.Embedding) == 0 && s.Embedder != nil {
-		record.Embedding, embeddingErr = s.embedSemanticAnalysis(ctx, normalized.Analysis)
-	}
-	if record.SemanticReceipt != nil && len(record.Embedding) == 0 {
-		return organizationState(record), nil
+		if normalized.Status == semantics.SubmissionUncertain {
+			meta, e := s.Store.ReadAssetMeta(ctx, assetID, normalized.Revision)
+			if e != nil {
+				return OrganizationState{}, e
+			}
+			record.Embedding, embeddingErr = s.organizationBase(ctx, meta, v.Generation, v.ID)
+			record.BodyVector = embeddingErr == nil
+		} else {
+			record.Embedding, embeddingErr = s.embedSemanticAnalysis(ctx, normalized.Analysis)
+			record.BodyVector = false
+		}
 	}
 	record.SemanticReceipt = &receipt
 	record.GeneratedAt = receipt.AcceptedAt
@@ -262,27 +308,41 @@ func (s *StreamingAssets) submitStreamingSemantic(ctx context.Context, node stre
 		if embeddingErr != nil {
 			record.Error = embeddingErr.Error()
 		}
+		if normalized.Status == semantics.SubmissionUncertain {
+			record.Error = normalized.Uncertainty
+		}
 	}
 	// The staged version must still replace exactly the work normalized above.
 	data, e := streamjson.Build(ctx, s.Scratch, resourcebudget.FromContext(ctx, s.Budget), s.DiskBytes, func(w io.Writer) error { return s.writeWithOrganization(ctx, w, record, writeOrg) })
 	if e != nil {
 		return OrganizationState{}, e
 	}
-	defer data.Close()
+	defer resourcebudget.CloseInto(&failure, data.Close)
 	next, e := s.Store.StageOrganization(ctx, generation, streamjson.RawSource{Node: data.Root()})
 	if e != nil {
 		return OrganizationState{}, e
 	}
 	if next.Expected != v.ID {
-		return OrganizationState{}, errors.New("语义工作已被并发结果替换")
+		return OrganizationState{}, errors.Join(errors.New("语义工作已被并发结果替换"), s.Store.AbandonStagedOrganization(ctx, next))
 	}
 	if e = s.Store.PublishOrganization(ctx, next); e != nil {
-		return OrganizationState{}, e
+		return OrganizationState{}, errors.Join(e, s.Store.AbandonStagedOrganization(ctx, next))
 	}
 	return organizationState(record), nil
 }
 
-func (s *StreamingAssets) semanticSubmitTool(ctx context.Context, operation string, args streamjson.Node) (*contract.StreamResult, error) {
+func (s *StreamingAssets) semanticSubmitTool(ctx context.Context, operation string, args streamjson.Node) (response *contract.StreamResult, failure error) {
+	// 只有开放的说明可能携带引用。保留它的真实来源，直到结果登记接管。
+	var retained []func(*error)
+	defer func() {
+		for _, release := range retained {
+			release(&failure)
+		}
+		if failure != nil && response != nil {
+			resourcebudget.CloseInto(&failure, response.Close)
+			response = nil
+		}
+	}()
 	key := "submission"
 	if operation == "ownward_semantic_submit_batch" {
 		key = "submissions"
@@ -316,28 +376,55 @@ func (s *StreamingAssets) semanticSubmitTool(ctx context.Context, operation stri
 	if len(nodes) > 1 {
 		peerEpochs = s.collectBatchClaimedEpochs(ctx, nodes)
 	}
+	var reasons []string
 	results := make([]SemanticSubmissionResult, 0, len(nodes))
 	for _, n := range nodes {
 		var workID string
 		e = semanticOptional(n, "work_id", &workID, 4096)
 		var state OrganizationState
 		if e == nil {
-			state, e = s.submitStreamingSemantic(ctx, n, peerEpochs)
+			state, e = s.submitStreamingSemantic(ctx, n, peerEpochs, &retained)
 		}
 		if e != nil && key == "submission" {
 			return nil, e
 		}
-		r := SemanticSubmissionResult{WorkID: workID, Organization: state}
 		if e != nil {
-			r.Error = e.Error()
+			results = append(results, SemanticSubmissionResult{WorkID: workID, Error: e.Error()})
+			continue
 		}
-		results = append(results, r)
+		if state.Error != "" {
+			var id string
+			if err := semanticOptional(n, "asset_id", &id, 4096); err != nil {
+				return nil, err
+			}
+			if reasons == nil {
+				reasons = make([]string, len(nodes))
+			}
+			reasons[len(results)] = id
+		}
+		results = append(results, SemanticSubmissionResult{WorkID: workID, Organization: state})
+	}
+	payload := map[string]any{"results": results}
+	if key == "submission" {
+		payload = map[string]any{"organization": results[0].Organization}
+	}
+	if len(reasons) == 0 {
+		return s.directJSONResult(ctx, payload)
 	}
 	return s.buildRetrieval(ctx, func(ctx context.Context, w io.Writer) error {
-		if key == "submission" {
-			return writeJSON(w, map[string]any{"organization": results[0].Organization})
+		for i, id := range reasons {
+			if id == "" {
+				continue
+			}
+			current, err := s.organizationStatus(ctx, id)
+			if err != nil {
+				return err
+			}
+			if current != results[i].Organization {
+				return boundedstore.ErrSnapshotInterrupted
+			}
 		}
-		return writeJSON(w, map[string]any{"results": results})
+		return writeJSON(w, payload)
 	})
 }
 
@@ -358,7 +445,10 @@ func (s *StreamingAssets) collectBatchClaimedEpochs(ctx context.Context, nodes [
 				continue
 			}
 			rec, err := s.Store.RecordHeader(ctx, v)
-			if err != nil || rec.SemanticWorkReference == nil || rec.SemanticWorkReference.ID != workID {
+			if err != nil || rec.SemanticWorkReference == nil {
+				continue
+			}
+			if _, err := s.unpackWorkID(ctx, rec.SemanticWorkReference, workID); err != nil {
 				continue
 			}
 			ref := rec.SemanticWorkReference
@@ -381,7 +471,7 @@ func (s *StreamingAssets) embedSemanticAnalysis(ctx context.Context, analysis se
 	vectors := make([][]float32, 0, len(chunks))
 	for offset := 0; offset < len(chunks); {
 		end := boundedEmbeddingBatchEnd(chunks, offset)
-		out, err := s.Embedder.EmbedDocuments(ctx, chunks[offset:end])
+		out, err := embedDocumentsPriority(ctx, s.Embedder, chunks[offset:end], isOrganizationWorker(ctx))
 		if err != nil {
 			return nil, err
 		}

@@ -105,7 +105,7 @@ func (s *Store) invalidateBatch(ctx context.Context, tx *sql.Tx) (bool, error) {
 		if _, e = tx.ExecContext(ctx, "INSERT INTO semantic_jobs SELECT id,revision,'dependency_changed' FROM live_assets WHERE id=? ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,reason=excluded.reason", owner); e != nil {
 			return false, e
 		}
-		if _, e = tx.ExecContext(ctx, "INSERT INTO organization_execution(asset) SELECT id FROM live_assets WHERE id=? ON CONFLICT(asset) DO UPDATE SET request_id='',token='',expires=0,attempts=0,tokens_used=0,uncertain_state=0,last_block_reason='',covered_end_rune=0", owner); e != nil {
+		if _, e = tx.ExecContext(ctx, "INSERT INTO organization_execution(asset) SELECT id FROM searchable_assets WHERE id=? ON CONFLICT(asset) DO UPDATE SET request_id='',token='',expires=0,attempts=0,max_attempts=0,tokens_used=0,max_tokens=0,uncertain_state=0,last_block_reason='',covered_end_rune=0", owner); e != nil {
 			return false, e
 		}
 		forgetInt := 0

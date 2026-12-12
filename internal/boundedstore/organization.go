@@ -550,6 +550,9 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 			if err := checkOrganizationExecution(ctx, tx, asset); err != nil {
 				return err
 			}
+			if err := checkOrganizationCoverage(ctx, tx, asset, revision, generation); err != nil {
+				return err
+			}
 			if generation != v.Generation || asset != v.Asset || revision != v.Revision {
 				return errors.New("派生发布身份不一致")
 			}
@@ -637,7 +640,13 @@ func (s *Store) PublishOrganization(ctx context.Context, v OrganizationVersion) 
 			if _, err = tx.ExecContext(ctx, "UPDATE derived_state SET epoch=epoch+1 WHERE singleton=1"); err != nil {
 				return err
 			}
-			complete := !header.HasPendingSemanticWork() && header.Status != "pending"
+			complete := header.HasSemanticResult()
+			if complete && header.SemanticReceipt.Status == semantics.SubmissionUncertain {
+				if _, err = tx.ExecContext(ctx, `INSERT INTO organization_execution(asset,revision,generation,uncertain_state,last_block_reason)
+ VALUES(?,?,?,1,'') ON CONFLICT(asset) DO UPDATE SET revision=excluded.revision,generation=excluded.generation,uncertain_state=1,last_block_reason=''`, asset, revision, generation); err != nil {
+					return err
+				}
+			}
 			if complete || lifecycleInt != 0 {
 				if _, err = tx.ExecContext(ctx, "DELETE FROM semantic_jobs WHERE asset=? AND revision=?", asset, revision); err != nil {
 					return err

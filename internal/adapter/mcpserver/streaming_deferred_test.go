@@ -74,7 +74,7 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	}
 	var work SemanticWorkOutput
 	f.decode(f.call("ownward_semantic_work", "", map[string]any{"asset_ids": []string{id}, "lease": claimed.Claim.Lease}), &work)
-	if len(work.Work) != 1 || work.Work[0].Asset.Content != raw.Content {
+	if len(work.Work) != 1 || len(work.Work[0].Passages) != 1 || work.Work[0].Passages[0].Text != raw.Content || !work.Work[0].TargetComplete {
 		t.Fatal("claimed work missing", work)
 	}
 	var pendingStatus contract.InformationRead
@@ -99,6 +99,10 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 		t.Fatal("legacy submit bypassed lease")
 	}
 	sub.ExecutionLease = claimed.Claim.Lease
+	if !f.call("ownward_semantic_submit", "", map[string]any{"submission": sub}).IsError {
+		t.Fatal("replacement token inherited covered text")
+	}
+	f.decode(f.call("ownward_semantic_work", "", map[string]any{"asset_ids": []string{id}, "lease": claimed.Claim.Lease}), &work)
 	var accepted SemanticSubmitOutput
 	f.decode(f.call("ownward_semantic_submit", "", map[string]any{"submission": sub}), &accepted)
 	if !f.call("ownward_semantic_jobs", "", map[string]any{"action": "renew", "asset_id": id, "lease": sub.ExecutionLease}).IsError {

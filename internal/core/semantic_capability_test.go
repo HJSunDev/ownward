@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -87,6 +88,83 @@ func openAuthenticatedStreaming(t *testing.T) (context.Context, *StreamingAssets
 	}, store
 }
 
+func TestTargetedOrganizationWaitUsesGlobalHolderExpiry(t *testing.T) {
+	ctx, assets, store := openAuthenticatedStreaming(t)
+	create := func(body string) string {
+		t.Helper()
+		m, err := assets.Create(ctx, contract.CreateInput{Content: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+	holder, target := create("occupied asset"), create("available asset")
+	auth, err := store.BeginAccess(ctx, "", contract.MaintainPermission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := store.ClaimOrganizationAfter(auth, holder, "holder", 1, "", true)
+	if err != nil || lease == nil {
+		t.Fatalf("missing background lease: %v, %v", lease, err)
+	}
+	if available, err := store.WaitOrganizationSlot(auth, target, 0, true); err != nil || available {
+		t.Fatalf("target while slot is occupied: %v, %v", available, err)
+	}
+	if available, err := store.WaitOrganizationSlot(auth, target, 0, false); err != nil || !available {
+		t.Fatalf("foreground target: %v, %v", available, err)
+	}
+	waitCtx, cancel := context.WithDeadline(auth, lease.ExpiresAt.Add(2*time.Second))
+	defer cancel()
+	if available, err := store.WaitOrganizationSlot(waitCtx, target, 8, true); err != nil || !available {
+		t.Fatalf("target after holder expired: %v, %v", available, err)
+	}
+}
+
+func TestVectorWorkerLeaseDeadlineNotifications(t *testing.T) {
+	ctx, assets, store := openAuthenticatedStreaming(t)
+	created, err := assets.Create(ctx, contract.CreateInput{Content: "sample"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := store.BeginAccess(ctx, "", contract.MaintainPermission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := store.ClaimOrganization(auth, created.ID, "deadline", 60)
+	if err != nil || lease == nil {
+		t.Fatalf("claim: %v, %v", lease, err)
+	}
+	expectSignal := func(want bool) {
+		t.Helper()
+		got := false
+		select {
+		case <-store.BaseVectorWake():
+			got = true
+		default:
+		}
+		if got != want {
+			t.Fatalf("vector work notification = %v, want %v", got, want)
+		}
+	}
+	expectSignal(true) // init and publication coalesced
+	if _, err = store.ChangeOrganizationLease(auth, lease.AssetID, lease.Lease, 300, false); err != nil {
+		t.Fatal(err)
+	}
+	expectSignal(false) // the worker already has an earlier timer
+	if _, err = store.ChangeOrganizationLease(auth, lease.AssetID, lease.Lease, 10, false); err != nil {
+		t.Fatal(err)
+	}
+	expectSignal(true)
+	if _, err = store.ChangeOrganizationLease(auth, lease.AssetID, "wrong", 0, true); err == nil {
+		t.Fatal("release accepted the wrong lease")
+	}
+	expectSignal(false)
+	if _, err = store.ChangeOrganizationLease(auth, lease.AssetID, lease.Lease, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	expectSignal(true)
+}
+
 func withOp(t *testing.T, ctx context.Context, store *boundedstore.Store, id string) context.Context {
 	t.Helper()
 	gen, err := store.OperationGeneration(ctx)
@@ -132,7 +210,7 @@ func TestRejectedSemanticSubmissionCannotWriteDerivedOrganization(t *testing.T) 
 		t.Fatal("forged non-candidate target relation was accepted")
 	}
 	orgState, err := service.Organization(source.ID)
-	if err != nil || orgState.Status != "pending" {
+	if err != nil || orgState.Status != "local_vector_ready" {
 		t.Fatalf("rejected semantic submission altered pending organization state: %#v err=%v", orgState, err)
 	}
 	authoritative, err := service.Read(ctx, source.ID)

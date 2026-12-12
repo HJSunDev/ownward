@@ -244,7 +244,9 @@ func TestUnit2LeaseUnclaimedAndReplayRaces(t *testing.T) {
 	if _, err := s.SubmitSemantic(ctx, subWithDep); err == nil {
 		t.Fatal("fresh claimant completed without reading")
 	}
-
+	if _, err := s.LeasedWorkPage(ctx, *claimRes.Claim, 0); err != nil {
+		t.Fatal(err)
+	}
 	st, err := s.SubmitSemantic(ctx, subWithDep)
 	if err != nil || st.Status != "organized" {
 		t.Fatalf("leased submit failed: %v %+v", err, st)

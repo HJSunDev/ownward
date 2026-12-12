@@ -25,11 +25,21 @@ type normalizer struct {
 	asset    string
 	revision uint64
 	org      *Organization
+	pointer  string
 }
 
+func validation(pointer string, e error) error {
+	var existing *semantics.ValidationError
+	if errors.As(e, &existing) {
+		return e
+	}
+	return &semantics.ValidationError{Pointer: pointer, Message: e.Error(), Hint: "核对该字段及工作包中的段落编号或原文 selector"}
+}
 func (n *normalizer) check(e error) {
 	if e != nil {
-		n.err = errors.Join(n.err, e)
+		if n.err == nil {
+			n.err = validation(n.pointer, e)
+		}
 	}
 }
 func (n *normalizer) empty(t Text) bool { v, e := t.Empty(n.ctx); n.check(e); return v }
@@ -49,15 +59,19 @@ func Normalize(ctx context.Context, asset string, revision uint64, org *Organiza
 		return nil, nil
 	}
 	if !org.ValidSchema() {
-		return nil, errors.New("关系组织格式或工作量无效")
+		return nil, validation("/analysis/organization", errors.New("关系组织格式或工作量无效"))
 	}
 	n := &normalizer{ctx: ctx, r: r, asset: asset, revision: revision, org: org}
+	if err := resolvePassageSelectors(r, asset, org); err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
 	for i := range org.Units {
 		u := &org.Units[i]
+		n.pointer = fmt.Sprintf("/analysis/organization/units/%d/selector", i)
 		key := n.key(u.ID)
 		if n.blank(u.ID) || seen[key] {
-			return nil, errors.New("证据单元身份无效")
+			return nil, validation(fmt.Sprintf("/analysis/organization/units/%d/id", i), errors.New("证据单元身份无效"))
 		}
 		seen[key] = true
 		n.unit(u, len(org.Units) == 1)
@@ -89,6 +103,7 @@ func Normalize(ctx context.Context, asset string, revision uint64, org *Organiza
 	links := make([]Link, 0, len(org.Links))
 	seen = map[string]bool{}
 	for i := range org.Links {
+		n.pointer = fmt.Sprintf("/analysis/organization/links/%d", i)
 		l := org.Links[i]
 		for _, ep := range append([]Endpoint{l.Source, l.Target}, l.Conditions...) {
 			if (!n.empty(ep.ObjectName) || !n.empty(ep.ObjectRole)) && org.Schema != semantics.OrganizationSchema {
@@ -100,22 +115,24 @@ func Normalize(ctx context.Context, asset string, revision uint64, org *Organiza
 		}
 		for _, ep := range l.Conditions {
 			if !n.empty(ep.ObjectName) || !n.empty(ep.ObjectRole) {
-				return nil, errors.New("relation conditions must locate source evidence or published units")
+				return nil, validation(n.pointer, errors.New("relation conditions must locate source evidence or published units"))
 			}
 		}
 		if (!semantics.IsAllowedRelationType(l.Type) && l.Type != "same_object") || n.blank(l.Meaning) {
-			return nil, errors.New("关系含义或条件无效")
+			return nil, validation(n.pointer, errors.New("关系含义或条件无效"))
 		}
 		if l.Source.AssetID != asset && l.Target.AssetID != asset {
-			return nil, errors.New("关系没有绑定当前资产")
+			return nil, validation(n.pointer, errors.New("关系没有绑定当前资产"))
 		}
+		n.pointer = fmt.Sprintf("/analysis/organization/links/%d/source", i)
 		n.check(n.endpoint(&l.Source))
+		n.pointer = fmt.Sprintf("/analysis/organization/links/%d/target", i)
 		n.check(n.endpoint(&l.Target))
 		if n.err != nil {
 			continue
 		}
 		if l.Type == "same_object" && ((n.empty(l.Source.MentionID) && n.empty(l.Source.ObjectName)) || (n.empty(l.Target.MentionID) && n.empty(l.Target.ObjectName))) {
-			return nil, errors.New("同一对象必须连接对象提及")
+			return nil, validation(n.pointer, errors.New("同一对象必须连接对象提及"))
 		}
 		a, e := digestJSON(func(w io.Writer) error { return l.Source.Write(ctx, w) })
 		n.check(e)
@@ -126,6 +143,7 @@ func Normalize(ctx context.Context, asset string, revision uint64, org *Organiza
 			continue
 		}
 		for j := range l.Conditions {
+			n.pointer = fmt.Sprintf("/analysis/organization/links/%d/conditions/%d", i, j)
 			n.check(n.endpoint(&l.Conditions[j]))
 		}
 		if n.err != nil {
@@ -309,4 +327,58 @@ func (n *normalizer) endpoint(p *Endpoint) error {
 		return e
 	}
 	return errors.New("资产未声明该单元")
+}
+
+func resolvePassageSelectors(r Resolver, asset string, org *Organization) error {
+	resolve := func(id, path string, sel *Selector) error {
+		if sel.PassageStart == nil {
+			return nil
+		}
+		lookup, ok := r.(interface {
+			PassageSelector(string, int, int) (Selector, error)
+		})
+		if !ok {
+			return fmt.Errorf("%s: 段落定位不可用", path)
+		}
+		value, e := lookup.PassageSelector(id, *sel.PassageStart, *sel.PassageEnd)
+		if e != nil {
+			return &semantics.ValidationError{Pointer: path, Message: e.Error(), Hint: "按工作包的 passages 编号或使用唯一 selector"}
+		}
+		*sel = value
+		return nil
+	}
+	for i := range org.Units {
+		unit := &org.Units[i]
+		base := fmt.Sprintf("/analysis/organization/units/%d", i)
+		if e := resolve(asset, base, &unit.Selector); e != nil {
+			return e
+		}
+		for j := range unit.Context {
+			if e := resolve(asset, fmt.Sprintf("%s/context/%d", base, j), &unit.Context[j]); e != nil {
+				return e
+			}
+		}
+		for j := range unit.Mentions {
+			if e := resolve(asset, fmt.Sprintf("%s/mentions/%d", base, j), &unit.Mentions[j].Selector); e != nil {
+				return e
+			}
+		}
+	}
+	for i := range org.Links {
+		l := &org.Links[i]
+		base := fmt.Sprintf("/analysis/organization/links/%d", i)
+		if e := resolve(l.Source.AssetID, base+"/source", &l.Source.Selector); e != nil {
+			return e
+		}
+		if e := resolve(l.Target.AssetID, base+"/target", &l.Target.Selector); e != nil {
+			return e
+		}
+		for j := range l.Conditions {
+			e := &l.Conditions[j]
+			if err := resolve(e.AssetID, fmt.Sprintf("%s/conditions/%d", base, j), &e.Selector); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
