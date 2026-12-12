@@ -368,7 +368,7 @@ def _verified_text(repository: Path, item: dict[str, Any], name: str) -> str:
 
 
 def _verified_json(repository: Path, item: dict[str, Any], name: str) -> dict[str, Any]:
-    path = repository / item["path"]
+    path = frozen_inputs.input_path(repository, item["path"], item["sha256"])
     _require(path.is_file() and evidence.file_sha256(path) == item["sha256"], f"{name}文件漂移")
     value = _load_json(path)
     _require(value.get("identity") == item["identity"], f"{name}身份错绑")

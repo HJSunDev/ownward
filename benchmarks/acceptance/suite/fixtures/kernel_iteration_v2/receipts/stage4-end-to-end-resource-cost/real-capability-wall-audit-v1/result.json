@@ -1,0 +1,127 @@
+{
+  "contract_identity": "40f44ae017e19108f53d1957504dda576c15232dca0a3a27360c38e027c5a252",
+  "end_to_end_wall_seconds": {
+    "authorized_routes": [],
+    "candidate_component_maximum_seconds": 9.880944000000376,
+    "component": "local-create-retrieval-and-semantic-submit-critical-path",
+    "current_candidate_component_seconds": 15.84647810000152,
+    "current_create_seconds": 14.96799999999348,
+    "frozen_repeatability_error_seconds": 0.9999999999990905,
+    "known_cold_start_upper_bound_seconds": 4.2656031,
+    "known_native_vector_cold_start_seconds_per_question": 1.4218677,
+    "mechanical_work_decomposition": {
+      "assets": 13,
+      "authority_batch_calls": 3,
+      "derived_batch_writes": 3,
+      "embedding_calls": 5,
+      "long_documents": 1,
+      "questions": 3,
+      "short_documents": 12
+    },
+    "minimum_improvement_seconds": 5.965534100001143,
+    "passed": false,
+    "phase_sum_used_as_wall": false,
+    "route_authorization_minimum_seconds": 6.965534100000234,
+    "routes": [
+      {
+        "authorized": false,
+        "maximum_evidenced_improvement_seconds": 4.2656031,
+        "name": "eliminate-per-question-vector-cold-start-only",
+        "reason": "even removing every measured cold start is insufficient; moving it outside the measured path would only relabel cost",
+        "required_with_repeatability_margin_seconds": 6.965534100000234
+      },
+      {
+        "authorized": false,
+        "name": "merge-existing-document-request-boundaries-only",
+        "reason": "all exact document vectors remain mandatory and existing receipts do not prove boundary overhead near the required margin",
+        "reducible_request_boundaries": 2
+      },
+      {
+        "authorized": false,
+        "name": "authority-or-derived-durable-write-change",
+        "reason": "the immutable trace times the CreateBatch envelope only; no subphase receipt proves either durable write can supply the required margin"
+      }
+    ],
+    "same_binary_create_samples": [
+      {
+        "counts": {
+          "assets": 13,
+          "authority_batch_calls": 3,
+          "derived_batch_writes": 3,
+          "embedding_calls": 5,
+          "long_documents": 1,
+          "questions": 3,
+          "short_documents": 12
+        },
+        "create_seconds": 14.96799999999348,
+        "name": "storage-quality-v1"
+      },
+      {
+        "counts": {
+          "assets": 13,
+          "authority_batch_calls": 3,
+          "derived_batch_writes": 3,
+          "embedding_calls": 5,
+          "long_documents": 1,
+          "questions": 3,
+          "short_documents": 12
+        },
+        "create_seconds": 15.20299999999952,
+        "name": "compact-quality-v3"
+      },
+      {
+        "counts": {
+          "assets": 13,
+          "authority_batch_calls": 3,
+          "derived_batch_writes": 3,
+          "embedding_calls": 5,
+          "long_documents": 1,
+          "questions": 3,
+          "short_documents": 12
+        },
+        "create_seconds": 14.20300000000043,
+        "name": "compact-quality-v4"
+      }
+    ],
+    "status": "open-no-route-has-proven-mathematical-margin",
+    "subphase_timing_status": "not-identifiable-from-existing-create-batch-envelope",
+    "v0_candidate_component_baseline_seconds": 19.761888000000752
+  },
+  "formal": false,
+  "formal_state_sha256": "3c7826e0ef86a82ddfab676886e384e2674a23dc80f6df3612d4443be00ffcdc",
+  "formal_state_written": false,
+  "identity": "c7480729170c671dcbfc1c441abb7a708c3378f2285f29a8c6ab79e77b215a1b",
+  "implementation_performed": false,
+  "implementation_rejected_before_code_change": true,
+  "next_validation": "instrument-candidate-only-create-batch-subphases-and-separate-exact-document-embedding-inference-from-authority-and-derived-durable-writes-before-authorizing-one-route",
+  "ownward_data_bytes": {
+    "candidate": 203992,
+    "candidate_ratio": 0.4054281807485611,
+    "maximum_ratio": 0.5,
+    "passed": true,
+    "v0_baseline": 503152
+  },
+  "schema": "ownward.kernel-iteration-stage4-resource-cost-real-capability-wall-audit/v1",
+  "semantic_input_tokens": {
+    "balanced_request_prompt_and_schema_matches": 12,
+    "candidate_component_maximum": 10247.5,
+    "candidate_component_tokens": 9674,
+    "candidate_composition_identity": "48a113a84644efec751f4ecb3428ca7deda506782dc1daffaabced70901dfed0",
+    "candidate_subject_identity": "a6b545a43ae7cda19facbb1f9ef0169497374701afdf29d796af50345b8ed86a",
+    "component": "generic-semantic-instruction-plus-work-payload-native-usage-delta",
+    "generic_execution_trace": {
+      "analysis_calls": 12,
+      "fact_equivalence_valid": true,
+      "work_items": 46
+    },
+    "passed": true,
+    "quality": "development-4/4-long-multifact-5/5-regression-8/8",
+    "representation": "ownward.semantic-indexed-body-context-table/v2",
+    "representation_manifest_identity": "fe1b97771c1023ee7cc7963bd3e4804faf279b136db6ff99703962606ec97442",
+    "resume": "byte-identical-zero-model-zero-product-execution",
+    "selection": "candidate-composition-declared",
+    "special_candidate_flag": false,
+    "wrapper_or_monkeypatch": false
+  },
+  "stage4_complete": false
+}

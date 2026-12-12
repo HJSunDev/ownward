@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import tempfile
 from pathlib import Path
 import unittest
 
+import frozen_inputs
 import kernel_iteration_evidence as evidence
 import kernel_iteration_stage4_resource_cost_representation_finalize as finalize
 import kernel_iteration_validation as validation
@@ -41,6 +45,32 @@ class RepresentationLifecycleFinalTests(unittest.TestCase):
             "development": {"observation": copy.deepcopy(observation)},
             "regression": {"observation": copy.deepcopy(observation)},
         }
+
+    def test_archived_receipt_rejects_corruption_without_using_the_run_directory(self):
+        relative = ".tmp/kernel-v2-major-iteration/example/result.json"
+        original = b'{"value": 1}\n'
+        digest = hashlib.sha256(original).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            old = repository / relative
+            old.parent.mkdir(parents=True)
+            old.write_bytes(original)
+            archive = repository / "benchmarks/acceptance/suite/fixtures/kernel_iteration_v2/receipts"
+            copy = archive / "example/result.json"
+            copy.parent.mkdir(parents=True)
+            (archive / "sources.json").write_text(json.dumps({relative: digest}), encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                frozen_inputs.read_text(repository, relative, digest)
+            copy.write_bytes(original.replace(b"\n", b"\r\n"))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                frozen_inputs.read_text(repository, relative, digest)
+            copy.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                frozen_inputs.read_text(repository, relative, "0" * 64)
+            self.assertEqual(frozen_inputs.read_text(repository, relative, digest), original.decode())
+            (archive / "sources.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unregistered"):
+                frozen_inputs.read_text(repository, relative, digest)
 
     def test_final_gate_binds_behavior_quality_cost_and_identity(self) -> None:
         result = finalize.evaluate(self.contract, self.rounds, self.quality, self.contract["formal_state"]["sha256"])

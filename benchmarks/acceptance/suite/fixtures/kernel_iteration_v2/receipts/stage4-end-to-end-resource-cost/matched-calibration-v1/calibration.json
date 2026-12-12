@@ -1,0 +1,518 @@
+{
+  "calibration_elapsed_seconds": 11.8544631,
+  "calibration_request_count": 48,
+  "contract_identity": "72fbe01f3671408df23c0c9f93906022aab1046ac7ec49ecfc457daeadff2677",
+  "formal": false,
+  "formal_state_sha256": "3c7826e0ef86a82ddfab676886e384e2674a23dc80f6df3612d4443be00ffcdc",
+  "formal_state_written": false,
+  "gate_migration": {
+    "cross_dimension_compensation": false,
+    "end_to_end_wall_seconds": {
+      "candidate_component": "create-retrieval-persistence-plus-semantic-work-dependent-critical-path-residual",
+      "candidate_component_maximum": 25.00228215000038,
+      "candidate_component_passed": false,
+      "candidate_component_ratio": 0.8137027498307968,
+      "migration_allowed": true,
+      "original_global_gate_mathematically_unreachable": true,
+      "original_global_half_target": 56.25749999999971,
+      "original_global_metric_preserved_as_diagnostic": true,
+      "v0_candidate_component_baseline": 50.00456430000076,
+      "v0_shared_and_minimum_semantic_floor": 62.51043569999866,
+      "v2_candidate_component": 40.68885147500151
+    },
+    "formal_acceptance_contract_changed": false,
+    "ownward_data_bytes": {
+      "candidate_ratio": 0.40725864152383373,
+      "maximum_ratio": 0.5,
+      "original_gate_changed": false,
+      "passed": true
+    },
+    "semantic_input_tokens": {
+      "candidate_component": "generic-semantic-instruction-plus-work-payload-native-usage-delta",
+      "candidate_component_maximum": 10247.5,
+      "candidate_component_passed": false,
+      "candidate_component_ratio": 0.9937545742864113,
+      "migration_allowed": true,
+      "original_global_gate_mathematically_unreachable": true,
+      "original_global_half_target": 28733.0,
+      "original_global_metric_preserved_as_diagnostic": true,
+      "v0_candidate_component_baseline": 20495,
+      "v0_fixed_host_schema_minimum_floor": 36971,
+      "v2_candidate_component": 20367
+    }
+  },
+  "identity": "7fc4d2ebc5831f672f9199259be885d99e77c9481ed2cb5a0da47d6793851162",
+  "implementation_authorized": true,
+  "model_profile": {
+    "cached_input_tokens_required": 0,
+    "codex_binary_sha256": "0c149db80ed0bf442c810146b0ad0163b74982fe4542d673f56c354d7b8229cb",
+    "external_api_or_key_allowed": false,
+    "fresh_ephemeral_thread_per_request": true,
+    "model": "gpt-5.6-luna",
+    "reasoning_effort": "low",
+    "sandbox": "read-only",
+    "tools": "disabled",
+    "transport": "codex-app-server-pool-stdio"
+  },
+  "next_validation": "prove-mandatory-semantic-facts-token-lower-bound-can-pass-before-changing-protocol",
+  "schema": "ownward.kernel-iteration-stage4-resource-cost-matched-calibration/v1",
+  "source_call_count": 24,
+  "stage4_complete": false,
+  "subjects": {
+    "v0": {
+      "calls": 12,
+      "request_ledger": [
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3144,
+          "full_input_tokens": 6262,
+          "full_wall_seconds": 25.643873600000003,
+          "generic_semantic_instruction_increment_tokens": 184,
+          "instruction_wall_seconds": 10.818084699999998,
+          "material": "development",
+          "minimum_wall_seconds": 8.8816111,
+          "question_id": "v2d-long-multifact",
+          "schema_identity": "db5a4d7d627002068dd325e650f0677869e262e097e0e0527513d137f41aa7ce",
+          "work_count": 7,
+          "work_payload_increment_tokens": 2934
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3128,
+          "full_input_tokens": 5497,
+          "full_wall_seconds": 16.3594491,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 10.1115616,
+          "material": "development",
+          "minimum_wall_seconds": 9.529999199999999,
+          "question_id": "v2d-multisession-sufficiency",
+          "schema_identity": "94f819e696e2c31271b5c71d020ed7d450acbd4b9408facb7768a039ada6b2c2",
+          "work_count": 6,
+          "work_payload_increment_tokens": 2190
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3081,
+          "full_input_tokens": 5087,
+          "full_wall_seconds": 13.795361799999995,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 6.441196600000001,
+          "material": "development",
+          "minimum_wall_seconds": 6.8092749999999995,
+          "question_id": "v2d-structured-boundary",
+          "schema_identity": "cdb95cfb63c2c08757198a950bf4c854821d71b0f7019cf4b6bc7c56ea2f6c98",
+          "work_count": 4,
+          "work_payload_increment_tokens": 1827
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3105,
+          "full_input_tokens": 5333,
+          "full_wall_seconds": 19.302656000000002,
+          "generic_semantic_instruction_increment_tokens": 184,
+          "instruction_wall_seconds": 9.1894056,
+          "material": "development",
+          "minimum_wall_seconds": 8.151394699999997,
+          "question_id": "v2d-temporal-conflict",
+          "schema_identity": "9a3d781c4eb2fc02cfe8040d28efd8af75bbb861b87b993b22b4c8bc9991cdb1",
+          "work_count": 5,
+          "work_payload_increment_tokens": 2044
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3057,
+          "full_input_tokens": 4403,
+          "full_wall_seconds": 13.1808663,
+          "generic_semantic_instruction_increment_tokens": 184,
+          "instruction_wall_seconds": 6.455571899999999,
+          "material": "regression",
+          "minimum_wall_seconds": 6.752366000000002,
+          "question_id": "v2r-assistant",
+          "schema_identity": "12660e322055e88d0d8469b3b21fbbabee73634eac83c7ad2d20b5ef991561c4",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1162
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3065,
+          "full_input_tokens": 4493,
+          "full_wall_seconds": 15.187153100000003,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 6.2748297000000015,
+          "material": "regression",
+          "minimum_wall_seconds": 7.934241,
+          "question_id": "v2r-long-structure",
+          "schema_identity": "668f1010c7762d4620dcc18f9d942deb415f245926e50326e4bec55904ebb4f6",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1249
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3064,
+          "full_input_tokens": 4386,
+          "full_wall_seconds": 12.614606600000002,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 9.186689599999998,
+          "material": "regression",
+          "minimum_wall_seconds": 6.984808599999997,
+          "question_id": "v2r-multisession",
+          "schema_identity": "98685f3570246f89bd3c729507032636c6b5fcb13f9658787725b0535b31c2b0",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1143
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3069,
+          "full_input_tokens": 4391,
+          "full_wall_seconds": 13.651815099999999,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 6.904547200000003,
+          "material": "regression",
+          "minimum_wall_seconds": 7.468519900000004,
+          "question_id": "v2r-preference",
+          "schema_identity": "89925cbd00b6fb90f6a8ca13b0e77b8c8a73b11fcfb6a59ccd579fe47476df75",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1148
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3068,
+          "full_input_tokens": 4430,
+          "full_wall_seconds": 12.436759600000002,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 6.6074378,
+          "material": "regression",
+          "minimum_wall_seconds": 6.206994200000004,
+          "question_id": "v2r-short-structure",
+          "schema_identity": "3805dabde21acd6cc6f8cb967c4dda8cbb733eef72c3ac0f2d3cd82733157395",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1188
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3061,
+          "full_input_tokens": 4392,
+          "full_wall_seconds": 11.823818499999998,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 11.437905899999997,
+          "material": "regression",
+          "minimum_wall_seconds": 6.462476199999998,
+          "question_id": "v2r-temporal",
+          "schema_identity": "a8f2c473ad7e032942ed906e51821b4679ec52d0e6341e72f64191149e7773ce",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1152
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3063,
+          "full_input_tokens": 4393,
+          "full_wall_seconds": 12.003403299999995,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 6.651313999999999,
+          "material": "regression",
+          "minimum_wall_seconds": 6.326839,
+          "question_id": "v2r-update",
+          "schema_identity": "a579429c1a862f2726e56fd9b200dddd74ba1744168475bd891dd6dc90b4a2d7",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1151
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3066,
+          "full_input_tokens": 4399,
+          "full_wall_seconds": 14.0004788,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 6.628300199999998,
+          "material": "regression",
+          "minimum_wall_seconds": 5.845217899999994,
+          "question_id": "v2r-user",
+          "schema_identity": "58a17cc131dea30aa30e8e35279a364f46721f3d063d02bab29dfd60358f9e3f",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1159
+        }
+      ],
+      "semantic_minimum_four_worker_wall_lower_bound_seconds": 21.838435699999998,
+      "token_ledger": {
+        "candidate_controllable_increment_tokens": 20495,
+        "closure_error_tokens": 0,
+        "fixed_host_schema_and_minimum_request_tokens": 36971,
+        "full_input_tokens": 57466,
+        "generic_semantic_instruction_increment_tokens": 2148,
+        "work_payload_increment_tokens": 18347
+      },
+      "wall_critical_path": {
+        "candidate_controlled_seconds": 71.84300000000076,
+        "candidate_controlled_share": 0.6385193085366496,
+        "critical_chain_phase_seconds": {
+          "create": 19.29699999999866,
+          "judge": 12.719000000004598,
+          "other": 11.030000000006112,
+          "reader": 16.469999999993888,
+          "retrieval": 0.23399999999674037,
+          "scheduler_residual": 0.4529999999940628,
+          "semantic": 52.312000000005355
+        },
+        "materials": {
+          "development": {
+            "critical_question_ids": [
+              "v2d-long-multifact"
+            ],
+            "critical_question_wall_seconds": 49.32800000000134,
+            "phase_seconds_on_critical_chain": {
+              "create": 10.390999999995984,
+              "judge": 4.0,
+              "other": 4.765000000006694,
+              "reader": 4.3439999999973224,
+              "retrieval": 0.09399999999732245,
+              "semantic": 25.734000000004016
+            },
+            "report_wall_seconds": 49.43699999999808,
+            "scheduler_and_boundary_residual_seconds": 0.10899999999674037
+          },
+          "regression": {
+            "critical_question_ids": [
+              "v2r-user",
+              "v2r-short-structure"
+            ],
+            "critical_question_wall_seconds": 62.734000000004016,
+            "phase_seconds_on_critical_chain": {
+              "create": 8.906000000002678,
+              "judge": 8.719000000004598,
+              "other": 6.264999999999418,
+              "reader": 12.125999999996566,
+              "retrieval": 0.13999999999941792,
+              "semantic": 26.57800000000134
+            },
+            "report_wall_seconds": 63.07800000000134,
+            "scheduler_and_boundary_residual_seconds": 0.34399999999732245
+          }
+        },
+        "phase_sum_rejected_as_wall": true,
+        "runner_and_unclassified_seconds": 11.483000000000175,
+        "shared_reader_judge_seconds": 29.188999999998487,
+        "true_wall_seconds": 112.51499999999942
+      }
+    },
+    "v2": {
+      "calls": 12,
+      "request_ledger": [
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3151,
+          "full_input_tokens": 6194,
+          "full_wall_seconds": 20.979374,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 10.009730400000002,
+          "material": "development",
+          "minimum_wall_seconds": 10.4381968,
+          "question_id": "v2d-long-multifact",
+          "schema_identity": "686fe1281795b751f97442ba6c182ce6b742ef113dfcf27c4c35f8f5247d6055",
+          "work_count": 7,
+          "work_payload_increment_tokens": 2869
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3127,
+          "full_input_tokens": 5469,
+          "full_wall_seconds": 15.498614000000003,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 8.577776799999995,
+          "material": "development",
+          "minimum_wall_seconds": 8.516615799999997,
+          "question_id": "v2d-multisession-sufficiency",
+          "schema_identity": "4cb23d59d77a6cb7169204fc9bb834271f83dca3b7becdfe3deb93f625fad158",
+          "work_count": 6,
+          "work_payload_increment_tokens": 2163
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3086,
+          "full_input_tokens": 5013,
+          "full_wall_seconds": 15.5914271,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 7.235757900000003,
+          "material": "development",
+          "minimum_wall_seconds": 7.800729500000003,
+          "question_id": "v2d-structured-boundary",
+          "schema_identity": "dbb97728e16fff59b8a9475d8a41ddda857f5979f98094d73ae11dd60b2f54cc",
+          "work_count": 4,
+          "work_payload_increment_tokens": 1748
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3110,
+          "full_input_tokens": 5249,
+          "full_wall_seconds": 18.4251631,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 7.5635626000000045,
+          "material": "development",
+          "minimum_wall_seconds": 8.000953199999998,
+          "question_id": "v2d-temporal-conflict",
+          "schema_identity": "e33169eb30f7d21a6a377a2bc564c31ed9cf0019d548e9b28dc942a272f3c3cf",
+          "work_count": 5,
+          "work_payload_increment_tokens": 1965
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3069,
+          "full_input_tokens": 4427,
+          "full_wall_seconds": 14.299448799999999,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 8.113017,
+          "material": "regression",
+          "minimum_wall_seconds": 6.38286699999999,
+          "question_id": "v2r-assistant",
+          "schema_identity": "8494031e30e308d73e4e816e94274429f8af6a8da2d5d85308f23028bf86209b",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1184
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3066,
+          "full_input_tokens": 4490,
+          "full_wall_seconds": 11.7610356,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 7.860075100000003,
+          "material": "regression",
+          "minimum_wall_seconds": 7.73896529999999,
+          "question_id": "v2r-long-structure",
+          "schema_identity": "518ac3878db0774d9736a03e59aadb752a94088f928ae8f4b87493116af86a01",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1245
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3061,
+          "full_input_tokens": 4390,
+          "full_wall_seconds": 12.121350200000002,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 6.278756399999992,
+          "material": "regression",
+          "minimum_wall_seconds": 6.467567400000007,
+          "question_id": "v2r-multisession",
+          "schema_identity": "6b03a6ba6a77dd733e408fa5c656e04853a7a50bddcca3f3de40ecd8fccb8787",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1150
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3072,
+          "full_input_tokens": 4428,
+          "full_wall_seconds": 8.8763138,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 7.182053300000007,
+          "material": "regression",
+          "minimum_wall_seconds": 6.745018999999999,
+          "question_id": "v2r-preference",
+          "schema_identity": "f4d581e6f7b329318932e22425b3c6b19e045e8e5f051b41abfad7159e0b9825",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1182
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3066,
+          "full_input_tokens": 4450,
+          "full_wall_seconds": 13.768308599999997,
+          "generic_semantic_instruction_increment_tokens": 174,
+          "instruction_wall_seconds": 7.464369200000007,
+          "material": "regression",
+          "minimum_wall_seconds": 5.8063199999999995,
+          "question_id": "v2r-short-structure",
+          "schema_identity": "57422907c024348f3c5631169cf47cc38211df29a5aeb4ec232a40c9836819e7",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1210
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3068,
+          "full_input_tokens": 4415,
+          "full_wall_seconds": 11.967070000000001,
+          "generic_semantic_instruction_increment_tokens": 179,
+          "instruction_wall_seconds": 7.294878499999996,
+          "material": "regression",
+          "minimum_wall_seconds": 6.429828700000002,
+          "question_id": "v2r-temporal",
+          "schema_identity": "87f85a753455d456d15cda7791bd303d43cb0ef15395fdf51666312ff5db197c",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1168
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3068,
+          "full_input_tokens": 4415,
+          "full_wall_seconds": 11.464305199999998,
+          "generic_semantic_instruction_increment_tokens": 189,
+          "instruction_wall_seconds": 14.533834800000008,
+          "material": "regression",
+          "minimum_wall_seconds": 7.019446500000001,
+          "question_id": "v2r-update",
+          "schema_identity": "c32cc6b9fc11758ee37bd518a7c6b22653b1b475537472ae8054772b98fcd436",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1158
+        },
+        {
+          "fixed_host_schema_and_minimum_request_tokens": 3062,
+          "full_input_tokens": 4433,
+          "full_wall_seconds": 12.091839299999998,
+          "generic_semantic_instruction_increment_tokens": 184,
+          "instruction_wall_seconds": 6.329635100000004,
+          "material": "regression",
+          "minimum_wall_seconds": 6.6420849,
+          "question_id": "v2r-user",
+          "schema_identity": "c5b0518c80a77172a51d887d79805615be2d3c55f28e001c78f8072e0033b689",
+          "work_count": 3,
+          "work_payload_increment_tokens": 1187
+        }
+      ],
+      "semantic_minimum_four_worker_wall_lower_bound_seconds": 21.997148524999997,
+      "token_ledger": {
+        "candidate_controllable_increment_tokens": 20367,
+        "closure_error_tokens": 0,
+        "fixed_host_schema_and_minimum_request_tokens": 37006,
+        "full_input_tokens": 57373,
+        "generic_semantic_instruction_increment_tokens": 2138,
+        "work_payload_increment_tokens": 18229
+      },
+      "wall_critical_path": {
+        "candidate_controlled_seconds": 62.68600000000151,
+        "candidate_controlled_share": 0.6265655142083,
+        "critical_chain_phase_seconds": {
+          "create": 14.96799999999348,
+          "judge": 12.82900000000518,
+          "other": 9.43699999999808,
+          "reader": 14.735000000000582,
+          "retrieval": 0.2649999999994179,
+          "scheduler_residual": 0.3600000000005821,
+          "semantic": 47.453000000008615
+        },
+        "materials": {
+          "development": {
+            "critical_question_ids": [
+              "v2d-long-multifact"
+            ],
+            "critical_question_wall_seconds": 42.82800000000134,
+            "phase_seconds_on_critical_chain": {
+              "create": 7.577999999994063,
+              "judge": 4.344000000004598,
+              "other": 4.2810000000026776,
+              "reader": 5.046999999998661,
+              "retrieval": 0.125,
+              "semantic": 21.45300000000134
+            },
+            "report_wall_seconds": 42.9690000000046,
+            "scheduler_and_boundary_residual_seconds": 0.14100000000325963
+          },
+          "regression": {
+            "critical_question_ids": [
+              "v2r-user",
+              "v2r-short-structure"
+            ],
+            "critical_question_wall_seconds": 56.859000000004016,
+            "phase_seconds_on_critical_chain": {
+              "create": 7.389999999999418,
+              "judge": 8.485000000000582,
+              "other": 5.155999999995402,
+              "reader": 9.68800000000192,
+              "retrieval": 0.13999999999941792,
+              "semantic": 26.000000000007276
+            },
+            "report_wall_seconds": 57.07800000000134,
+            "scheduler_and_boundary_residual_seconds": 0.21899999999732245
+          }
+        },
+        "phase_sum_rejected_as_wall": true,
+        "runner_and_unclassified_seconds": 9.796999999998661,
+        "shared_reader_judge_seconds": 27.564000000005763,
+        "true_wall_seconds": 100.04700000000594
+      }
+    }
+  },
+  "transport": {
+    "active_turns": 0,
+    "max_active": 1,
+    "per_worker_max_active": 1,
+    "pool_size": 8,
+    "process_starts": 8,
+    "rate_limit_observed": false,
+    "server_processes": 8,
+    "transport": "codex-app-server-pool-stdio",
+    "worker_restarts": 0
+  }
+}

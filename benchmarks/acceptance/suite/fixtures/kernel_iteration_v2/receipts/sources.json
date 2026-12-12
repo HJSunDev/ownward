@@ -1,0 +1,9 @@
+{
+  ".tmp/kernel-v2-major-iteration/candidates/end-to-end-resource-cost-representation-lifecycle-v5/candidate-receipt.json": "57b177429df235fbd5e2442c5c55eae1d27ec9db39a47a954424edc1f878ee77",
+  ".tmp/kernel-v2-major-iteration/stage4-end-to-end-resource-cost/matched-calibration-v1/calibration.json": "12f80c7c2061be2d0e4be0af503ade6f64bef6923c4c5bc4edb3f07e2d307310",
+  ".tmp/kernel-v2-major-iteration/stage4-end-to-end-resource-cost/matched-create-v3/result.json": "398996babe5e50d4fe3483bdf765a25e0f77b7e9083154def8c731db515e0692",
+  ".tmp/kernel-v2-major-iteration/stage4-end-to-end-resource-cost/non-create-decomposition-v1/result.json": "4dfc4c18f386f1098415a8787dee24a25fa08c3004ec65aa918dcb29235dc207",
+  ".tmp/kernel-v2-major-iteration/stage4-end-to-end-resource-cost/raw-vector-lifecycle-v1/result.json": "9e222e874ba4e16e38303e9996369f86f4907cb4ec58bd114fbe7381e0b30595",
+  ".tmp/kernel-v2-major-iteration/stage4-end-to-end-resource-cost/real-capability-wall-audit-v1/result.json": "07da31c5fbd7fcf1220f3fb2a2441d1a7f4dfab8058959c75699d071ea5deb76",
+  ".tmp/kernel-v2-major-iteration/stage4-end-to-end-resource-cost/representation-lifecycle-feasibility-v1/result.json": "b9dfc4652e8b118f8f012ac03f3a3421418da48ad1e67f19867fbc1eda5c2ca6"
+}

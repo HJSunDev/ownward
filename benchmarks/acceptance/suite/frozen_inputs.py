@@ -26,16 +26,46 @@ def _matches(data: bytes, digest: str) -> bool:
     )
 
 
-def read_text(repository: Path, relative: str, digest: str) -> str:
-    repository = repository.resolve()
-    path = (repository / relative).resolve()
-    if not path.is_relative_to(repository) or not relative or len(digest) != 64:
+_RUN_PREFIX = ".tmp/kernel-v2-major-iteration/"
+_ARCHIVE = Path("benchmarks/acceptance/suite/fixtures/kernel_iteration_v2/receipts")
+
+
+def input_path(repository: Path, relative: str, digest: str) -> Path:
+    """Resolve frozen V2 run receipts inside the fixture, before touching any run directory."""
+    root = repository.resolve()
+    name = Path(relative)
+    if not relative or name.is_absolute() or ".." in name.parts:
         raise ValueError("Invalid frozen input reference")
+    if tuple(part.casefold() for part in name.parts[:2]) == (".tmp", "kernel-v2-major-iteration"):
+        archive = (root / _ARCHIVE).resolve()
+        index = (archive / "sources.json").resolve()
+        if not archive.is_relative_to(root) or index.parent != archive:
+            raise ValueError("Invalid frozen receipt archive")
+        sources = json.loads(index.read_text(encoding="utf-8"))
+        if relative not in sources or sources[relative] != digest:
+            raise ValueError(f"Unregistered frozen receipt or digest mismatch: {relative}")
+        root = archive
+        name = Path(*name.parts[2:])
+    path = (root / name).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("Invalid frozen input reference")
+    return path
+
+
+def read_text(repository: Path, relative: str, digest: str) -> str:
+    if len(digest) != 64:
+        raise ValueError("Invalid frozen input digest")
+    path = input_path(repository, relative, digest)
+    if relative.startswith(_RUN_PREFIX) and path.is_relative_to(repository.resolve() / _ARCHIVE):
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Frozen receipt digest mismatch: {relative}")
+        return data.decode("utf-8")
     if path.is_file():
         data = path.read_bytes()
         if _matches(data, digest):
             return data.decode("utf-8")
-    return _historical_text(str(repository), path.relative_to(repository).as_posix(), digest)
+    return _historical_text(str(repository.resolve()), relative, digest)
 
 
 @lru_cache(maxsize=128)

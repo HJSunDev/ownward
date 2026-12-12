@@ -1,0 +1,146 @@
+{
+  "active_gate": {
+    "controlled_half_maximum_seconds": 6.711906625000376,
+    "current_plus_error_seconds": 10.508403350001519,
+    "current_v2_controlled_seconds": 9.508403350001519,
+    "repeatability_error_seconds": 1.0,
+    "required_improvement_seconds": 3.796496725001143,
+    "single_active_gate": true,
+    "source": "matched-v0-v2-create/v2",
+    "v0_controlled_baseline_seconds": 13.423813250000752
+  },
+  "authorization": {
+    "behavior_equivalent_deferral_lifecycle_established": false,
+    "candidate_built": false,
+    "implementation_authorized": false,
+    "net_mathematical_margin_established": false,
+    "new_measurement_authorized": false,
+    "reason": "the gross envelope is large enough, but no behavior-equivalent lifecycle removes it from the end-to-end path",
+    "source_lifecycle_audited": true
+  },
+  "contract_identity": "125278c6aa9d6a34dc91bfe1ced32b22b93dad60ce6b5bc34aa14c3c2561abb7",
+  "cost_lower_bound": {
+    "accounting": "preserving the frozen semantic candidate set requires the same 12 raw vectors before semantic work; moving them across the CreateBatch boundary cannot shorten the full create-to-semantic-to-query critical path",
+    "gross_opportunity_margin_seconds": 1.1564104749988555,
+    "observed_short_raw_embedding_after_common_startup_seconds": 4.9529071999999985,
+    "proven_net_removable_lower_bound_seconds": 0.0,
+    "proven_net_removable_upper_bound_under_exact_work_identity_seconds": 0.0,
+    "remaining_shortfall_seconds": 3.796496725001143,
+    "required_real_improvement_seconds": 3.796496725001143
+  },
+  "decision": "reject-raw-vector-deferral-before-implementation-and-keep-stage4-open",
+  "execution": {
+    "candidate_builds": 0,
+    "judge_executions": 0,
+    "model_executions": 0,
+    "new_observation_performed": false,
+    "product_executions": 0,
+    "reader_executions": 0
+  },
+  "formal": false,
+  "formal_state_sha256": "3c7826e0ef86a82ddfab676886e384e2674a23dc80f6df3612d4443be00ffcdc",
+  "formal_state_written": false,
+  "identity": "553029aec0e1ec664ef8f27a8736c1d9ef0cf4dc3d0342e84980ffe858b042d6",
+  "lifecycle": [
+    {
+      "observed_behavior": "authority and lexical state become current before collaborative preparation, but the public mutation call waits for preparation",
+      "owner": "authority-and-lexical",
+      "raw_vector_duty": "none-before-collaborative-preparation",
+      "stage": "create-or-update-authority"
+    },
+    {
+      "observed_behavior": "every short current authority body is embedded synchronously and stored in the pending derived record",
+      "owner": "core-collaboration",
+      "raw_vector_duty": "pending-query-semantic-hit-and-semantic-work-candidate-selection",
+      "stage": "pending-preparation"
+    },
+    {
+      "observed_behavior": "semantic work resolves the already persisted WorkReference; it does not recompute candidates",
+      "owner": "core-collaboration",
+      "raw_vector_duty": "the vector already contributed merged semantic candidates before WorkReference was sealed",
+      "stage": "semantic-work-freeze"
+    },
+    {
+      "observed_behavior": "semantic-analysis vectors are generated only when the record has no embedding",
+      "owner": "core-collaboration",
+      "raw_vector_duty": "a successful short-body raw vector suppresses semantic-analysis vector recovery",
+      "stage": "semantic-submit"
+    },
+    {
+      "observed_behavior": "the ready short record keeps the raw vector and exact query embedding searches it",
+      "owner": "derived-index-and-core-search",
+      "raw_vector_duty": "normal post-submit semantic retrieval representation",
+      "stage": "ready-query"
+    },
+    {
+      "observed_behavior": "startup loads all stored embeddings and rebuild reuses a current-revision same-space embedding before considering semantic analysis",
+      "owner": "core-generation-and-derived-store",
+      "raw_vector_duty": "durable recovery representation and semantic-work candidate input",
+      "stage": "restart-and-rebuild"
+    },
+    {
+      "observed_behavior": "lexical authority remains available; semantic submit may recover a missing vector from the accepted analysis",
+      "owner": "core-collaboration",
+      "raw_vector_duty": "absence is an explicit degraded path, not the normal short-body identity",
+      "stage": "embedding-failure"
+    }
+  ],
+  "preserved_evidence": {
+    "formal_state_sha256": "3c7826e0ef86a82ddfab676886e384e2674a23dc80f6df3612d4443be00ffcdc",
+    "matched_create_result_identity": "30375b31790b5fb70266dae436e8e8ada3283ea069e0920ca51bdbe52399e554",
+    "non_create_result_identity": "1f949ae4e534f79766dfd958c264f4db768325c5ccb06c502cd2891c62447520",
+    "non_create_seconds": 0.8784781000080386
+  },
+  "root_cause": {
+    "mechanism": "one untyped derived embedding field conflates pending raw-content candidate/search duties with the ready semantic retrieval representation",
+    "next_validation": "freeze-and-prove-a-versioned-pending-versus-ready-retrieval-representation-lifecycle-on-independent-materials-before-revisiting-cost; it must preserve semantic-work candidates, immediate pending queries, ready ranking, restart, rebuild and failure recovery",
+    "why_scheduling_is_not_the_root": "the vector is a semantic input and durable query identity, not merely work performed before the public write returns"
+  },
+  "route_assessment": [
+    {
+      "authorized": false,
+      "end_to_end_net_removable_seconds": 0.0,
+      "preserves_exact_semantic_work": true,
+      "preserves_public_write_latency": true,
+      "reason": "the Codex semantic request cannot start before the vector-dependent WorkReference exists, so this only shifts the same critical work",
+      "required_execution": "perform the same raw document embeddings before returning frozen work",
+      "route": "defer-raw-vector-until-semantic-work"
+    },
+    {
+      "authorized": false,
+      "end_to_end_net_removable_seconds": 0.0,
+      "preserves_exact_semantic_work": false,
+      "preserves_public_write_latency": true,
+      "reason": "without the vector the frozen candidate identity may change; with it there is no net saving",
+      "required_execution": "either omit vector-derived candidates or pay the same inference before semantic work",
+      "route": "lazy-raw-vector-only-on-pending-query"
+    },
+    {
+      "authorized": false,
+      "end_to_end_net_removable_seconds": 0.0,
+      "preserves_exact_semantic_work": false,
+      "preserves_public_write_latency": true,
+      "reason": "current short records retain raw vectors after submit, so replacement changes retrieval representation, ranking and recovery identity",
+      "required_execution": "introduce a different ready representation and its document embeddings",
+      "route": "replace-ready-raw-vector-with-semantic-analysis-vector"
+    },
+    {
+      "authorized": false,
+      "end_to_end_net_removable_seconds": 0.0,
+      "preserves_exact_semantic_work": false,
+      "preserves_public_write_latency": true,
+      "reason": "forbidden deferred debt and no single durable state transition proves completion",
+      "required_execution": "uncheckpointed work races query, semantic work, restart and update",
+      "route": "background-raw-vector-after-success"
+    }
+  ],
+  "schema": "ownward.kernel-iteration-stage4-resource-cost-raw-vector-lifecycle-result/v1",
+  "source_trace": {
+    "authority_write_and_public_return": "service.Create/CreateBatch/Update",
+    "benchmark_order": "create-batch -> freeze semantic-work -> analyze -> submit -> retrieve",
+    "pending_vector_and_work": "collaboration.prepareSemanticWork/prepareSemanticWorkBatch/newPendingSemanticRecord/semanticCandidates",
+    "query": "service.Search plus derived.Index",
+    "restart_and_rebuild": "service constructors plus generation.buildCollaborativeGeneration",
+    "submit_and_ready_representation": "collaboration.prepareSemanticVectorRecoveries/submitSemanticWithRecovery"
+  }
+}

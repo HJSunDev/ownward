@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import frozen_inputs
 import kernel_iteration_evidence as evidence
 import kernel_iteration_validation as validation
 
@@ -189,14 +190,12 @@ def load_contract(suite_root: Path) -> dict[str, Any]:
     _validate_identity(value, CONTRACT_SCHEMA, "非 CreateBatch 分解合同")
     _require(value.get("frozen_before_new_observation") is True, "分解合同未在新观测前冻结")
     _require(value.get("new_results_seen") is False, "分解合同错误声明已看到新结果")
-    for item in value["direct_dependencies"]:
-        path = repository / item["path"]
-        _require(path.is_file() and evidence.file_sha256(path) == item["sha256"], f"分解直接依赖漂移: {item['path']}")
+    frozen_inputs.verify_files(repository, value["direct_dependencies"])
     return value
 
 
 def _verified_source(repository: Path, item: dict[str, Any], name: str) -> dict[str, Any]:
-    path = repository / item["path"]
+    path = frozen_inputs.input_path(repository, item["path"], item["sha256"])
     _require(path.is_file() and evidence.file_sha256(path) == item["sha256"], f"{name} 文件漂移")
     value = _load_json(path)
     _require(value.get("identity") == item["identity"], f"{name} 身份错绑")

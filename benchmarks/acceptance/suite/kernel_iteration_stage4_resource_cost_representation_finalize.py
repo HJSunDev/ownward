@@ -56,7 +56,7 @@ def run(suite_root: Path, output_root: Path, formal_state: Path, *, resume: bool
             )
         rounds.append(current)
 
-    quality = {name: _verified(repository, item, f"表示生命周期 {name} 质量") for name, item in contract["quality_results"].items()}
+    quality = {name: _verified(repository / item["path"], item, f"表示生命周期 {name} 质量") for name, item in contract["quality_results"].items()}
     for name, value in quality.items():
         _require(value.get("passed") is True and value.get("subject_identity") == contract["subjects"]["v2"]["subject_identity"], f"{name} 质量未绑定当前候选")
         observation = value["observation"]
@@ -75,12 +75,12 @@ def load_contract(suite_root: Path, *, for_execution: bool = False) -> dict[str,
     if for_execution:
         drifted = {}
         for item in value["direct_dependencies"]:
-            path = repository / item["path"]
+            path = frozen_inputs.input_path(repository, item["path"], item["sha256"])
             current = evidence.text_file_sha256(path) if path.is_file() else None
             if not path.is_file() or not evidence.text_file_matches(path, item["sha256"]):
                 drifted[item["path"]] = {"frozen": item["sha256"], "current": current}
             elif "identity" in item:
-                _verified(repository, item, "表示生命周期终测直接依赖")
+                _verified(path, item, "表示生命周期终测直接依赖")
         if drifted:
             _verify_dependency_migration(suite_root, value["identity"], drifted)
     else:
@@ -271,8 +271,7 @@ def evaluate(contract: dict[str, Any], rounds: list[dict[str, Any]], quality: di
     return {**content, "identity": evidence.canonical_sha256(content)}
 
 
-def _verified(repository: Path, item: dict[str, Any], name: str) -> dict[str, Any]:
-    path = repository / item["path"]
+def _verified(path: Path, item: dict[str, Any], name: str) -> dict[str, Any]:
     _require(path.is_file() and evidence.file_sha256(path) == item["sha256"], f"{name} 漂移: {item['path']}")
     if "identity" not in item:
         return {"path": item["path"], "sha256": item["sha256"]}

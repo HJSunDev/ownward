@@ -1,0 +1,218 @@
+{
+  "authorization": {
+    "authorized_route": "sealed-current-revision-raw-vector-job-overlapped-with-external-semantic-analysis-and-atomically-promoted-with-the-accepted-receipt",
+    "candidate_implementation_authorized": true,
+    "candidate_measurement_authorized": true,
+    "candidate_must_receive_new_subject_identity": true,
+    "lifecycle_contract_frozen": true,
+    "net_mathematical_margin_passed": true,
+    "read_only_quality_feasibility_passed": true
+  },
+  "contract_identity": "e39272da7f832ed8275f99284aa03ad8fdf1b68b7833a368b9bece116ef93ce8",
+  "cost_feasibility": {
+    "background_overhang_seconds": 0.0,
+    "controlled_half_maximum_seconds": 6.711906625000376,
+    "current_v2_controlled_seconds": 9.508403350001519,
+    "failure_recovery_cost": "on-demand-current-revision-regeneration-is-explicit-and-not-a-success-path-credit",
+    "first_ready_query_cost": "zero-additional-when-the-sealed-job-completed-during-semantic-analysis; otherwise-the-query-joins-and-the-cost-remains-accounted",
+    "generation_cost_counted": true,
+    "maximum_existing_create_call_critical_path_seconds": 4.6449012,
+    "maximum_new_lifecycle_bookkeeping_seconds": 0.1,
+    "migration_cost": "zero-for-independent-empty-candidate-generation; existing states are not migrated",
+    "minimum_existing_external_semantic_request_wall_seconds": 12.7321065,
+    "observed_raw_inference_after_common_startup_seconds": 4.9529071999999985,
+    "passed": true,
+    "projected_controlled_seconds": 4.65549615000152,
+    "projected_net_improvement_seconds": 4.852907199999999,
+    "projected_with_repeatability_error_seconds": 5.65549615000152,
+    "required_net_improvement_seconds": 3.796496725001143
+  },
+  "decision": "authorize-one-independent-v2-lifecycle-candidate-subject-to-full-external-quality-and-ab-ba-gates",
+  "execution": {
+    "candidate_builds": 0,
+    "model_executions": 0,
+    "product_executions": 0,
+    "read_only_existing_traces_only": true
+  },
+  "external_contract": {
+    "candidate_and_work_reference_may_change": true,
+    "candidate_change_requires_new_subject": true,
+    "required_fact_delivery_and_final_answers_remain_frozen": true,
+    "simple_deferral_is_not_used_to_reject_new_subject_semantics": true,
+    "simple_exact-work-deferral_audit_preserved": "553029aec0e1ec664ef8f27a8736c1d9ef0cf4dc3d0342e84980ffe858b042d6"
+  },
+  "formal": false,
+  "formal_state_sha256": "3c7826e0ef86a82ddfab676886e384e2674a23dc80f6df3612d4443be00ffcdc",
+  "formal_state_written": false,
+  "identity": "fa20e1bf041683473a35aca3b5d175d5befafb0b07ceaca91a4b50b4fe2cfd38",
+  "lifecycle": {
+    "forbidden": [
+      "second-authority-or-parallel-ready-truth",
+      "ranking-a-stale-revision-vector",
+      "unsealed-background-debt",
+      "moving-work-outside-the-create-to-semantic-to-query-accounting-window",
+      "candidate-name-or-test-wrapper-behavior",
+      "benchmark-only-cache-or-runner-only-scheduling"
+    ],
+    "pending": {
+      "model": "EmbeddingGemma",
+      "producer": "v2-candidate-representation-lifecycle",
+      "provenance_type": "current-authority-body",
+      "query_behavior": "join-the-current-revision-job-before-exact-semantic-search; on verified generation failure preserve existing lexical failure-open behavior",
+      "revision": "exact-current-authority-revision",
+      "semantic_work_source": "explicit-relations-plus-current-authority-lexical-candidates",
+      "space": "resolved-from-sealed-vector-capability",
+      "vector_generation": "sealed-one-per-current-revision-background-job"
+    },
+    "ready": {
+      "model": "semantic-capability-from-validated-submission plus EmbeddingGemma",
+      "producer": "v2-candidate-representation-lifecycle",
+      "promotion": "atomic-derived-record-write-after-both-validated-semantic-receipt-and-current-revision-vector-are-complete",
+      "provenance_type": "accepted-semantic-receipt-plus-current-authority-body-vector",
+      "query_behavior": "same-exact-query-vector-and-document-vector-ranking-as-the-current-ready-path",
+      "revision": "exact-current-authority-revision",
+      "space": "same-sealed-vector-space-as-current-product"
+    },
+    "schema": "ownward.pending-ready-retrieval-representation/v1",
+    "transitions": [
+      "create-or-update-authority -> durable-pending-record -> sealed-vector-job",
+      "pending-query -> join-matching-job -> exact-semantic-query-or-existing-lexical-failure-open",
+      "semantic-work -> immutable-explicit-plus-lexical-WorkReference",
+      "semantic-submit -> validate-receipt -> join-matching-vector -> atomic-ready-record",
+      "concurrent-update -> invalidate-old-job-result -> new-revision-pending",
+      "generation-failure -> durable-pending-error-with-no-false-ready-state",
+      "restart -> recover-pending-from-record-and-regenerate-on-demand",
+      "rebuild -> rebuild-one-current-revision-job-without-reading-stale-derived-results",
+      "rollback -> generation-level-pointer-rollback-without-second-authority",
+      "stale-cleanup -> discard-job-result-and-obsolete-record-for-noncurrent-revision"
+    ],
+    "unique_valid_rule": "For one asset revision there is one durable current representation state. A pending job is subordinate to that record, and only the matching current revision may promote it to ready."
+  },
+  "next_validation": "implement-the-sealed-revision-bound-vector-lifecycle-without-changing-the-current-product-then-run-lifecycle-failure-tests-before-directly-invalidated-quality-and-ab-ba",
+  "quality_feasibility": {
+    "accepted_relations_in_current_results": 0,
+    "candidate_quality_status": "not-yet-measured-requires-new-subject-execution",
+    "cases": 17,
+    "materials": [
+      {
+        "accepted_relations": 0,
+        "all_current_work_assets_have_full_authority_bodies": true,
+        "all_current_work_items_have_accepted_analysis": true,
+        "all_required_truth_sources_are_work_assets": true,
+        "cases": 4,
+        "execution_result_identity": "2fec27968179aa145da52a7ca01d8e3b1af30fe9b03fb38d41f61157c57930f8",
+        "material_identity": "59dee66dd999c5b84162013aeb415de8b785b834365d5c4f9031cf1ac14941d2",
+        "name": "development",
+        "plan_identity": "2debfc6c1626b53c9aa42d128806fad2ad66419c0b5ea9b9c67afb33d423e910",
+        "semantic_request_wall_seconds": [
+          17.095010000000002,
+          14.762661599999998,
+          14.8917509,
+          18.237335699999996
+        ],
+        "semantic_request_wall_seconds_by_question": {
+          "v2d-long-multifact": 17.095010000000002,
+          "v2d-multisession-sufficiency": 14.762661599999998,
+          "v2d-structured-boundary": 14.8917509,
+          "v2d-temporal-conflict": 18.237335699999996
+        },
+        "semantic_similarity_candidates": 13,
+        "semantic_work_items": 22,
+        "trace_input_and_analysis_sha256": "f494fd59c87a6b2b06e62c74fcc22ef0d4170e6be5413f17f43ad999d108ceff",
+        "truth_claims": 16
+      },
+      {
+        "accepted_relations": 0,
+        "all_current_work_assets_have_full_authority_bodies": true,
+        "all_current_work_items_have_accepted_analysis": true,
+        "all_required_truth_sources_are_work_assets": true,
+        "cases": 8,
+        "execution_result_identity": "7b0f890f6deae435a50efbb6bca16617cd1345e3091a8f65349e105ad93cf28d",
+        "material_identity": "7cee414db10192f116aec17e22804d42a1a0c51683002272e5ec82e7578c6d65",
+        "name": "regression",
+        "plan_identity": "f6dc817779efbd734cb8a11d04be335d7437de2d2a47353bea3966e8364462d4",
+        "semantic_request_wall_seconds": [
+          11.409479200000002,
+          12.374368699999998,
+          11.825193499999997,
+          14.389396199999998,
+          13.0799321,
+          13.4751194,
+          11.530062200000003,
+          12.7321065
+        ],
+        "semantic_request_wall_seconds_by_question": {
+          "v2r-assistant": 11.409479200000002,
+          "v2r-long-structure": 12.374368699999998,
+          "v2r-multisession": 11.825193499999997,
+          "v2r-preference": 14.389396199999998,
+          "v2r-short-structure": 13.0799321,
+          "v2r-temporal": 13.4751194,
+          "v2r-update": 11.530062200000003,
+          "v2r-user": 12.7321065
+        },
+        "semantic_similarity_candidates": 22,
+        "semantic_work_items": 24,
+        "trace_input_and_analysis_sha256": "c5525d1fb7444078f9249d677a0d6703b9087525f404a7ca4f3d9aa57fef91ef",
+        "truth_claims": 11
+      },
+      {
+        "accepted_relations": 0,
+        "all_current_work_assets_have_full_authority_bodies": true,
+        "all_current_work_items_have_accepted_analysis": true,
+        "all_required_truth_sources_are_work_assets": true,
+        "cases": 3,
+        "execution_result_identity": "cc551acd9ac6f4e0d873c59304262115d21ca7e98f795b8d6fee1b84d3bae3d9",
+        "material_identity": "af55db3e9fe699e597a2077586e4ca5d8fdc732db1093cb03dab752cc3fd4ce1",
+        "name": "multisource",
+        "plan_identity": "e34a2de183939ef9c431ff5bf94c9d784df89e443c22ded792dadeb06c3701cf",
+        "semantic_request_wall_seconds": [
+          21.850393399999998,
+          23.8361718,
+          26.7193564
+        ],
+        "semantic_request_wall_seconds_by_question": {
+          "v2m-joint-authorities": 21.850393399999998,
+          "v2m-long-short-budget": 23.8361718,
+          "v2m-lower-ranked-authority": 26.7193564
+        },
+        "semantic_similarity_candidates": 0,
+        "semantic_work_items": 24,
+        "trace_input_and_analysis_sha256": "5bc9df66faf7cf9cc53009f8eb94a7aa91b4cf0bec1a46097c0d64327abbccf6",
+        "truth_claims": 6
+      },
+      {
+        "accepted_relations": 0,
+        "all_current_work_assets_have_full_authority_bodies": true,
+        "all_current_work_items_have_accepted_analysis": true,
+        "all_required_truth_sources_are_work_assets": true,
+        "cases": 2,
+        "execution_result_identity": "fd8695bf0425a371179d8eba2ed3d15c27dd7606c04c84ae29fcfe09a794ae42",
+        "material_identity": "cf438e2317ede4af3253d3456f4cb7f67d9cc6c48fcd0bc305d5befa379ead24",
+        "name": "semantic-paraphrase",
+        "plan_identity": "968ec8ed23e872fbf0982d4c76ad7b6842b73abdabdde7807c36cef6219a97b4",
+        "semantic_request_wall_seconds": [
+          46.776246799999996,
+          13.5104672,
+          40.9291779,
+          12.5007634
+        ],
+        "semantic_request_wall_seconds_by_question": {
+          "v2sp-semantic-intent-convoy-v3": 60.286713999999996,
+          "v2sp-weak-lexical-pollinator-v3": 53.429941299999996
+        },
+        "semantic_similarity_candidates": 59,
+        "semantic_work_items": 48,
+        "trace_input_and_analysis_sha256": "552341e63aa6b704977082d6a07df1bf5003ebaafc9012996852be79ce965ba4",
+        "truth_claims": 2
+      }
+    ],
+    "pending_query_semantics": "join-exact-current-revision-vector-or-existing-explicit-lexical-failure-open",
+    "pending_work_fact_sufficiency": "passed-read-only",
+    "ready_query_semantics": "same-model-space-and-exact-document-vector",
+    "semantic_similarity_candidates_in_current_work": 94,
+    "semantic_work_items": 118,
+    "truth_claims": 35
+  },
+  "schema": "ownward.kernel-iteration-stage4-resource-cost-representation-lifecycle-feasibility/v1"
+}

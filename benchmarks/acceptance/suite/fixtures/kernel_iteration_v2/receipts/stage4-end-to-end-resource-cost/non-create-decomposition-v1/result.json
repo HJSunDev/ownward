@@ -1,0 +1,92 @@
+{
+  "active_gate": {
+    "controlled_half_maximum_seconds": 6.711906625000376,
+    "current_plus_error_seconds": 10.508403350001519,
+    "current_v2_controlled_seconds": 9.508403350001519,
+    "repeatability_error_seconds": 1.0,
+    "required_improvement_seconds": 3.796496725001143,
+    "single_active_gate": true,
+    "source": "matched-v0-v2-create/v2",
+    "v0_controlled_baseline_seconds": 13.423813250000752
+  },
+  "categories": [
+    {
+      "candidate_control": "direct-but-quality-and-submission-contract-protected",
+      "charged_to_active_non_create_component": true,
+      "conservative_removable_maximum_seconds": 0.6134781000086207,
+      "name": "semantic-submission-and-product-execution",
+      "observed_seconds": 0.6134781000086207,
+      "source": "matched-calibration-v2-critical-semantic-minus-critical-native-request-wall"
+    },
+    {
+      "candidate_control": "direct-but-closed-quality-and-latency-chain-protected",
+      "charged_to_active_non_create_component": true,
+      "conservative_removable_maximum_seconds": 0.2649999999994179,
+      "name": "retrieval-and-evidence-loading",
+      "observed_seconds": 0.2649999999994179,
+      "source": "matched-calibration-v2-critical-retrieval"
+    },
+    {
+      "candidate_control": "excluded-by-frozen-runner-and-boundary-floor",
+      "charged_to_active_non_create_component": false,
+      "conservative_removable_maximum_seconds": 0.0,
+      "name": "local-scheduling",
+      "observed_seconds": 0.3600000000005821,
+      "source": "matched-calibration-v2-scheduler-residual"
+    },
+    {
+      "candidate_control": "excluded-by-frozen-runner-and-boundary-floor",
+      "charged_to_active_non_create_component": false,
+      "conservative_removable_maximum_seconds": 0.0,
+      "name": "process-and-ipc",
+      "observed_seconds": 9.43699999999808,
+      "source": "matched-calibration-v2-runner-and-unclassified-minus-scheduler"
+    },
+    {
+      "candidate_control": "inside-createbatch-and-already-proven-non-regressed",
+      "charged_to_active_non_create_component": false,
+      "conservative_removable_maximum_seconds": 0.0,
+      "name": "durability-and-recovery",
+      "observed_seconds": 0.025174750000000003,
+      "source": "matched-create-v2-authority-derived-and-index-subphases"
+    }
+  ],
+  "contract_identity": "872961f05481b53c2860bc2ab20f39bb5b6f1292105815ee23be54d90274c3ca",
+  "cross_observation_arithmetic": {
+    "classification": "diagnostic-only-not-an-observed-critical-path",
+    "cross_observation_create_delta_seconds": 3.657477999993482,
+    "matched_create_seconds": 11.310521999999999,
+    "mixed_residual_seconds": 4.5359561000015205,
+    "same_observation_non_create_seconds": 0.8784781000080386
+  },
+  "decision": "retain-stage4-open-no-mathematical-non-create-headroom",
+  "execution": {
+    "judge_executions": 0,
+    "model_executions": 0,
+    "new_observation_performed": false,
+    "product_executions": 0,
+    "reader_executions": 0
+  },
+  "formal": false,
+  "formal_state_sha256": "3c7826e0ef86a82ddfab676886e384e2674a23dc80f6df3612d4443be00ffcdc",
+  "formal_state_written": false,
+  "identity": "1f949ae4e534f79766dfd958c264f4db768325c5ccb06c502cd2891c62447520",
+  "next_validation": "revisit-the-v0-controlled-wall-policy-or-identify-a-new-pre-result-candidate-controlled-architectural-component; do-not-implement-a-non-create-route-from-this-evidence",
+  "route_authorization": {
+    "authorized_routes": [],
+    "implementation_authorized": false,
+    "margin_seconds": -2.9180186249931044,
+    "maximum_evidenced_non_create_improvement_seconds": 0.8784781000080386,
+    "reason": "even deleting every same-observation candidate-controlled non-CreateBatch second cannot reach the active matched gate",
+    "required_improvement_seconds": 3.796496725001143
+  },
+  "same_observation_critical_path": {
+    "candidate_local_seconds": 15.84647810000152,
+    "closure_error_seconds": 0.0,
+    "create_batch_seconds": 14.96799999999348,
+    "non_create_seconds": 0.8784781000080386,
+    "retrieval_and_evidence_loading_seconds": 0.2649999999994179,
+    "semantic_submission_and_product_execution_seconds": 0.6134781000086207
+  },
+  "schema": "ownward.kernel-iteration-stage4-resource-cost-non-create-decomposition-result/v1"
+}
