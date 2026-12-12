@@ -903,7 +903,7 @@ func measureCandidateDeployment(ctx context.Context, dataDir, archiveDir, author
 			"vector_blocks": true, "vector_blocks_space": true, "block_state": true,
 			"vector_members": true, "vector_member_owner": true, "vector_filter_pages": true,
 			"derived_reclaim": true, "graph_links": true, "graph_forward": true, "graph_reverse": true,
-			"graph_explicit": true, "graph_units": true, "graph_unit_fingerprint": true,
+			"graph_units": true, "graph_unit_fingerprint": true,
 			"graph_names": true, "organization_heads": true,
 		}
 		for rows.Next() {

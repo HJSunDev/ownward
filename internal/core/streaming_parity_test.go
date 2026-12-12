@@ -162,7 +162,7 @@ func TestStreamingCombinedSearchAndNavigation(t *testing.T) {
 		t.Fatalf("expected long-asset evidence selection on saved[1], got %#v", longHits)
 	}
 
-	data, _ := json.Marshal(map[string]any{"start_ids": []string{saved[3].ID}, "depth": 2, "limit": 20})
+	data, _ := json.Marshal(map[string]any{"ids": []string{saved[3].ID}, "depth": 2, "limit": 20})
 	doc, err := streamjson.Parse(ctx, root, strings.NewReader(string(data)), budget, 128*resourcebudget.MiB)
 	if err != nil {
 		t.Fatal(err)
@@ -182,13 +182,11 @@ func TestStreamingCombinedSearchAndNavigation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var wrapped struct {
-		Result NavigationResult `json:"result"`
-	}
+	var wrapped contract.NavigationResult
 	if err := json.Unmarshal(raw, &wrapped); err != nil {
 		t.Fatal(err)
 	}
-	if len(wrapped.Result.Edges) < 2 || len(wrapped.Result.Nodes) < 2 {
-		t.Fatalf("expected explicit + grounded navigation edges between saved[3] and saved[0], got %#v", wrapped.Result)
+	if len(wrapped.Edges) < 2 || len(wrapped.Nodes) < 2 {
+		t.Fatalf("expected explicit + grounded navigation edges between saved[3] and saved[0], got %#v", wrapped)
 	}
 }

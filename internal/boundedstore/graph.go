@@ -8,11 +8,12 @@ import (
 	"io"
 
 	"github.com/HJSunDev/ownward/internal/derived"
-	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/semanticstream"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
+
+const explicitTargetSQL = `SELECT EXISTS(SELECT 1 FROM searchable_assets a JOIN explicit_links l ON l.payload=a.payload WHERE a.id=? AND l.target=?)`
 
 func (s *Store) stageGraph(ctx context.Context, v OrganizationVersion, orgID int64, analysis, org streamjson.Node, hasOrg bool) error {
 	ordinal := 0
@@ -26,43 +27,6 @@ func (s *Store) stageGraph(ctx context.Context, v OrganizationVersion, orgID int
 	}
 	putNames := func(name semanticstream.Text) error { return s.stageNameSource(ctx, orgID, name) }
 
-	meta, e := s.ReadAssetMetaScope(ctx, v.Asset, v.Revision, true)
-	if e != nil {
-		return e
-	}
-	r, e := s.OpenDetailsScope(ctx, meta.ID, meta.Revision, true)
-	if e != nil {
-		return e
-	}
-	details, e := streamjson.Parse(ctx, s.directory, r, resourcebudget.FromContext(ctx, s.budget), 256*resourcebudget.MiB)
-	r.Close()
-	if e != nil {
-		return e
-	}
-	defer details.Close()
-	if e = visitArray(details.Root(), "explicit_relations", func(n streamjson.Node) error {
-		target, e := nodeString(n, "target_id")
-		if e != nil {
-			return e
-		}
-		typ, e := nodeString(n, "type")
-		if e != nil {
-			return e
-		}
-		data, e := encodeUngroundedRelation(semantics.Relation{Type: typ, TargetID: target, Confidence: 1})
-		if e != nil {
-			return e
-		}
-		if e = s.write(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO graph_explicit(organization,target) VALUES(?,?)", orgID, target)
-			return err
-		}); e != nil {
-			return e
-		}
-		return putLink(v.Asset, target, typ, false, data)
-	}); e != nil {
-		return e
-	}
 	err := visitArray(analysis, "relations", func(n streamjson.Node) error {
 		var relation semantics.Relation
 		if e := n.DecodeSmall(&relation, 256*1024); e != nil {
@@ -97,7 +61,7 @@ func (s *Store) stageGraph(ctx context.Context, v OrganizationVersion, orgID int
 		}
 		var overridden bool
 		if e = s.view(ctx, func(q queryer) error {
-			return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM graph_explicit WHERE organization=? AND target=?)", orgID, relation.TargetID).Scan(&overridden)
+			return q.QueryRowContext(ctx, explicitTargetSQL, v.Asset, relation.TargetID).Scan(&overridden)
 		}); e != nil {
 			return e
 		}
@@ -247,19 +211,14 @@ func graphEdge(ctx context.Context, q queryer, genSeq int64, owner string, orgID
 		if r.Direction == "incoming" {
 			source, target = target, source
 			var explicit bool
-			if err = q.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM graph_explicit e
- JOIN organizations o ON o.id=e.organization AND o.state='active'
- JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
- WHERE o.gen_id=? AND o.asset=? AND e.target=?
-)`, genSeq, source, target).Scan(&explicit); err != nil {
+			if err = q.QueryRowContext(ctx, explicitTargetSQL, source, target).Scan(&explicit); err != nil {
 				return Edge{}, false, err
 			}
 			if explicit {
 				return Edge{}, false, nil
 			}
 		}
-		return Edge{Edge: derived.Edge{SourceID: source, TargetID: target, Type: r.Type, Confidence: r.Confidence, Evidence: r.Evidence}}, true, nil
+		return Edge{Edge: derived.Edge{SourceID: source, TargetID: target, Type: r.Type, Confidence: r.Confidence, Evidence: r.Evidence, OwnerID: owner}}, true, nil
 	}
 	var p LinkProjection
 	if err = json.Unmarshal(data, &p); err != nil {
@@ -280,70 +239,6 @@ func graphEdge(ctx context.Context, q queryer, genSeq int64, owner string, orgID
 		}
 	}
 	return Edge{Edge: derived.Edge{SourceID: link.Source.AssetID, TargetID: link.Target.AssetID, Type: link.Type, OwnerID: owner, Grounded: &link}, Meaning: p.Meaning, Endpoints: p.Endpoints}, true, nil
-}
-
-// VisitAdjacent preserves forward/reverse/grounded order and loads one edge
-// at a time; the caller supplies the existing navigation budget and cursor.
-func (s *Store) VisitAdjacent(ctx context.Context, generation, id string, offset int, visit func(Edge, bool) error) error {
-	return s.view(ctx, func(q queryer) error {
-		var genSeq int64 = -1
-		if generation != "" {
-			if err := q.QueryRowContext(ctx, "SELECT seq FROM generations WHERE id=?", generation).Scan(&genSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-		}
-		after := adjacencyPosition{Direction: -1, Ordinal: -1}
-		var batch []rawAdjacentRow
-		skipped := 0
-		for {
-			var err error
-			batch, err = queryAdjacentBatch(ctx, q, genSeq, id, after, 32, batch)
-			if err != nil {
-				return err
-			}
-			if len(batch) == 0 {
-				return nil
-			}
-			for _, rawRow := range batch {
-				after = rawRow.next
-				if skipped < offset {
-					skipped++
-					continue
-				}
-				var edge Edge
-				var valid bool
-				if rawRow.authoritative {
-					if e := recordDeliveryAssetQueryer(ctx, q, rawRow.lSrc); e != nil {
-						return e
-					}
-					if e := recordDeliveryAssetQueryer(ctx, q, rawRow.lDst); e != nil {
-						return e
-					}
-					edge = Edge{
-						Edge: derived.Edge{
-							SourceID:   rawRow.lSrc,
-							TargetID:   rawRow.lDst,
-							Type:       rawRow.lType,
-							Confidence: 1,
-						},
-					}
-					valid = true
-				} else {
-					var e error
-					edge, valid, e = graphEdge(ctx, q, genSeq, rawRow.owner, rawRow.orgID, rawRow.lSrc, rawRow.lDst, rawRow.lType, rawRow.grounded, rawRow.data)
-					if e != nil {
-						return e
-					}
-				}
-				if e := visit(edge, valid); e != nil {
-					if errors.Is(e, io.EOF) {
-						return nil
-					}
-					return e
-				}
-			}
-		}
-	})
 }
 
 func (s *Store) OpenOrganization(ctx context.Context, version OrganizationVersion) (io.ReadCloser, error) {

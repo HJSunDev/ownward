@@ -219,14 +219,14 @@
       "dependencies": [
         {
           "role": "kernel",
-          "identity": "1118f3e7cb88fa7d278be260b58b78aed443e744375260c10a97ec9605e526a4"
+          "identity": "8f3664e6c882e2ad5afaebe60a741b61504fdb00e8b4dcd4182e89e0ea5c69da"
         },
         {
           "role": "product-rules",
           "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
         }
       ],
-      "identity": "df24644c19dee18972fab6edc59f879154b01c65e582531391c45722a85e50cd"
+      "identity": "d9fed455cb50d551c50fb8a48ea9125aed2eb3a3e1ac2c94a2bc4cf2158da66b"
     },
     {
       "role": "assembly",
@@ -314,15 +314,15 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "df24644c19dee18972fab6edc59f879154b01c65e582531391c45722a85e50cd"
+          "identity": "d9fed455cb50d551c50fb8a48ea9125aed2eb3a3e1ac2c94a2bc4cf2158da66b"
         },
         {
           "role": "authority-substrate",
-          "identity": "61c85212de5ecc35d23aac9730e5243428e189f218e3c6246dc0d1129d0af236"
+          "identity": "b93d2f1af678eef1e05675934c31cb697dd9a1d6d9f9ae816bb4b9dc3ce3cbc5"
         },
         {
           "role": "kernel",
-          "identity": "1118f3e7cb88fa7d278be260b58b78aed443e744375260c10a97ec9605e526a4"
+          "identity": "8f3664e6c882e2ad5afaebe60a741b61504fdb00e8b4dcd4182e89e0ea5c69da"
         },
         {
           "role": "product-rules",
@@ -337,7 +337,7 @@
           "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
         }
       ],
-      "identity": "5966d55ab4fdf4a53efb5a28d21b10f41c1490e1e471ec118f2399206b9481c9"
+      "identity": "aa3b3ed1db39d5294facf075247a1d3c6d9c54521eec63198a8d43413e0a890a"
     },
     {
       "role": "authority-substrate",
@@ -452,12 +452,12 @@
         {
           "name": "internal-boundedstore-graph-go",
           "path": "internal/boundedstore/graph.go",
-          "sha256": "984212238c351b0081bd6843ed669ca448e9b860cfd899879844dbf330e9ae7b"
+          "sha256": "94497de2e0fd400d1360d11ef91245d308458bb7e2f5f5917bd0a28736d1fd2e"
         },
         {
           "name": "internal-boundedstore-graph_projection-go",
           "path": "internal/boundedstore/graph_projection.go",
-          "sha256": "c5b0402de1a3ca2a7f06cf091c5b9f7b8fe656e6b7de37be2e13dce6058b1c85"
+          "sha256": "25382430a457e64df60c2b8f4f1041f5fd4c7ea3cf91c724892e58dce54286aa"
         },
         {
           "name": "internal-boundedstore-invalidation-go",
@@ -487,7 +487,7 @@
         {
           "name": "internal-boundedstore-maintenance-go",
           "path": "internal/boundedstore/maintenance.go",
-          "sha256": "6f212a16375e344f356195e913f50e51932ed199155b973499e981f9cfd1db21"
+          "sha256": "53acef09fadd07039ab8819762221e2059d48c8a7bb6d0e5d16d83ca3a75fb19"
         },
         {
           "name": "internal-boundedstore-maintenance_schema-go",
@@ -507,7 +507,7 @@
         {
           "name": "internal-boundedstore-navigation-go",
           "path": "internal/boundedstore/navigation.go",
-          "sha256": "dc5f7f4fc1d21c1505bed8f3353cedb21ec6e3935e93954018050c5ccdde5c92"
+          "sha256": "89eac6f5ea3089e50c0ff16ce3e33dce8d2c6c0a93ed0a5e4e722dd1952a00cc"
         },
         {
           "name": "internal-boundedstore-offline_derived-go",
@@ -592,7 +592,7 @@
         {
           "name": "internal-boundedstore-retrieval_schema-go",
           "path": "internal/boundedstore/retrieval_schema.go",
-          "sha256": "ec47415fb9152c0004b609d6e86f7b61451cee4fb8db1792bd51b2ed7a15cffa"
+          "sha256": "e72c5091e47a4507845708500d25923c39f4d7690fdb913cefff36d1cf10c03d"
         },
         {
           "name": "internal-boundedstore-retrieval_state-go",
@@ -612,7 +612,7 @@
         {
           "name": "internal-boundedstore-seed_production-go",
           "path": "internal/boundedstore/seed_production.go",
-          "sha256": "5e68c5566ef7baeb24c1f4f9774d2e5a17774273aa5d956ccfc467af2d2387fa"
+          "sha256": "dceeb10de934cc228a9a9b902cd0bcaef1f8422f53bfc1ef5d868abc50e3e14d"
         },
         {
           "name": "internal-boundedstore-semantic_work-go",
@@ -627,7 +627,7 @@
         {
           "name": "internal-boundedstore-store-go",
           "path": "internal/boundedstore/store.go",
-          "sha256": "d0425ea15c672a5979fb6cf3bcf8fb5272852b71387e2baa2eb602f3cd613f12"
+          "sha256": "7065030c007a5111dcad0d8420bd9fb71ff3c9522a1fc95c84e2ea7827877033"
         },
         {
           "name": "internal-boundedstore-summary-go",
@@ -769,7 +769,7 @@
         "storage_format": "ownward.sqlite-storage/v1"
       },
       "dependencies": [],
-      "identity": "61c85212de5ecc35d23aac9730e5243428e189f218e3c6246dc0d1129d0af236"
+      "identity": "b93d2f1af678eef1e05675934c31cb697dd9a1d6d9f9ae816bb4b9dc3ce3cbc5"
     },
     {
       "role": "kernel",
@@ -782,7 +782,7 @@
         {
           "id": "ownward.product-capability",
           "version": 2,
-          "definition_sha256": "6517669275a33203c499006259dcac5c57d1cca19866f39b8ac3947af61ab35a"
+          "definition_sha256": "b507f669c8cab047abcb5375d855452fb9a37bc46c2048d09715f4dcde1c41d0"
         }
       ],
       "content": [
@@ -812,9 +812,19 @@
           "sha256": "efaf5956a4ce856fc1f3ebbbb852a22781cb228c522302f5544f5828e7e85f49"
         },
         {
+          "name": "internal-core-navigation_fields-go",
+          "path": "internal/core/navigation_fields.go",
+          "sha256": "bbd2eaf11840dfae1e1312b504230878d8e618240ae68446c2cb461ae75decd1"
+        },
+        {
+          "name": "internal-core-navigation_pages-go",
+          "path": "internal/core/navigation_pages.go",
+          "sha256": "3dcc5446eaeee647b30d11dd1ecb342260688ffdb5fdb97df5c98a2b9b7fc1fd"
+        },
+        {
           "name": "internal-core-product_cursor-go",
           "path": "internal/core/product_cursor.go",
-          "sha256": "24dab5533938958af53218cf07b116a8dfa48055f2d9396fe37728cdf635d944"
+          "sha256": "138ed9cdde83de5cc25353c4cf28aaf400424c3ea5e10acaf74bec7633c41623"
         },
         {
           "name": "internal-core-product_notes-go",
@@ -829,7 +839,7 @@
         {
           "name": "internal-core-search_snapshot-go",
           "path": "internal/core/search_snapshot.go",
-          "sha256": "f5c6814dfd819e8df705af037846d1742bd021822895b7d79210f0a67e473fb0"
+          "sha256": "73f70716aaac9540cc295bd22a2054a13a3668a85714e2190d612d7c4d4a1dab"
         },
         {
           "name": "internal-core-streaming-go",
@@ -859,7 +869,7 @@
         {
           "name": "internal-core-streaming_graph-go",
           "path": "internal/core/streaming_graph.go",
-          "sha256": "eb6cd7fb64e0966f639776bc25c7e7413929cdb1b2d4c3345c6b2fcc097f7bba"
+          "sha256": "f0e50dfa201bb354dae9093221f2d22ee36c9ac3b22ef3229329c8640267aee7"
         },
         {
           "name": "internal-core-streaming_lifecycle-go",
@@ -879,7 +889,7 @@
         {
           "name": "internal-core-streaming_product-go",
           "path": "internal/core/streaming_product.go",
-          "sha256": "5b988fcbb94616dbfe31b0b3ae15be455e04f5d181702de192712a6184313033"
+          "sha256": "4d779f7a71b49c8ab0a9be7e815da995510365f94c99743039d898ce0dc78f79"
         },
         {
           "name": "internal-core-streaming_query-go",
@@ -899,12 +909,12 @@
         {
           "name": "internal-core-streaming_result-go",
           "path": "internal/core/streaming_result.go",
-          "sha256": "edb9df1aa0186f184f752e9a73f0742e074ba81075f6bf8fa463f6278ecc4fb3"
+          "sha256": "e655da340bffc8b36ff92be0a2c3cf5a85b8480e56ef91aeaf12f0ef793be6fa"
         },
         {
           "name": "internal-core-streaming_search-go",
           "path": "internal/core/streaming_search.go",
-          "sha256": "465df147a4a9ec207ab1b62d58679e27e7cf5e34fd448f948b96bc18942c6bee"
+          "sha256": "5df6b191f96b1323fe6296d67160f8b08c26f5f248eadfaf21441b272a63d054"
         },
         {
           "name": "internal-core-streaming_semantic_fields-go",
@@ -977,7 +987,7 @@
       "dependencies": [
         {
           "role": "authority-substrate",
-          "identity": "61c85212de5ecc35d23aac9730e5243428e189f218e3c6246dc0d1129d0af236"
+          "identity": "b93d2f1af678eef1e05675934c31cb697dd9a1d6d9f9ae816bb4b9dc3ce3cbc5"
         },
         {
           "role": "product-rules",
@@ -992,7 +1002,7 @@
           "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
         }
       ],
-      "identity": "1118f3e7cb88fa7d278be260b58b78aed443e744375260c10a97ec9605e526a4"
+      "identity": "8f3664e6c882e2ad5afaebe60a741b61504fdb00e8b4dcd4182e89e0ea5c69da"
     },
     {
       "role": "product-rules",
@@ -1271,7 +1281,7 @@
       "identity": "2f86297ed86b16f7764c13221f31ad49b24276aea63521b33d2138c62c0d73cd"
     }
   ],
-  "identity": "0e1857603996bfe8c72857936e064042572dec1f9b0ea0917f239d2c38d7e48e",
+  "identity": "0b3dacca02da05b8bd46a16c3e012f18f1f4323c8132f52bcc7cc0305e3ce052",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8"
   }

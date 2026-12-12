@@ -266,11 +266,6 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			_ = tx.Rollback()
 			return err
 		}
-		stmtGraphExplicit, err := prep("INSERT OR IGNORE INTO graph_explicit(organization,target) VALUES(?,?)")
-		if err != nil {
-			_ = tx.Rollback()
-			return err
-		}
 		stmtGraphLink, err := prep("INSERT INTO graph_links(organization,ordinal,source,target,type,grounded,data) VALUES(?,?,?,?,?,?,?)")
 		if err != nil {
 			_ = tx.Rollback()
@@ -291,7 +286,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			for _, st := range []*sql.Stmt{
 				stmtPayload, stmtChunk, stmtAsset, stmtEpoch, stmtExplicitLink, stmtLexDoc, stmtLexID, stmtLexCtx, stmtPost64,
 				stmtOrg, stmtOrgHdr, stmtOrgChunk, stmtOrgCtx, stmtDep, stmtVec, stmtVecDelta,
-				stmtGraphExplicit, stmtGraphLink, stmtGraphUnit, stmtGraphName,
+				stmtGraphLink, stmtGraphUnit, stmtGraphName,
 			} {
 				if st != nil {
 					_ = st.Close()
@@ -601,26 +596,6 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 				explicitTargets := map[string]bool{}
 				for _, rel := range asset.Relations {
 					explicitTargets[rel.TargetID] = true
-					if _, err := stmtGraphExplicit.ExecContext(ctx, orgID, rel.TargetID); err != nil {
-						if orgDoc != nil {
-							orgDoc.Close()
-						}
-						return err
-					}
-					data, err := encodeUngroundedRelation(semantics.Relation{Type: rel.Type, TargetID: rel.TargetID, Confidence: 1})
-					if err != nil {
-						if orgDoc != nil {
-							orgDoc.Close()
-						}
-						return err
-					}
-					if _, err := stmtGraphLink.ExecContext(ctx, orgID, linkOrdinal, asset.ID, rel.TargetID, rel.Type, 0, data); err != nil {
-						if orgDoc != nil {
-							orgDoc.Close()
-						}
-						return err
-					}
-					linkOrdinal++
 				}
 
 				for _, rel := range rec.Analysis.Relations {

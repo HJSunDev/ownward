@@ -17,25 +17,18 @@ func (s *StreamingAssets) searchNeighbors(ctx context.Context, generation string
 		return nil, nil
 	}
 	var matches []boundedstore.Edge
-	page, err := s.Store.NavigatePage(ctx, generation, seeds, nil, 1, limit)
-	if err != nil {
-		return nil, err
-	}
-outer:
-	for _, edge := range page.Edges {
+	err := s.Store.WalkNavigation(ctx, generation, seeds, nil, 1, boundedstore.NavigationPath{}, func(ctx context.Context, edge boundedstore.Edge, _ [2]int64, _ boundedstore.NavigationPath) (bool, bool, error) {
 		if filterContexts {
 			for _, id := range []string{edge.SourceID, edge.TargetID} {
 				ok, e := s.Store.MatchesEffectiveContexts(ctx, generation, id, nil)
-				if e != nil {
-					return nil, e
-				}
-				if !ok {
-					continue outer
+				if e != nil || !ok {
+					return false, false, e
 				}
 			}
 		}
 		matches = append(matches, edge)
-	}
+		return true, len(matches) >= limit, nil
+	})
 	return matches, err
 }
 

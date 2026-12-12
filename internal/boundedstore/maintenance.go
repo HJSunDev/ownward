@@ -501,7 +501,7 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 			}{
 				{"organization_chunks", "organization,ordinal", 8}, {"graph_links", "organization,ordinal", 2},
 				{"graph_units", "organization,id", 8}, {"graph_names", "term,organization", 64},
-				{"graph_explicit", "organization,target", 64}, {"organization_contexts", "organization,ordinal", 16},
+				{"organization_contexts", "organization,ordinal", 16},
 				{"organization_headers", "organization", 1}, {"vector_members", "block,ordinal", 16},
 				{"vector_delta", "organization", 1}, {"vectors", "organization", 1},
 				{"dependencies", "organization,asset,revision,snapshot", 64},
@@ -509,6 +509,14 @@ func (s *Store) reclaimDerived(ctx context.Context, tx *sql.Tx) (bool, error) {
 				if more, e := deleteBatch(ctx, tx, v.table, "organization", orgID, v.keys, v.n); e != nil || more {
 					return more, e
 				}
+			}
+			// Dispose of a generation-only pending job along with its last retired
+			// candidate row. Keep any replacement or active-generation work.
+			if _, e = tx.ExecContext(ctx, `DELETE FROM semantic_jobs WHERE asset=(SELECT asset FROM organizations WHERE id=?)
+ AND reason=(SELECT 'rebuild:'||g.id FROM organizations o JOIN generations g ON g.seq=o.gen_id WHERE o.id=?)
+ AND NOT EXISTS(SELECT 1 FROM derived_state d WHERE 'rebuild:'||d.generation=semantic_jobs.reason)
+ AND NOT EXISTS(SELECT 1 FROM organizations active WHERE active.gen_id=(SELECT gen_id FROM organizations WHERE id=?) AND active.asset=semantic_jobs.asset AND active.state='active')`, orgID, orgID, orgID); e != nil {
+				return false, e
 			}
 			if _, e = tx.ExecContext(ctx, "DELETE FROM organizations WHERE id=?", orgID); e != nil {
 				return false, e

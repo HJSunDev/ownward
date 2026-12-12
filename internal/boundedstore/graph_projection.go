@@ -49,13 +49,16 @@ type Edge struct {
 	Endpoints []EndpointProjection `json:"-"`
 }
 type NavigationPage struct {
-	Edges        []Edge
-	Continuation string
-	Incomplete   bool
-	Examined     int
+	NavigationPath
+	Edges      []Edge
+	Incomplete bool
 }
 
-func (s *Store) OpenGraphText(ctx context.Context, ref GraphText) (*streamjson.Document, error) {
+func (s *Store) OpenGraphTextBytes(ctx context.Context, ref GraphText, offset int64) (io.ReadCloser, error) {
+	if offset < 0 || offset > ref.End-ref.Start {
+		return nil, errors.New("关系字段偏移无效")
+	}
+	ref.Start += offset
 	orgID, e := parseIntID(ref.Organization)
 	if e != nil {
 		return nil, sql.ErrNoRows
@@ -69,7 +72,14 @@ func (s *Store) OpenGraphText(ctx context.Context, ref GraphText) (*streamjson.D
 		done()
 		return nil, e
 	}
-	r := &chunkReader{ctx: ctx, rows: rows, release: done}
+	return &chunkReader{ctx: ctx, rows: rows, release: done}, nil
+}
+
+func (s *Store) OpenGraphText(ctx context.Context, ref GraphText) (*streamjson.Document, error) {
+	r, e := s.OpenGraphTextBytes(ctx, ref, 0)
+	if e != nil {
+		return nil, e
+	}
 	defer r.Close()
 	spanLen := max(int64(0), ref.End-ref.Start)
 	dataBuf := int(max(int64(256), min(int64(ChunkBytes), spanLen+64)))

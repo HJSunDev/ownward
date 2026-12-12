@@ -129,12 +129,12 @@ type EvidenceSearchPage struct {
 }
 
 type NavigationNode struct {
-	ID        string                 `json:"id"`
-	Kind      domain.InformationKind `json:"kind"`
-	Summary   string                 `json:"summary"`
-	Contexts  []domain.Context       `json:"contexts,omitempty"`
-	Cues      []semantics.Cue        `json:"cues,omitempty"`
-	UpdatedAt time.Time              `json:"updated_at"`
+	ID       string                 `json:"id"`
+	Kind     domain.InformationKind `json:"kind"`
+	Summary  string                 `json:"summary"`
+	Contexts []domain.Context       `json:"contexts,omitempty"`
+
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // NavigationEdge is a product result, not a derived-index record.

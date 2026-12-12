@@ -272,20 +272,16 @@ func TestV7CompactEncodingAndCrossChunkGraphText(t *testing.T) {
 		t.Fatalf("NameSearch failed: hits=%+v err=%v", nameHits, err)
 	}
 
-	// Verify VisitAdjacent (both ungrounded compact relation and grounded link meaning across chunk boundary)!
+	// Verify traversal (both ungrounded compact relation and grounded link meaning across chunk boundary)!
 	if _, err := s.OpenControlAuthority(ctx, contract.ControlState{Schema: contract.ControlStateSchema, Revision: 1, ActiveComposition: "c", ActiveKernelGeneration: "k"}); err != nil {
 		t.Fatal(err)
 	}
 
-	var edges []Edge
-	if err := s.VisitAdjacent(ctx, gen, "asset-large", 0, func(e Edge, valid bool) error {
-		if valid {
-			edges = append(edges, e)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	page, navErr := s.NavigatePage(ctx, gen, []string{"asset-large"}, nil, 1, 50)
+	if navErr != nil {
+		t.Fatal(navErr)
 	}
+	edges := page.Edges
 	if len(edges) != 2 {
 		t.Fatalf("expected 2 valid edges (1 ungrounded + 1 grounded), got %d", len(edges))
 	}
@@ -393,7 +389,6 @@ func TestV7SameIDCompositeReclaimAndPausedRebuildForgetAndExternalReader(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctrl.NotifyChanged()
 	if err := s.DrainMaintenance(ctx); err != nil {
 		t.Fatal(err)
 	}

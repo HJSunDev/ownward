@@ -173,20 +173,18 @@ func (c *relationWeightCache) weight(edge boundedstore.Edge, seed string) (float
 	return max(.3, .96*min(1, support/whole)), e
 }
 
-func (s *StreamingAssets) streamingRelationWeight(ctx context.Context, generation string, edge boundedstore.Edge, seed string, scorer boundedstore.TextScorer) (float64, error) {
-	cache := newRelationWeightCache(ctx, s, generation, scorer)
-	defer cache.close()
-	return cache.weight(edge, seed)
+func (s *StreamingAssets) streamingRelationEvidence(ctx context.Context, generation string, edge boundedstore.Edge) (*contract.RelationEvidence, error) {
+	texts := &streamingTexts{ctx: ctx, s: s, bodies: map[string]*streamedBody{}, revisions: map[string]uint64{}, maxBodies: 8}
+	defer texts.close()
+	return s.relationEvidenceWithTexts(ctx, edge, texts)
 }
 
-func (s *StreamingAssets) streamingRelationEvidence(ctx context.Context, generation string, edge boundedstore.Edge) (*contract.RelationEvidence, error) {
+func (s *StreamingAssets) relationEvidenceWithTexts(ctx context.Context, edge boundedstore.Edge, texts *streamingTexts) (*contract.RelationEvidence, error) {
 	if edge.Grounded == nil {
 		return nil, nil
 	}
 	link := edge.Grounded
 	result := &contract.RelationEvidence{ID: link.ID, Origin: "derived_interpretation", Type: link.Type, Meaning: link.Meaning}
-	texts := &streamingTexts{ctx: ctx, s: s, bodies: map[string]*streamedBody{}, revisions: map[string]uint64{}}
-	defer texts.close()
 	var lines []domain.EvidenceReference
 	endpoints := append([]semantics.GraphEndpoint{link.Source, link.Target}, link.Conditions...)
 	for n, ep := range endpoints {
@@ -251,29 +249,11 @@ func (s *StreamingAssets) streamingRelationEvidence(ctx context.Context, generat
 	return result, nil
 }
 
-func (s *StreamingAssets) completeSearchEvidence(ctx context.Context, generation string, query contract.ContentSource, result *SearchResult) error {
-	m, e := s.Store.ReadAssetMeta(ctx, result.ID, 0)
-	if e != nil {
-		return e
-	}
-	return s.completeSearchEvidenceWithMeta(ctx, generation, m, query, result)
-}
-
-func (s *StreamingAssets) completeSearchEvidenceWithMeta(ctx context.Context, generation string, m contract.AssetMeta, query contract.ContentSource, result *SearchResult) error {
-	prefix, e := s.sourcePrefix(ctx, m, 514)
-	if e != nil {
-		return e
-	}
-	return s.completeSearchEvidenceWithPrefix(ctx, generation, m, prefix, query, result)
-}
-
 func (s *StreamingAssets) completeSearchEvidenceWithPrefix(ctx context.Context, generation string, m contract.AssetMeta, prefix string, query contract.ContentSource, result *SearchResult) error {
 	if m.ContentBytes > int64(len(prefix)) || strings.TrimSpace(result.Summary) != strings.TrimSpace(prefix) {
 		var e error
 		result.Evidence, result.Summary, e = s.Store.RankEvidenceAndSummarySource(ctx, generation, m, query, result.Summary, 3)
 		return e
 	}
-	var e error
-	result.Summary, e = s.Store.EvidenceSummarySource(ctx, result.ID, query, result.Summary, result.Evidence)
-	return e
+	return nil
 }

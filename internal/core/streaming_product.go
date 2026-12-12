@@ -264,10 +264,19 @@ func (s *StreamingAssets) SearchEvidence(ctx context.Context, v contract.Evidenc
 }
 
 func (s *StreamingAssets) Navigate(ctx context.Context, ids, types []string, depth, limit int) (contract.NavigationResult, error) {
-	out, e := streamValue[struct {
-		Result contract.NavigationResult `json:"result"`
-	}](ctx, s, "ownward_navigate", map[string]any{"start_ids": ids, "relation_types": types, "depth": depth, "limit": limit})
-	return out.Result, e
+	args := map[string]any{"relation_types": types}
+	if len(ids) == 1 && strings.HasPrefix(ids[0], "nav3:") {
+		args["continuation"] = ids[0]
+	} else {
+		args["ids"] = ids
+	}
+	if depth > 0 {
+		args["depth"] = depth
+	}
+	if limit > 0 {
+		args["limit"] = limit
+	}
+	return streamValue[contract.NavigationResult](ctx, s, "ownward_navigate", args)
 }
 
 func (s *StreamingAssets) SemanticWork(ctx context.Context, limit int) ([]semantics.Work, error) {

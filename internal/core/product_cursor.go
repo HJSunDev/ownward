@@ -41,5 +41,3 @@ func (s *StreamingAssets) openProductCursor(ctx context.Context, prefix, token s
 	}
 	return nil
 }
-
-const navBudget = 48000

@@ -43,7 +43,7 @@ func TestPersistentNavigationOrderAfterUpdatingEarlierSource(t *testing.T) {
 	if len(got.Edges) != 1 || got.Edges[0].SourceID != "b" || !got.Incomplete {
 		t.Fatalf("unexpected first-page navigation candidate after source update: %+v", got)
 	}
-	second, e := s.NavigatePage(ctx, "g", []string{got.Continuation}, nil, 1, 1)
+	second, e := s.navigationPage(ctx, "g", []string{"target"}, nil, 1, 1, got.NavigationPath)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -51,7 +51,7 @@ func TestPersistentNavigationOrderAfterUpdatingEarlierSource(t *testing.T) {
 		t.Fatalf("unexpected second-page navigation candidate: %+v", second)
 	}
 	if second.Incomplete {
-		third, e := s.NavigatePage(ctx, "g", []string{second.Continuation}, nil, 1, 1)
+		third, e := s.navigationPage(ctx, "g", []string{"target"}, nil, 1, 1, second.NavigationPath)
 		if e != nil || len(third.Edges) != 0 || third.Incomplete {
 			t.Fatalf("expected exhausted third page, got %+v (%v)", third, e)
 		}
@@ -67,7 +67,11 @@ func TestPersistentExplicitPriorityBothDirections(t *testing.T) {
 				if err := s.CreateGeneration(ctx, "g", "space"); err != nil {
 					t.Fatal(err)
 				}
-				for _, id := range []string{"a", "b"} {
+				order := []string{"a", "b"}
+				if explicitOwner == "a" {
+					order[0], order[1] = order[1], order[0]
+				}
+				for _, id := range order {
 					a := domain.Information{ID: id, Revision: 1, Content: "source " + id}
 					if id == explicitOwner {
 						target := "b"
@@ -93,8 +97,15 @@ func TestPersistentExplicitPriorityBothDirections(t *testing.T) {
 					t.Fatal(err)
 				}
 				found := false
+				count := 0
 				for _, e := range page.Edges {
+					if e.Type == "supports" && e.SourceID == explicitOwner {
+						count++
+					}
 					found = found || e.Type == "contradicts"
+				}
+				if explicitOwner != "" && count != 1 {
+					t.Fatal("missing or repeated authoritative edge", page.Edges)
 				}
 				want := explicitOwner != "a" && !(direction == "incoming" && explicitOwner == "b")
 				if found != want {
@@ -146,25 +157,24 @@ func TestPersistentGroundedPagesKeepPublicationOrderAcrossRestart(t *testing.T) 
 	if err != nil || len(firstPage.Edges) != 1 || firstPage.Edges[0].Grounded == nil || firstPage.Edges[0].Grounded.ID != "rel_b" || !firstPage.Incomplete {
 		t.Fatalf("unexpected first grounded page after restart: %+v (%v)", firstPage, err)
 	}
-	secondPage, err := s.NavigatePage(ctx, "g", []string{firstPage.Continuation}, nil, 1, 1)
+	secondPage, err := s.navigationPage(ctx, "g", []string{"target"}, nil, 1, 1, firstPage.NavigationPath)
 	if err != nil || len(secondPage.Edges) != 1 || secondPage.Edges[0].Grounded == nil || secondPage.Edges[0].Grounded.ID != "rel_a" {
 		t.Fatalf("unexpected second grounded page after restart: %+v (%v)", secondPage, err)
 	}
 	if secondPage.Incomplete {
-		thirdPage, err := s.NavigatePage(ctx, "g", []string{secondPage.Continuation}, nil, 1, 1)
+		thirdPage, err := s.navigationPage(ctx, "g", []string{"target"}, nil, 1, 1, secondPage.NavigationPath)
 		if err != nil || len(thirdPage.Edges) != 0 || thirdPage.Incomplete {
 			t.Fatalf("expected exhausted grounded third page, got %+v (%v)", thirdPage, err)
 		}
 	}
 
-	var adjacent []string
-	if err = s.VisitAdjacent(ctx, "g", "target", 0, func(e Edge, valid bool) error {
-		if valid {
-			adjacent = append(adjacent, e.OwnerID)
-		}
-		return nil
-	}); err != nil {
+	full, err := s.NavigatePage(ctx, "g", []string{"target"}, nil, 1, 50)
+	if err != nil {
 		t.Fatal(err)
+	}
+	var adjacent []string
+	for _, edge := range full.Edges {
+		adjacent = append(adjacent, edge.OwnerID)
 	}
 	if !reflect.DeepEqual(adjacent, []string{"b", "a"}) {
 		t.Fatal(adjacent)
@@ -188,7 +198,9 @@ func TestPersistentMixedDeliveryChecksMakeProgress(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 	retrievedDone := make(chan error, 2)
 	for i := 0; i < 2; i++ {
-		go func() { retrievedDone <- s.AuthorizeRetrieval(ctx, stamp) }()
+		go func() {
+			retrievedDone <- s.AuthorizeDeliveryBasis(ctx, DeliveryBasis{HasStamp: true, Generation: stamp.Generation})
+		}()
 	}
 	deadline := time.Now().Add(150 * time.Millisecond)
 	for len(s.readers) != 0 && time.Now().Before(deadline) {

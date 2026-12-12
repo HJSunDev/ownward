@@ -309,7 +309,6 @@ var sqliteFormat1Tables = []sqliteTableContract{
 	{name: "vector_filter_pages", cols: []string{"key", "data", "digest"}, pk: []string{"key"}, intPK: true},
 	{name: "derived_reclaim", cols: []string{"kind", "id", "reason"}, pk: []string{"kind", "id"}},
 	{name: "graph_links", cols: []string{"organization", "ordinal", "source", "target", "type", "grounded", "data"}, pk: []string{"organization", "ordinal"}},
-	{name: "graph_explicit", cols: []string{"organization", "target"}, pk: []string{"organization", "target"}},
 	{name: "graph_units", cols: []string{"organization", "id", "fingerprint", "ordinal", "data"}, pk: []string{"organization", "id"}},
 	{name: "graph_names", cols: []string{"term", "organization"}, pk: []string{"term", "organization"}},
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -20,6 +21,14 @@ import (
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
 )
+
+func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
+	link, err := normalizeExplicitLink(link)
+	if err != nil {
+		return err
+	}
+	return s.stageLinkBatch(ctx, payload, []ExplicitLink{link})
+}
 
 func retrievalStore(t *testing.T) *Store {
 	t.Helper()
@@ -40,6 +49,11 @@ func putRetrievalAsset(t *testing.T, s *Store, a domain.Information) {
 	p, e := s.Stage(ctx, operationKey(op), StringSource(a.Content), StringSource(details))
 	if e != nil {
 		t.Fatal(e)
+	}
+	for ordinal, r := range a.Relations {
+		if e = s.StageLink(ctx, p, ExplicitLink{Ordinal: int64(ordinal), Target: r.TargetID, Type: r.Type, Qualifies: r.Type == "qualifies"}); e != nil {
+			t.Fatal(e)
+		}
 	}
 	v := AssetWrite{Meta: contract.AssetMeta{ID: a.ID, Revision: a.Revision, Kind: domain.KindGeneral, CreatedAt: time.Unix(100, 0).UTC(), UpdatedAt: time.Unix(100+int64(a.Revision), 0).UTC()}, ExpectedRevision: a.Revision - 1, Payload: p}
 	if e = s.Publish(ctx, receipt(op, v), []AssetWrite{v}); e != nil {
@@ -271,18 +285,14 @@ func TestPersistentNavigationAndDependencyValidity(t *testing.T) {
 		t.Fatal(e)
 	}
 	var collected []Edge
-	var token string
+	var path NavigationPath
 	for n := 0; n < 8; n++ {
-		start := []string{"n4"}
-		if n > 0 {
-			start = []string{token}
-		}
-		got, e := s.NavigatePage(ctx, "g", start, nil, 4, 2)
+		got, e := s.navigationPage(ctx, "g", []string{"n4"}, nil, 4, 2, path)
 		if e != nil {
 			t.Fatal(e)
 		}
 		collected = append(collected, got.Edges...)
-		token = got.Continuation
+		path = got.NavigationPath
 		if !got.Incomplete {
 			break
 		}
@@ -298,15 +308,12 @@ func TestPersistentNavigationAndDependencyValidity(t *testing.T) {
 	if _, e = s.CurrentOrganization(ctx, "g", "n1"); e == nil {
 		t.Fatal("dependent organization remained valid")
 	}
-	if _, e = s.NavigatePage(ctx, "g", []string{page.Continuation}, nil, 4, 1); e == nil {
-		t.Fatal("stale navigation continuation accepted")
+	// n0 invalidates n1's organization, outside the current path from n4.
+	if next, err := s.navigationPage(ctx, "g", []string{"n4"}, nil, 4, 1, page.NavigationPath); err != nil || len(next.Edges) != 1 {
+		t.Fatalf("unvisited branch prevented live continuation: %+v %v", next, err)
 	}
-}
-
-func (s *Store) StageLink(ctx context.Context, payload Staged, link ExplicitLink) error {
-	link, err := normalizeExplicitLink(link)
-	if err != nil {
-		return err
+	putRetrievalAsset(t, s, domain.Information{ID: "n4", Revision: 2, Content: "root changed"})
+	if _, e = s.navigationPage(ctx, "g", []string{"n4"}, nil, 4, 1, page.NavigationPath); !errors.Is(e, ErrNavigationExpired) {
+		t.Fatalf("changed root did not expire its path: %v", e)
 	}
-	return s.stageLinkBatch(ctx, payload, []ExplicitLink{link})
 }

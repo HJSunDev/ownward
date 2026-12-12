@@ -35,7 +35,6 @@ CREATE TABLE IF NOT EXISTS derived_reclaim(kind TEXT NOT NULL,id TEXT NOT NULL,r
 CREATE TABLE IF NOT EXISTS graph_links(organization INTEGER NOT NULL,ordinal INTEGER NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,type TEXT NOT NULL,grounded INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS graph_forward ON graph_links(source,grounded,organization,ordinal);
 CREATE INDEX IF NOT EXISTS graph_reverse ON graph_links(target,grounded,organization,ordinal);
-CREATE TABLE IF NOT EXISTS graph_explicit(organization INTEGER NOT NULL,target TEXT NOT NULL,PRIMARY KEY(organization,target)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS graph_units(organization INTEGER NOT NULL,id TEXT NOT NULL,fingerprint TEXT NOT NULL,ordinal INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(organization,id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS graph_unit_fingerprint ON graph_units(organization,fingerprint,id);
 CREATE TABLE IF NOT EXISTS graph_names(term TEXT NOT NULL,organization INTEGER NOT NULL,PRIMARY KEY(term,organization)) WITHOUT ROWID;
