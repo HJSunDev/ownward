@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 
 	"github.com/HJSunDev/ownward/internal/domain"
 )
@@ -14,11 +13,23 @@ func (s *Store) MatchesEffectiveContexts(ctx context.Context, generation, id str
 }
 
 func (s *Store) MatchesEffectiveContextsScope(ctx context.Context, generation, id string, contexts []domain.Context, includeArchived bool) (bool, error) {
+	return s.matchContexts(ctx, generation, id, contexts, includeArchived, false)
+}
+
+// 没有声明相关键只能视为兼容，不能据此解除降噪。
+func (s *Store) MatchesDeclaredTopic(ctx context.Context, generation, id string, includeArchived bool) (bool, error) {
+	if !hasRequiredContexts(ctx, nil) {
+		return false, nil
+	}
+	return s.matchContexts(ctx, generation, id, nil, includeArchived, true)
+}
+
+func (s *Store) matchContexts(ctx context.Context, generation, id string, contexts []domain.Context, includeArchived, requireDeclared bool) (bool, error) {
 	if _, ok := ctx.Value(snapshotKey{}).(snapshot); !ok {
 		var result bool
 		e := s.WithSnapshot(ctx, func(ctx context.Context) error {
 			var e error
-			result, e = s.MatchesEffectiveContextsScope(ctx, generation, id, contexts, includeArchived)
+			result, e = s.matchContexts(ctx, generation, id, contexts, includeArchived, requireDeclared)
 			return e
 		})
 		return result, e
@@ -37,33 +48,25 @@ func (s *Store) MatchesEffectiveContextsScope(ctx context.Context, generation, i
 		if includeArchived && lifecycleInt == 1 {
 			recordDeliveryAllowArchived(ctx)
 		}
-		var org OrganizationVersion
-		orgLoaded := false
 		var e error
-		valid, e = visitRequiredContexts(ctx, contexts, func(key, value [32]byte) (bool, error) {
-			if !orgLoaded {
-				if generation != "" {
-					org, e = s.CurrentOrganizationScope(ctx, generation, id, includeArchived)
-					if e != nil && !errors.Is(e, sql.ErrNoRows) && !errors.Is(e, ErrNotFound) {
-						return false, e
-					}
-				}
-				orgLoaded = true
-			}
-			var count, compatible int
-			e := q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(value=?),0) FROM (SELECT key,value FROM lexical_contexts WHERE payload=? UNION ALL SELECT i.key,i.value FROM organization_contexts i WHERE i.organization=? AND NOT EXISTS(SELECT 1 FROM lexical_contexts x WHERE x.payload=? AND x.lower_key=i.lower_key)) WHERE key=?`, value[:], payload, org.ID, payload, key[:]).Scan(&count, &compatible)
-			return count == 0 || compatible > 0, e
-		})
+		valid, e = s.matchVisiblePayloadContexts(ctx, q, generation, id, payload, contexts, includeArchived, requireDeclared)
 		return e
 	})
 	return valid, e
 }
 
-func (s *Store) ExplicitContextKey(ctx context.Context, id, key string) (bool, error) {
-	var yes bool
-	digest, _ := lowerDigest(strings.NewReader(key))
-	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM lexical_contexts c JOIN searchable_assets a ON a.payload=c.payload WHERE a.id=? AND c.lower_key=?)", id, digest[:]).Scan(&yes)
-	})
-	return yes, e
+// The caller has selected the payload and checked its lifecycle in this snapshot.
+func (s *Store) matchVisiblePayloadContexts(ctx context.Context, q queryer, generation, id, payload string, contexts []domain.Context, includeArchived, requireDeclared bool) (bool, error) {
+	if !hasRequiredContexts(ctx, contexts) {
+		return true, nil
+	}
+	var err error
+	var org OrganizationVersion
+	if generation != "" {
+		org, err = s.CurrentOrganizationScope(ctx, generation, id, includeArchived)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrNotFound) {
+			return false, err
+		}
+	}
+	return compareContextRows(ctx, q, payload, org.ID, contexts, requireDeclared)
 }

@@ -6,6 +6,9 @@ import (
 	"crypto/sha256"
 	"io"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/HJSunDev/ownward/internal/domain"
 )
 
 func countRunes(r io.Reader) (int64, error) {
@@ -85,32 +88,41 @@ func (t TrimmedText) WriteJSON(ctx context.Context, w io.Writer) error {
 	return WriteString(ctx, w, r)
 }
 
-// FoldedPairDigest 保持既有场景去重的 strings.ToLower(key)+NUL+strings.ToLower(value) 规则。
+// 每个字段独立定长，键值即使含有分隔字符也不会互相混淆。
 func FoldedPairDigest(ctx context.Context, key, value TrimmedText) ([]byte, error) {
-	h := sha256.New()
+	var pair [64]byte
 	for i, t := range []TrimmedText{key, value} {
-		if i > 0 {
-			h.Write([]byte{0})
-		}
 		r, err := t.Open(ctx)
 		if err != nil {
 			return nil, err
 		}
-		b := bufio.NewReaderSize(r, BufferBytes)
-		for {
-			v, _, err := b.ReadRune()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				r.Close()
-				return nil, err
-			}
-			io.WriteString(h, string(unicode.ToLower(v)))
-		}
+		sum, err := FoldedDigest(r)
 		r.Close()
+		if err != nil {
+			return nil, err
+		}
+		copy(pair[i*32:], sum[:])
 	}
-	return h.Sum(nil), nil
+	h := sha256.Sum256(pair[:])
+	return h[:], nil
+}
+
+func FoldedDigest(r io.Reader) ([32]byte, error) {
+	h := sha256.New()
+	var buf [utf8.UTFMax]byte
+	reader := bufio.NewReaderSize(r, 4096)
+	for {
+		v, _, err := reader.ReadRune()
+		if err == io.EOF {
+			var result [32]byte
+			copy(result[:], h.Sum(nil))
+			return result, nil
+		}
+		if err != nil {
+			return [32]byte{}, err
+		}
+		h.Write(utf8.AppendRune(buf[:0], domain.FoldContextRune(v)))
+	}
 }
 
 // RawSource 与字符串解码区分：返回整个JSON值的原始序列化。

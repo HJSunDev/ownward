@@ -461,11 +461,11 @@ func (s *Store) stageOrganization(ctx context.Context, generation string, source
 		if e := n.DecodeSmall(&c, 64*1024); e != nil {
 			return e
 		}
-		kd, _ := foldDigest(strings.NewReader(c.Key))
-		vd, _ := foldDigest(strings.NewReader(c.Value))
+		kd, _ := streamjson.FoldedDigest(strings.NewReader(c.Key))
+		vd, _ := streamjson.FoldedDigest(strings.NewReader(c.Value))
 		return s.write(stageCtx, func(tx *sql.Tx) error {
-			lk, _ := lowerDigest(strings.NewReader(c.Key))
-			_, e := tx.ExecContext(stageCtx, "INSERT INTO organization_contexts(organization,ordinal,key,value,lower_key) SELECT ?,coalesce(max(ordinal)+1,0),?,?,? FROM organization_contexts WHERE organization=?", orgID, kd[:], vd[:], lk[:], orgID)
+
+			_, e := tx.ExecContext(stageCtx, "INSERT INTO organization_contexts(organization,ordinal,key,value) SELECT ?,coalesce(max(ordinal)+1,0),?,? FROM organization_contexts WHERE organization=?", orgID, kd[:], vd[:], orgID)
 			return e
 		})
 	}); err != nil {

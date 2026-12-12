@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS lexical_documents(payload TEXT PRIMARY KEY REFERENCES
 CREATE TABLE IF NOT EXISTS lexical_payload_ids(id INTEGER PRIMARY KEY, payload TEXT NOT NULL UNIQUE REFERENCES lexical_documents(payload) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS postings(term BLOB NOT NULL, payload INTEGER NOT NULL REFERENCES lexical_payload_ids(id), frequency INTEGER NOT NULL, PRIMARY KEY(term,payload)) WITHOUT ROWID;
 ` + postingsDocumentIndex + `
-CREATE TABLE IF NOT EXISTS lexical_contexts(payload TEXT NOT NULL, ordinal INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, lower_key BLOB NOT NULL,lower_value BLOB NOT NULL, PRIMARY KEY(payload,ordinal)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS lexical_contexts(payload TEXT NOT NULL, ordinal INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(payload,ordinal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS lexical_stats(singleton INTEGER PRIMARY KEY CHECK(singleton=1), documents INTEGER NOT NULL, terms INTEGER NOT NULL);
 INSERT OR IGNORE INTO lexical_stats VALUES(1,0,0);
 CREATE INDEX IF NOT EXISTS assets_payload ON assets(payload);
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS organization_headers(organization INTEGER PRIMARY KEY
 CREATE TABLE IF NOT EXISTS organization_chunks(organization INTEGER NOT NULL REFERENCES organizations(id),ordinal INTEGER NOT NULL,bytes BLOB NOT NULL CHECK(length(bytes)<=65536),PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS dependencies(organization INTEGER NOT NULL REFERENCES organizations(id),asset TEXT NOT NULL,revision INTEGER NOT NULL,source_epoch INTEGER NOT NULL DEFAULT 0,snapshot TEXT NOT NULL,PRIMARY KEY(organization,asset,revision,snapshot)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS dependencies_input ON dependencies(asset,organization);
-CREATE TABLE IF NOT EXISTS organization_contexts(organization INTEGER NOT NULL,ordinal INTEGER NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,lower_key BLOB NOT NULL,PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS organization_contexts(organization INTEGER NOT NULL,ordinal INTEGER NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(organization,ordinal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS vectors(organization INTEGER PRIMARY KEY REFERENCES organizations(id),data BLOB NOT NULL,digest BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS vector_delta(organization INTEGER PRIMARY KEY REFERENCES vectors(organization),space TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS vector_delta_space ON vector_delta(space,organization);

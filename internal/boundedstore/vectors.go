@@ -464,13 +464,7 @@ func (s *Store) VectorSearchScope(ctx context.Context, generation, space string,
 			best = best[:limit]
 		}
 	}
-	hasCtxFilter := false
-	if _, cErr := visitRequiredContexts(ctx, contexts, func([32]byte, [32]byte) (bool, error) {
-		hasCtxFilter = true
-		return false, nil
-	}); cErr != nil {
-		return nil, stats, cErr
-	}
+	hasCtxFilter := hasRequiredContexts(ctx, contexts)
 	allowArchived := scope == contract.LifecycleArchived || scope == "all"
 	if allowArchived {
 		recordDeliveryAllowArchived(ctx)
@@ -491,8 +485,8 @@ func (s *Store) VectorSearchScope(ctx context.Context, generation, space string,
 			if genSeq <= 0 {
 				return "", false, nil
 			}
-			var id string
-			e := q.QueryRowContext(ctx, `SELECT o.asset FROM organizations o CROSS JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision AND `+scopeCond+` WHERE o.id=? AND o.gen_id=? AND o.state='active'`, org, genSeq).Scan(&id)
+			var id, payload string
+			e := q.QueryRowContext(ctx, `SELECT o.asset,a.payload FROM organizations o CROSS JOIN searchable_assets a ON a.id=o.asset AND a.revision=o.revision AND `+scopeCond+` WHERE o.id=? AND o.gen_id=? AND o.state='active'`, org, genSeq).Scan(&id, &payload)
 			if errors.Is(e, sql.ErrNoRows) {
 				return "", false, nil
 			}
@@ -506,7 +500,7 @@ func (s *Store) VectorSearchScope(ctx context.Context, generation, space string,
 			if !hasCtxFilter {
 				return id, true, nil
 			}
-			ok, e = matchStoredContexts(ctx, q, "organization_contexts", "organization", org, contexts)
+			ok, e = matchEffectiveContextRows(ctx, q, payload, org, contexts)
 			return id, ok, e
 		}
 		eval := func(org int64) error {

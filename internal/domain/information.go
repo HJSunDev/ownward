@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const AssetSchema = "ownward.information/v1"
@@ -38,6 +39,17 @@ var validKinds = map[InformationKind]struct{}{
 	KindPath:       {},
 }
 
+// FoldContextRune 取同一 Unicode 简单折叠等价类中最小的字符，与 EqualFold 一致。
+func FoldContextRune(r rune) rune {
+	minimum := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		minimum = min(minimum, next)
+	}
+	return minimum
+}
+
+func FoldContext(s string) string { return strings.Map(FoldContextRune, s) }
+
 type Context struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
@@ -67,7 +79,12 @@ type Information struct {
 	Source    Source             `json:"source,omitempty"`
 }
 
-func (i Information) Validate() error {
+func (i Information) Validate() error { return i.validate(true) }
+
+// ValidateMetadata checks a versioned description that carries separately paged content.
+func (i Information) ValidateMetadata() error { return i.validate(false) }
+
+func (i Information) validate(fullContent bool) error {
 	if i.Schema != AssetSchema {
 		return errors.New("不支持的信息资产格式")
 	}
@@ -80,7 +97,7 @@ func (i Information) Validate() error {
 	if _, ok := validKinds[i.Kind]; !ok {
 		return errors.New("不支持的信息类型")
 	}
-	if strings.TrimSpace(i.Content) == "" {
+	if fullContent && strings.TrimSpace(i.Content) == "" {
 		return errors.New("信息内容不能为空")
 	}
 	if i.CreatedAt.IsZero() || i.UpdatedAt.IsZero() || i.UpdatedAt.Before(i.CreatedAt) {
@@ -96,8 +113,10 @@ func (i Information) Validate() error {
 			if relation.Type != "qualifies" {
 				return errors.New("原文定位仅用于明确说明")
 			}
-			if _, _, err := relation.Selector.Resolve(i.Content); err != nil {
-				return err
+			if fullContent {
+				if _, _, err := relation.Selector.Resolve(i.Content); err != nil {
+					return err
+				}
 			}
 		}
 		if strings.TrimSpace(relation.Type) == "" || strings.TrimSpace(relation.TargetID) == "" {

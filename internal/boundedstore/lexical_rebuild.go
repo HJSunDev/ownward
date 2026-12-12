@@ -26,10 +26,8 @@ import (
 var postingsReplace64SQL = buildPostingsInsertSQL("postings", 64, false)
 
 type lexicalContextRow struct {
-	key        [32]byte
-	value      [32]byte
-	lowerKey   [32]byte
-	lowerValue [32]byte
+	key   [32]byte
+	value [32]byte
 }
 
 type lexicalExpectedDigest struct {
@@ -65,7 +63,7 @@ func hashPostingEntry(term []byte, freq int64) (int64, int64, int64, int64) {
 		int64(binary.LittleEndian.Uint32(sum[12:16]))
 }
 
-func hashContextEntry(ordinal int, key, value, lowerKey, lowerValue []byte) (int64, int64) {
+func hashContextEntry(ordinal int, key, value []byte) (int64, int64) {
 	h := sha256.New()
 	var ordBuf [8]byte
 	binary.LittleEndian.PutUint64(ordBuf[:], uint64(ordinal))
@@ -73,10 +71,6 @@ func hashContextEntry(ordinal int, key, value, lowerKey, lowerValue []byte) (int
 	_, _ = h.Write(key)
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(value)
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(lowerKey)
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(lowerValue)
 	sum := h.Sum(nil)
 	return int64(binary.LittleEndian.Uint32(sum[0:4])),
 		int64(binary.LittleEndian.Uint32(sum[4:8]))
@@ -939,23 +933,15 @@ func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.
 					if e := retrieval.VisitTermDigests(strings.NewReader(c.Value), visit); e != nil {
 						return 0, nil, nil, false, e
 					}
-					kd, e := foldDigest(strings.NewReader(c.Key))
+					kd, e := streamjson.FoldedDigest(strings.NewReader(c.Key))
 					if e != nil {
 						return 0, nil, nil, false, e
 					}
-					vd, e := foldDigest(strings.NewReader(c.Value))
+					vd, e := streamjson.FoldedDigest(strings.NewReader(c.Value))
 					if e != nil {
 						return 0, nil, nil, false, e
 					}
-					lk, e := lowerDigest(strings.NewReader(c.Key))
-					if e != nil {
-						return 0, nil, nil, false, e
-					}
-					lv, e := lowerDigest(strings.NewReader(c.Value))
-					if e != nil {
-						return 0, nil, nil, false, e
-					}
-					contexts = append(contexts, lexicalContextRow{key: kd, value: vd, lowerKey: lk, lowerValue: lv})
+					contexts = append(contexts, lexicalContextRow{key: kd, value: vd})
 				}
 				for _, rel := range parsed.ExplicitRelations {
 					if e := retrieval.VisitTermDigests(strings.NewReader(rel.Type), visit); e != nil {
@@ -1028,23 +1014,15 @@ func (s *Store) extractAuthoritativeLexical(ctx context.Context, scratchDB *sql.
 				if field == "contexts" {
 					keyNode, _, _ := item.Field("key")
 					valNode, _, _ := item.Field("value")
-					kd, e := foldNode(ctx, keyNode)
+					kd, e := ContextDigest(ctx, keyNode)
 					if e != nil {
 						return 0, nil, nil, false, e
 					}
-					vd, e := foldNode(ctx, valNode)
+					vd, e := ContextDigest(ctx, valNode)
 					if e != nil {
 						return 0, nil, nil, false, e
 					}
-					lk, e := lowerNode(ctx, keyNode)
-					if e != nil {
-						return 0, nil, nil, false, e
-					}
-					lv, e := lowerNode(ctx, valNode)
-					if e != nil {
-						return 0, nil, nil, false, e
-					}
-					contexts = append(contexts, lexicalContextRow{key: kd, value: vd, lowerKey: lk, lowerValue: lv})
+					contexts = append(contexts, lexicalContextRow{key: kd, value: vd})
 				}
 			}
 		}
@@ -1080,7 +1058,7 @@ func (s *Store) computePayloadExpectedDigest(ctx context.Context, scratchDB *sql
 	out.length = length
 	out.ctxRows = int64(len(contexts))
 	for i, c := range contexts {
-		ch1, ch2 := hashContextEntry(i, c.key[:], c.value[:], c.lowerKey[:], c.lowerValue[:])
+		ch1, ch2 := hashContextEntry(i, c.key[:], c.value[:])
 		out.ctxH1 += ch1
 		out.ctxH2 += ch2
 	}
@@ -1207,7 +1185,7 @@ func (s *Store) repairPayloadLexicalAtomic(ctx context.Context, scratchDB *sql.D
 			return e
 		}
 		for ord, c := range contexts {
-			if _, e := tx.ExecContext(ctx, "INSERT INTO lexical_contexts(payload,ordinal,key,value,lower_key,lower_value) VALUES(?,?,?,?,?,?)", payloadStr, ord, c.key[:], c.value[:], c.lowerKey[:], c.lowerValue[:]); e != nil {
+			if _, e := tx.ExecContext(ctx, "INSERT INTO lexical_contexts(payload,ordinal,key,value) VALUES(?,?,?,?)", payloadStr, ord, c.key[:], c.value[:]); e != nil {
 				return e
 			}
 		}
@@ -1331,7 +1309,7 @@ func (s *Store) ensureAssetLexicalExact(ctx context.Context, scratchDB *sql.DB, 
 			}
 			return e
 		}
-		cRows, e := q.QueryContext(ctx, "SELECT ordinal, key, value, lower_key, lower_value FROM lexical_contexts WHERE payload=? ORDER BY ordinal", payloadStr)
+		cRows, e := q.QueryContext(ctx, "SELECT ordinal, key, value FROM lexical_contexts WHERE payload=? ORDER BY ordinal", payloadStr)
 		if e != nil {
 			return e
 		}
@@ -1340,8 +1318,8 @@ func (s *Store) ensureAssetLexicalExact(ctx context.Context, scratchDB *sql.DB, 
 		ordMismatch := false
 		for cRows.Next() {
 			var ord int
-			var k, v, lk, lv []byte
-			if sErr := cRows.Scan(&ord, &k, &v, &lk, &lv); sErr != nil {
+			var k, v []byte
+			if sErr := cRows.Scan(&ord, &k, &v); sErr != nil {
 				_ = cRows.Close()
 				return sErr
 			}
@@ -1350,7 +1328,7 @@ func (s *Store) ensureAssetLexicalExact(ctx context.Context, scratchDB *sql.DB, 
 			}
 			expectedOrd++
 			actCtxRows++
-			ch1, ch2 := hashContextEntry(ord, k, v, lk, lv)
+			ch1, ch2 := hashContextEntry(ord, k, v)
 			actCtxH1 += ch1
 			actCtxH2 += ch2
 		}
@@ -1470,23 +1448,15 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 				if err := retrieval.VisitTermDigests(strings.NewReader(c.Value), visit); err != nil {
 					return out, false, err
 				}
-				kd, err := foldDigest(strings.NewReader(c.Key))
+				kd, err := streamjson.FoldedDigest(strings.NewReader(c.Key))
 				if err != nil {
 					return out, false, err
 				}
-				vd, err := foldDigest(strings.NewReader(c.Value))
+				vd, err := streamjson.FoldedDigest(strings.NewReader(c.Value))
 				if err != nil {
 					return out, false, err
 				}
-				lk, err := lowerDigest(strings.NewReader(c.Key))
-				if err != nil {
-					return out, false, err
-				}
-				lv, err := lowerDigest(strings.NewReader(c.Value))
-				if err != nil {
-					return out, false, err
-				}
-				ch1, ch2 := hashContextEntry(ord, kd[:], vd[:], lk[:], lv[:])
+				ch1, ch2 := hashContextEntry(ord, kd[:], vd[:])
 				out.ctxH1 += ch1
 				out.ctxH2 += ch2
 			}
@@ -1776,11 +1746,10 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 			payload string
 			ord     int
 			k, v    []byte
-			lk, lv  []byte
 		}
 		var rowsBatch []ctxScanRow
 		err := s.view(ctx, func(q queryer) error {
-			rows, e := q.QueryContext(ctx, `SELECT payload, ordinal, key, value, lower_key, lower_value
+			rows, e := q.QueryContext(ctx, `SELECT payload, ordinal, key, value
 				FROM lexical_contexts
 				WHERE (payload, ordinal) > (?, ?)
 				ORDER BY payload, ordinal LIMIT 2048`, ctxPayloadCursor, ctxOrdCursor)
@@ -1790,7 +1759,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 			defer rows.Close()
 			for rows.Next() {
 				var r ctxScanRow
-				if sErr := rows.Scan(&r.payload, &r.ord, &r.k, &r.v, &r.lk, &r.lv); sErr != nil {
+				if sErr := rows.Scan(&r.payload, &r.ord, &r.k, &r.v); sErr != nil {
 					return sErr
 				}
 				rowsBatch = append(rowsBatch, r)
@@ -1831,7 +1800,7 @@ func (l *LexicalRebuildSession) VerifyAndRepairOnline(parentCtx context.Context)
 				curP = r.payload
 				cCount, cH1, cH2 = 0, 0, 0
 			}
-			h1, h2 := hashContextEntry(r.ord, r.k, r.v, r.lk, r.lv)
+			h1, h2 := hashContextEntry(r.ord, r.k, r.v)
 			cCount++
 			cH1 += h1
 			cH2 += h2

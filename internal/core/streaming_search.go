@@ -768,7 +768,10 @@ func (s *StreamingAssets) searchTool(ctx context.Context, args streamjson.Node) 
 	if n, ok, e := args.Field("contexts"); e != nil {
 		return nil, e
 	} else if ok && n.Kind != 'n' {
-		ctx = boundedstore.WithContextFilter(ctx, n)
+		ctx, e = boundedstore.WithContextFilter(ctx, n)
+		if e != nil {
+			return nil, e
+		}
 		ch := sha256.New()
 		if err := n.Canonical(ctx, ch); err != nil {
 			return nil, err

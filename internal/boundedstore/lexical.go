@@ -404,24 +404,16 @@ func (s *Store) buildPayloadLexical(ctx context.Context, payloadStr, id string, 
 			if field == "contexts" {
 				key, _, _ := item.Field("key")
 				value, _, _ := item.Field("value")
-				kd, e := foldNode(ctx, key)
+				kd, e := ContextDigest(ctx, key)
 				if e != nil {
 					return e
 				}
-				vd, e := foldNode(ctx, value)
+				vd, e := ContextDigest(ctx, value)
 				if e != nil {
 					return e
 				}
 				if e = s.write(ctx, func(tx *sql.Tx) error {
-					lk, e := lowerNode(ctx, key)
-					if e != nil {
-						return e
-					}
-					lv, e := lowerNode(ctx, value)
-					if e != nil {
-						return e
-					}
-					_, e = tx.ExecContext(ctx, "INSERT INTO lexical_contexts VALUES(?,?,?,?,?,?)", payloadStr, ordinal, kd[:], vd[:], lk[:], lv[:])
+					_, e := tx.ExecContext(ctx, "INSERT INTO lexical_contexts VALUES(?,?,?,?)", payloadStr, ordinal, kd[:], vd[:])
 					return e
 				}); e != nil {
 					return e
@@ -980,13 +972,21 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 			}
 		}
 
+		hasCtxFilter := hasRequiredContexts(ctx, contexts)
+		var generation string
+		if hasCtxFilter {
+			err = q.QueryRowContext(ctx, "SELECT coalesce((SELECT generation FROM derived_state WHERE singleton=1),'')").Scan(&generation)
+			if err != nil {
+				return err
+			}
+		}
 		var payload string
 		id := identity
 		hasIdentityMatch := false
 		if id != "" {
 			err = q.QueryRowContext(ctx, "SELECT payload FROM "+assetTable+" a WHERE a.id=? AND "+assetCond, id).Scan(&payload)
 			if err == nil {
-				ok, e := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
+				ok, e := s.matchVisiblePayloadContexts(ctx, q, generation, id, payload, contexts, scope != contract.LifecycleActive, false)
 				if e != nil {
 					return e
 				}
@@ -997,14 +997,6 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 			if err != nil {
 				return err
 			}
-		}
-
-		hasCtxFilter := false
-		if _, err = visitRequiredContexts(ctx, contexts, func([32]byte, [32]byte) (bool, error) {
-			hasCtxFilter = true
-			return false, nil
-		}); err != nil {
-			return err
 		}
 
 		if activeTerms == 0 && !hasIdentityMatch {
@@ -1199,7 +1191,7 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 				if last == "" {
 					return nil
 				}
-				ok, err := matchStoredContexts(ctx, q, "lexical_contexts", "payload", payload, contexts)
+				ok, err := s.matchVisiblePayloadContexts(ctx, q, generation, last, payload, contexts, scope != contract.LifecycleActive, false)
 				if err != nil || !ok {
 					return err
 				}
@@ -1266,4 +1258,41 @@ DELETE FROM query_terms; DELETE FROM query_scores;`)
 		return rows.Err()
 	})
 	return result, err
+}
+
+// 仅降噪命中需要区分泛查与唯一完整匹配。沿用本次快照中的查询词和倒排索引。
+func (s *Store) UniqueLexicalMatch(ctx context.Context, generation, scope string) (string, error) {
+	var match string
+	err := s.view(ctx, func(q queryer) error {
+		rows, err := q.QueryContext(ctx, `SELECT a.id,a.payload
+ FROM query_terms t JOIN postings p ON p.term=t.term
+ JOIN lexical_payload_ids i ON i.id=p.payload JOIN searchable_assets a ON a.payload=i.payload
+ WHERE t.term=(SELECT term FROM query_terms ORDER BY weight DESC,term LIMIT 1)
+ AND (?='all' OR a.lifecycle_state=?) AND NOT EXISTS(
+  SELECT 1 FROM query_terms u WHERE NOT EXISTS(SELECT 1 FROM postings other WHERE other.payload=p.payload AND other.term=u.term))`, scope, scope == contract.LifecycleArchived)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, payload string
+			if err = rows.Scan(&id, &payload); err != nil {
+				return err
+			}
+			ok, e := s.matchVisiblePayloadContexts(ctx, q, generation, id, payload, nil, scope != contract.LifecycleActive, false)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				continue
+			}
+			if match != "" {
+				match = ""
+				break
+			}
+			match = id
+		}
+		return rows.Err()
+	})
+	return match, err
 }

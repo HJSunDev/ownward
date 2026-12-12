@@ -1,73 +1,81 @@
 package boundedstore
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/HJSunDev/ownward/internal/contract"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/streamjson"
 )
 
-func foldDigest(r io.Reader) ([32]byte, error) {
-	h := sha256.New()
-	var runeBytes [4]byte
-	b := bufio.NewReaderSize(r, 65536)
-	for {
-		v, _, err := b.ReadRune()
-		if err == io.EOF {
-			var d [32]byte
-			copy(d[:], h.Sum(nil))
-			return d, nil
-		}
-		if err != nil {
-			return [32]byte{}, err
-		}
-		minimum := v
-		for next := unicode.SimpleFold(v); next != v; next = unicode.SimpleFold(next) {
-			if next < minimum {
-				minimum = next
-			}
-		}
-		h.Write(utf8.AppendRune(runeBytes[:0], minimum))
-	}
-}
-func foldNode(ctx context.Context, n streamjson.Node) ([32]byte, error) {
+func ContextDigest(ctx context.Context, n contract.ContentSource) ([32]byte, error) {
 	r, err := n.Open(ctx)
 	if err != nil {
 		return [32]byte{}, err
 	}
 	defer r.Close()
-	return foldDigest(r)
+	return streamjson.FoldedDigest(r)
 }
 
-// Table and key names are internal constants, never request data.
-func matchStoredContexts(ctx context.Context, q queryer, table, key string, id any, contexts []domain.Context) (bool, error) {
-	return visitRequiredContexts(ctx, contexts, func(kd, vd [32]byte) (bool, error) {
+// Explicit keys suppress same-key inferences. An undeclared key remains compatible.
+func matchEffectiveContextRows(ctx context.Context, q queryer, payload string, organization any, contexts []domain.Context) (bool, error) {
+	return compareContextRows(ctx, q, payload, organization, contexts, false)
+}
+
+func compareContextRows(ctx context.Context, q queryer, payload string, organization any, contexts []domain.Context, requireDeclared bool) (bool, error) {
+	return visitRequiredContexts(ctx, contexts, func(key, value [32]byte) (bool, error) {
 		var declared, compatible int
-		err := q.QueryRowContext(ctx, "SELECT count(*),coalesce(sum(value=?),0) FROM "+table+" WHERE "+key+"=? AND key=?", vd[:], id, kd[:]).Scan(&declared, &compatible)
-		if err != nil {
-			return false, err
-		}
-		if declared > 0 && compatible == 0 {
-			return false, nil
-		}
-		return true, nil
+		err := q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(value=?),0)
+ FROM (SELECT key,value FROM lexical_contexts WHERE payload=?
+ UNION ALL SELECT i.key,i.value FROM organization_contexts i WHERE i.organization=?
+ AND NOT EXISTS (SELECT 1 FROM lexical_contexts x WHERE x.payload=? AND x.key=i.key))
+ WHERE key=?`, value[:], payload, organization, payload, key[:]).Scan(&declared, &compatible)
+		return compatible > 0 || (!requireDeclared && declared == 0), err
 	})
 }
 
 type requiredContextsKey struct{}
 
-// WithContextFilter keeps request context values in their streamed JSON document.
-func WithContextFilter(ctx context.Context, n streamjson.Node) context.Context {
-	return context.WithValue(ctx, requiredContextsKey{}, n)
+type foldedCondition struct{ key, value [32]byte }
+
+// 常用条件在单次请求内折叠一次。更大的条件表沿用原始文档流式过滤。
+func WithContextFilter(ctx context.Context, n streamjson.Node) (context.Context, error) {
+	streamed := context.WithValue(ctx, requiredContextsKey{}, n)
+	if n.Count > 64 {
+		return streamed, nil
+	}
+	conditions := make([]foldedCondition, 0, n.Count)
+	_, err := visitRequiredContexts(streamed, nil, func(k, v [32]byte) (bool, error) {
+		conditions = append(conditions, foldedCondition{k, v})
+		return true, nil
+	})
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, requiredContextsKey{}, conditions), nil
 }
+func hasRequiredContexts(ctx context.Context, values []domain.Context) bool {
+	switch f := ctx.Value(requiredContextsKey{}).(type) {
+	case []foldedCondition:
+		return len(f) > 0
+	case streamjson.Node:
+		return f.Count > 0
+	}
+	return len(values) > 0
+}
+
 func visitRequiredContexts(ctx context.Context, values []domain.Context, visit func([32]byte, [32]byte) (bool, error)) (bool, error) {
+	if f, ok := ctx.Value(requiredContextsKey{}).([]foldedCondition); ok {
+		for _, c := range f {
+			if matched, err := visit(c.key, c.value); err != nil || !matched {
+				return matched, err
+			}
+		}
+		return true, nil
+	}
 	if n, ok := ctx.Value(requiredContextsKey{}).(streamjson.Node); ok {
 		if n.Kind == 'n' {
 			return true, nil
@@ -91,7 +99,7 @@ func visitRequiredContexts(ctx context.Context, values []domain.Context, visit f
 					return false, e
 				}
 				if !ok {
-					digests[i], _ = foldDigest(strings.NewReader(""))
+					digests[i], _ = streamjson.FoldedDigest(strings.NewReader(""))
 					continue
 				}
 				text, e := v.Trimmed(ctx)
@@ -102,7 +110,7 @@ func visitRequiredContexts(ctx context.Context, values []domain.Context, visit f
 				if e != nil {
 					return false, e
 				}
-				digests[i], e = foldDigest(r)
+				digests[i], e = streamjson.FoldedDigest(r)
 				r.Close()
 				if e != nil {
 					return false, e
@@ -115,8 +123,8 @@ func visitRequiredContexts(ctx context.Context, values []domain.Context, visit f
 		}
 	}
 	for _, v := range values {
-		kd, _ := foldDigest(strings.NewReader(v.Key))
-		vd, _ := foldDigest(strings.NewReader(v.Value))
+		kd, _ := streamjson.FoldedDigest(strings.NewReader(v.Key))
+		vd, _ := streamjson.FoldedDigest(strings.NewReader(v.Value))
 		ok, e := visit(kd, vd)
 		if e != nil || !ok {
 			return ok, e
@@ -125,37 +133,12 @@ func visitRequiredContexts(ctx context.Context, values []domain.Context, visit f
 	return true, nil
 }
 
-func lowerDigest(r io.Reader) ([32]byte, error) {
-	h := sha256.New()
-	var runeBytes [4]byte
-	b := bufio.NewReaderSize(r, ChunkBytes)
-	var result [32]byte
-	for {
-		v, _, e := b.ReadRune()
-		if e == io.EOF {
-			copy(result[:], h.Sum(nil))
-			return result, nil
-		}
-		if e != nil {
-			return result, e
-		}
-		h.Write(utf8.AppendRune(runeBytes[:0], unicode.ToLower(v)))
-	}
-}
-func lowerNode(ctx context.Context, n streamjson.Node) ([32]byte, error) {
-	r, e := n.Open(ctx)
-	if e != nil {
-		return [32]byte{}, e
-	}
-	defer r.Close()
-	return lowerDigest(r)
-}
 func (s *Store) InferredContextAllowed(ctx context.Context, id, key, value string) (bool, error) {
 	var count, matches int
-	kd, _ := lowerDigest(strings.NewReader(key))
-	vd, _ := lowerDigest(strings.NewReader(value))
+	kd, _ := streamjson.FoldedDigest(strings.NewReader(key))
+	vd, _ := streamjson.FoldedDigest(strings.NewReader(value))
 	e := s.view(ctx, func(q queryer) error {
-		return q.QueryRowContext(ctx, "SELECT count(*),coalesce(sum(c.lower_value=?),0) FROM lexical_contexts c JOIN live_assets a ON a.payload=c.payload WHERE a.id=? AND c.lower_key=?", vd[:], id, kd[:]).Scan(&count, &matches)
+		return q.QueryRowContext(ctx, "SELECT count(*),coalesce(sum(c.value=?),0) FROM lexical_contexts c JOIN live_assets a ON a.payload=c.payload WHERE a.id=? AND c.key=?", vd[:], id, kd[:]).Scan(&count, &matches)
 	})
 	return count == 0 || matches > 0, e
 }

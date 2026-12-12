@@ -221,7 +221,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			_ = tx.Rollback()
 			return err
 		}
-		stmtLexCtx, err := prep("INSERT INTO lexical_contexts(payload,ordinal,key,value,lower_key,lower_value) VALUES(?,?,?,?,?,?)")
+		stmtLexCtx, err := prep("INSERT INTO lexical_contexts(payload,ordinal,key,value) VALUES(?,?,?,?)")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -246,7 +246,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 			_ = tx.Rollback()
 			return err
 		}
-		stmtOrgCtx, err := prep("INSERT INTO organization_contexts(organization,ordinal,key,value,lower_key) VALUES(?,?,?,?,?)")
+		stmtOrgCtx, err := prep("INSERT INTO organization_contexts(organization,ordinal,key,value) VALUES(?,?,?,?)")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -410,11 +410,10 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 					if err := retrieval.VisitTermDigests(strings.NewReader(c.Value), visitTerm); err != nil {
 						return err
 					}
-					kd, _ := foldDigest(strings.NewReader(c.Key))
-					vd, _ := foldDigest(strings.NewReader(c.Value))
-					lk, _ := lowerDigest(strings.NewReader(c.Key))
-					lv, _ := lowerDigest(strings.NewReader(c.Value))
-					if _, err := stmtLexCtx.ExecContext(ctx, payloadID, cOrd, kd[:], vd[:], lk[:], lv[:]); err != nil {
+					kd, _ := streamjson.FoldedDigest(strings.NewReader(c.Key))
+					vd, _ := streamjson.FoldedDigest(strings.NewReader(c.Value))
+
+					if _, err := stmtLexCtx.ExecContext(ctx, payloadID, cOrd, kd[:], vd[:]); err != nil {
 						return err
 					}
 				}
@@ -569,10 +568,10 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
 				}
 
 				for icOrd, ic := range rec.Analysis.Contexts {
-					kd, _ := foldDigest(strings.NewReader(ic.Key))
-					vd, _ := foldDigest(strings.NewReader(ic.Value))
-					lk, _ := lowerDigest(strings.NewReader(ic.Key))
-					if _, err := stmtOrgCtx.ExecContext(ctx, orgID, icOrd, kd[:], vd[:], lk[:]); err != nil {
+					kd, _ := streamjson.FoldedDigest(strings.NewReader(ic.Key))
+					vd, _ := streamjson.FoldedDigest(strings.NewReader(ic.Value))
+
+					if _, err := stmtOrgCtx.ExecContext(ctx, orgID, icOrd, kd[:], vd[:]); err != nil {
 						if orgDoc != nil {
 							orgDoc.Close()
 						}
