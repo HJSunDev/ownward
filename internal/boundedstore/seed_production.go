@@ -854,7 +854,7 @@ func SeedProductionItems(ctx context.Context, dataDir, spaceID string, count int
  DELETE FROM staging_owners WHERE kind='payload' AND EXISTS(SELECT 1 FROM payloads p WHERE p.id=staging_owners.id AND p.state='published');
  UPDATE organizations SET source_epoch=coalesce((SELECT revision FROM source_epochs WHERE id=organizations.asset), organizations.revision);
  UPDATE dependencies SET source_epoch=coalesce((SELECT revision FROM source_epochs WHERE id=dependencies.asset), dependencies.revision);
- CREATE INDEX IF NOT EXISTS postings_document ON postings(payload,term);`); err != nil {
+ `+postingsDocumentIndex); err != nil {
 		_ = finalTx.Rollback()
 		return err
 	}

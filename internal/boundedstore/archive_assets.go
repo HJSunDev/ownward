@@ -133,14 +133,18 @@ INSERT INTO semantic_jobs SELECT id,revision,'restored' FROM live_assets;`); e !
 			return e
 		}
 		if lexical {
-			for _, name := range []string{"lexical_documents", "lexical_contexts", "lexical_payload_ids", "postings"} {
-				predicate := "WHERE payload IN (SELECT payload FROM main.assets)"
-				if name == "postings" {
-					predicate = "WHERE payload IN (SELECT id FROM main.lexical_payload_ids)"
-				}
-				if e := copyRows(name, predicate); e != nil {
+			for _, name := range []string{"lexical_documents", "lexical_contexts", "lexical_payload_ids"} {
+				if e := copyRows(name, "WHERE payload IN (SELECT payload FROM main.assets)"); e != nil {
 					return e
 				}
+			}
+			// 按主键顺序扫一遍，只复制保留的载荷。空目标的反向索引等装载完再建。
+			if _, e := tx.ExecContext(ctx, `DROP INDEX main.postings_document;
+INSERT INTO main.postings(term,payload,frequency)
+ SELECT p.term,p.payload,p.frequency FROM origin.postings p
+ CROSS JOIN main.lexical_payload_ids kept ON kept.id=p.payload ORDER BY p.term,p.payload;
+`+postingsDocumentIndex); e != nil {
+				return e
 			}
 			if _, e := tx.ExecContext(ctx, `INSERT OR REPLACE INTO lexical_stats SELECT 1,count(*),coalesce(sum(length),0) FROM lexical_documents`); e != nil {
 				return e
