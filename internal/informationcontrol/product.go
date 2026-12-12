@@ -108,7 +108,7 @@ func (p *Product) SearchPage(ctx context.Context, input contract.SearchInput) (c
 		if err != nil {
 			return contract.SearchPage{}, err
 		}
-		return contract.SearchPage{Results: results}, nil
+		return contract.SearchPage{Results: results, ReturnedCount: len(results)}, nil
 	})
 }
 
@@ -178,11 +178,7 @@ func (p *Product) Purge(ctx context.Context, req contract.PurgeRequest) (contrac
 	if strings.TrimSpace(req.Action) == contract.PurgeActionStatus {
 		perm = contract.ReadPermission
 	}
-	rec, err := authorized(ctx, p.control, perm, func(bound context.Context) (contract.PurgeReceipt, error) {
+	return authorized(ctx, p.control, perm, func(bound context.Context) (contract.PurgeReceipt, error) {
 		return p.kernel.Purge(bound, req)
 	})
-	if err == nil && perm == contract.MaintainPermission {
-		p.control.NotifyChanged()
-	}
-	return rec, err
 }

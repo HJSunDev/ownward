@@ -213,10 +213,7 @@ func (s *StreamingAssets) ReadEvidence(ctx context.Context, id string) (domain.E
 }
 
 func (s *StreamingAssets) SearchPage(ctx context.Context, v contract.SearchInput) (contract.SearchPage, error) {
-	req := map[string]any{"query": v.Query, "contexts": v.Contexts, "limit": v.Limit}
-	if v.OrganizationOffset != 0 {
-		req["organization_offset"] = v.OrganizationOffset
-	}
+	req := map[string]any{"query": v.Query, "contexts": v.Contexts, "limit": v.Limit, "scope": v.Scope, "disable_relation_expansion": v.DisableRelationExpansion}
 	if strings.TrimSpace(v.Cursor) != "" {
 		req["cursor"] = strings.TrimSpace(v.Cursor)
 	}

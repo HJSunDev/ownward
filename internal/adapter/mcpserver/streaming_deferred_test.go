@@ -146,36 +146,15 @@ func TestDeferredStorageFormalToolLifecycle(t *testing.T) {
 	}
 }
 
-func TestPendingOrganizationPagingIsBounded(t *testing.T) {
-	v := &countedDeferredVector{}
-	f := newStreamReplayFixture(t, v)
-	for i, content := range []string{"星河项目记录一。", "星河项目记录二。", "星河项目记录三。"} {
-		var made CreateOutput
-		f.decode(f.call("ownward_create", fmt.Sprintf("pending-%d", i), map[string]any{"content": content, "organization_mode": contract.DeferredOrganizationV1}), &made)
+func TestSearchOmitsOrganizationQueue(t *testing.T) {
+	f := newStreamReplayFixture(t, &countedDeferredVector{})
+	for i := 0; i < 3; i++ {
+		f.call("ownward_create", fmt.Sprintf("item-%d", i), map[string]any{"content": "星河项目资料"})
 	}
-	var first SearchOutput
-	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河"}), &first)
-	if first.PendingOrganization == nil || first.PendingOrganization.Total != 3 || len(first.PendingOrganization.Assets) != 3 {
-		t.Fatalf("enumerable pending set wrong: %+v", first.PendingOrganization)
-	}
-	for _, asset := range first.PendingOrganization.Assets {
-		if asset.Status != "pending" || asset.RequiredAction != "ownward_semantic_jobs" || asset.Excerpt == "" {
-			t.Fatalf("pending entry incomplete: %+v", asset)
-		}
-	}
-	var second SearchOutput
-	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河", "organization_offset": 2}), &second)
-	if second.PendingOrganization == nil || second.PendingOrganization.Total != 3 || len(second.PendingOrganization.Assets) != 1 {
-		t.Fatalf("pending paging wrong: %+v", second.PendingOrganization)
-	}
-	skipped := map[string]bool{first.PendingOrganization.Assets[0].ID: true, first.PendingOrganization.Assets[1].ID: true}
-	if skipped[second.PendingOrganization.Assets[0].ID] {
-		t.Fatal("offset must skip the first page")
-	}
-	var beyond SearchOutput
-	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河", "organization_offset": 10}), &beyond)
-	if beyond.PendingOrganization == nil || beyond.PendingOrganization.Total != 3 || len(beyond.PendingOrganization.Assets) != 0 {
-		t.Fatalf("offset beyond the window must return an empty page with stable total: %+v", beyond.PendingOrganization)
+	var response map[string]any
+	f.decode(f.call("ownward_search", "", map[string]any{"query": "星河"}), &response)
+	if _, ok := response["pending_organization"]; ok {
+		t.Fatal("search disclosed the background queue")
 	}
 }
 

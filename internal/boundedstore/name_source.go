@@ -110,11 +110,15 @@ func (s *Store) stageNameSource(ctx context.Context, orgID int64, source contrac
 }
 
 func (s *Store) NameSource(ctx context.Context, generation string, source contract.ContentSource, limit int) ([]Ranked, error) {
+	return s.NameSourceScope(ctx, generation, source, contract.LifecycleActive, limit)
+}
+
+func (s *Store) NameSourceScope(ctx context.Context, generation string, source contract.ContentSource, scope string, limit int) ([]Ranked, error) {
 	if _, ok := ctx.Value(snapshotKey{}).(snapshot); !ok {
 		var out []Ranked
 		e := s.WithSnapshot(ctx, func(ctx context.Context) error {
 			var e error
-			out, e = s.NameSource(ctx, generation, source, limit)
+			out, e = s.NameSourceScope(ctx, generation, source, scope, limit)
 			return e
 		})
 		return out, e
@@ -211,23 +215,26 @@ func (s *Store) NameSource(ctx context.Context, generation string, source contra
 			}
 			ordinal++
 		}
-		rows, e := q.QueryContext(ctx, `SELECT o.id,o.asset
+		view, condition := assetJoinFilterForScope(scope, true)
+		rows, e := q.QueryContext(ctx, `SELECT o.id,o.asset,a.payload
  FROM source_names t
  CROSS JOIN graph_names n ON n.term=t.term
  CROSS JOIN organizations o ON o.id=n.organization AND o.gen_id=? AND o.state='active'
- CROSS JOIN live_assets a ON a.id=o.asset AND a.revision=o.revision
- ORDER BY t.ordinal,o.asset LIMIT ?`, genSeq, limit*16)
+ CROSS JOIN `+view+` a ON a.id=o.asset AND a.revision=o.revision AND `+condition, genSeq)
 		if e != nil {
 			return e
 		}
 		for rows.Next() {
 			var orgID int64
-			var id string
-			if e = rows.Scan(&orgID, &id); e != nil {
+			var id, payload string
+			if e = rows.Scan(&orgID, &id, &payload); e != nil {
 				rows.Close()
 				return e
 			}
-			valid, e := organizationInputsCurrent(ctx, q, orgID)
+			valid, e := organizationInputsCurrentScope(ctx, q, orgID, scope != contract.LifecycleActive)
+			if e == nil && valid {
+				valid, e = matchEffectiveContextRows(ctx, q, payload, orgID, nil)
+			}
 			if e != nil {
 				rows.Close()
 				return e

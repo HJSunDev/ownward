@@ -37,6 +37,14 @@ func queryField(ctx context.Context, args streamjson.Node) (contract.ContentSour
 	// Leading/trailing query whitespace is retained for the model, as before.
 	return n, nil
 }
+func optionalString(n streamjson.Node, name string, maximum int64) (string, error) {
+	v, ok, err := n.Field(name)
+	if err != nil || !ok || v.Kind == 'n' {
+		return "", err
+	}
+	return v.String(maximum)
+}
+
 func integerField(n streamjson.Node, name string) (int, error) {
 	v, ok, e := n.Field(name)
 	if e != nil || !ok {

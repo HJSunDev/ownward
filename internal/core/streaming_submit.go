@@ -19,7 +19,7 @@ import (
 )
 
 func (s *StreamingAssets) sourcePrefix(ctx context.Context, m contract.AssetMeta, limit int) (string, error) {
-	r, e := s.Store.OpenContent(ctx, m.ID, m.Revision)
+	r, e := s.Store.OpenContentScope(ctx, m.ID, m.Revision, m.LifecycleState == contract.LifecycleArchived)
 	if e != nil {
 		return "", e
 	}

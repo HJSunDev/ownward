@@ -74,11 +74,11 @@ type UpdateInput struct {
 }
 
 type SearchInput struct {
+	Scope                    string
 	Query                    string
 	Contexts                 []domain.Context
 	Limit                    int
 	Cursor                   string
-	OrganizationOffset       int
 	DisableRelationExpansion bool
 }
 
@@ -104,12 +104,11 @@ type SearchResult struct {
 }
 
 type SearchPage struct {
-	Results             []SearchResult       `json:"results"`
-	VectorDegraded      bool                 `json:"vector_degraded"`
-	Incomplete          bool                 `json:"incomplete,omitempty"`
-	ReturnedCount       int                  `json:"returned_count,omitempty"`
-	NextCursor          string               `json:"next_cursor,omitempty"`
-	PendingOrganization *PendingOrganization `json:"pending_organization,omitempty"`
+	Results        []SearchResult `json:"results"`
+	VectorDegraded bool           `json:"vector_degraded"`
+	Incomplete     bool           `json:"incomplete,omitempty"`
+	ReturnedCount  int            `json:"returned_count"`
+	NextCursor     string         `json:"next_cursor,omitempty"`
 }
 
 type SearchPageCapability interface {
@@ -258,16 +257,3 @@ type OrganizationJobResult struct {
 // DeferredOrganizationV1 opts a capable host into leased organization work.
 // Omission preserves the existing synchronous preparation contract.
 const DeferredOrganizationV1 = "deferred-v1"
-
-type PendingOrganizationAsset struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind,omitempty"`
-	Revision       uint64 `json:"revision"`
-	Excerpt        string `json:"excerpt,omitempty"`
-	Status         string `json:"status"`
-	RequiredAction string `json:"required_action"`
-}
-type PendingOrganization struct {
-	Total  int                        `json:"total"`
-	Assets []PendingOrganizationAsset `json:"assets"`
-}

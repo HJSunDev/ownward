@@ -1,14 +1,11 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"strings"
-	"unicode"
 
 	"github.com/HJSunDev/ownward/internal/boundedstore"
 	"github.com/HJSunDev/ownward/internal/contract"
@@ -29,30 +26,12 @@ func (s *StreamingAssets) writeProjected(ctx context.Context, w io.Writer, value
 	defer doc.Close()
 	return doc.Root().Object(w, replace)
 }
-func lowerTextDigest(ctx context.Context, source contract.ContentSource) ([32]byte, error) {
-	var result [32]byte
-	r, e := source.Open(ctx)
-	if e != nil {
-		return result, e
-	}
-	defer r.Close()
-	b := bufio.NewReaderSize(r, streamjson.BufferBytes)
-	h := sha256.New()
-	for {
-		v, _, e := b.ReadRune()
-		if e == io.EOF {
-			break
-		}
-		if e != nil {
-			return result, e
-		}
-		io.WriteString(h, string(unicode.ToLower(v)))
-	}
-	copy(result[:], h.Sum(nil))
-	return result, ctx.Err()
-}
 func (s *StreamingAssets) mergedContextDocument(ctx context.Context, id string, inferred []domain.Context) (*streamjson.Document, error) {
-	m, e := s.Store.ReadAssetMeta(ctx, id, 0)
+	return s.mergedVisibleContexts(ctx, id, inferred, false)
+}
+
+func (s *StreamingAssets) mergedVisibleContexts(ctx context.Context, id string, inferred []domain.Context, includeArchived bool) (*streamjson.Document, error) {
+	m, e := s.Store.ReadAssetMetaScope(ctx, id, 0, includeArchived)
 	if e != nil {
 		return nil, e
 	}
@@ -65,7 +44,7 @@ func (s *StreamingAssets) mergedContextDocument(ctx context.Context, id string, 
 	keys := make([][32]byte, len(inferred))
 	hidden := make([]bool, len(inferred))
 	for i, c := range inferred {
-		keys[i], e = lowerTextDigest(ctx, boundedstore.StringSource(c.Key))
+		keys[i], e = boundedstore.ContextDigest(ctx, boundedstore.StringSource(c.Key))
 		if e != nil {
 			return nil, e
 		}
@@ -78,7 +57,7 @@ func (s *StreamingAssets) mergedContextDocument(ctx context.Context, id string, 
 			if e != nil {
 				return false, e
 			}
-			hash, e := lowerTextDigest(ctx, k)
+			hash, e := boundedstore.ContextDigest(ctx, k)
 			if e != nil {
 				return false, e
 			}
@@ -113,13 +92,10 @@ func (s *StreamingAssets) mergedContextDocument(ctx context.Context, id string, 
 func (s *StreamingAssets) writeRelation(ctx context.Context, w io.Writer, r contract.RelationEvidence, edge boundedstore.Edge) error {
 	return s.writeProjected(ctx, w, r, map[string]func(io.Writer) error{"meaning": func(w io.Writer) error { return s.Store.WriteGraphMeaning(ctx, w, edge.Meaning) }})
 }
-func (s *StreamingAssets) writeSearchRecord(ctx context.Context, w io.Writer, r SearchResult, generation, id string, edges []boundedstore.Edge) error {
-	return s.writeSearchRecordWithMeta(ctx, w, r, nil, generation, id, edges)
-}
 
 func (s *StreamingAssets) writeSearchRecordWithMeta(ctx context.Context, w io.Writer, r SearchResult, meta *contract.AssetMeta, generation, id string, edges []boundedstore.Edge) error {
 	if len(r.Relations) == 0 && meta != nil {
-		dReader, dErr := s.Store.OpenDetails(ctx, meta.ID, meta.Revision)
+		dReader, dErr := s.Store.OpenDetailsScope(ctx, meta.ID, meta.Revision, meta.LifecycleState == contract.LifecycleArchived)
 		if dErr != nil {
 			return dErr
 		}
@@ -153,7 +129,7 @@ func (s *StreamingAssets) writeSearchRecordWithMeta(ctx context.Context, w io.Wr
 			return writeJSON(w, r)
 		}
 	}
-	contexts, e := s.mergedContextDocument(ctx, id, r.Contexts)
+	contexts, e := s.mergedVisibleContexts(ctx, id, r.Contexts, r.LifecycleState == contract.LifecycleArchived)
 	if e != nil {
 		return e
 	}
@@ -179,17 +155,18 @@ func (s *StreamingAssets) writeSearchRecordWithMeta(ctx context.Context, w io.Wr
 		},
 	})
 }
-func streamingDirectlyRelated(a, b string, edges []boundedstore.Edge) bool {
+func directRelation(a, b string, edges []boundedstore.Edge) (boundedstore.Edge, bool) {
 	for _, e := range edges {
 		if e.Grounded != nil {
 			continue
 		}
 		if e.SourceID == a && e.TargetID == b || e.SourceID == b && e.TargetID == a {
-			return true
+			return e, true
 		}
 	}
-	return false
+	return boundedstore.Edge{}, false
 }
+
 func (s *StreamingAssets) writeNavigationResult(ctx context.Context, w io.Writer, generation string, result contract.NavigationResult, edges []boundedstore.Edge) error {
 	io.WriteString(w, `{"result":`)
 	e := s.writeProjected(ctx, w, result, map[string]func(io.Writer) error{
