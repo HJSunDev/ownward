@@ -73,8 +73,8 @@ def prepare(
             "generated_lexical_sha256": evidence.file_sha256(generated_lexical_path),
             "generated_composition_sha256": evidence.file_sha256(generated_composition_path),
             "semantic_manifest_sha256": evidence.file_sha256(semantic_manifest_path),
-            "semantic_runtime_sha256": evidence.file_sha256(repository / "benchmarks/longmemeval_s/semantic_representation.py"),
-            "semantic_executor_sha256": evidence.file_sha256(repository / "benchmarks/longmemeval_s/run.py"),
+            "semantic_runtime_sha256": evidence.file_sha256(repository / "benchmarks/acceptance/suite/fixtures/kernel_iteration_v2/semantic_representation.py"),
+            "semantic_executor_sha256": evidence.file_sha256(repository / "benchmarks/acceptance/suite/fixtures/kernel_iteration_v2/run.py"),
             "embedding_manifest_sha256": evidence.file_sha256(embedding_path / "manifest.json"),
             "service_source_transform_sha256": evidence.file_sha256(repository / "manifests/kernel-candidates/v2/retrieval-latency/service-transform.json"),
             "collaboration_source_transform_sha256": evidence.file_sha256(repository / "manifests/kernel-candidates/v2/resource-cost/collaboration-transform.json"),
@@ -103,8 +103,8 @@ def prepare(
     representation_generation_transform_relative = "manifests/kernel-candidates/v2/resource-cost/representation-generation-transform.json"
     access_transform_relative = "manifests/kernel-candidates/v2/final-answer-sufficiency/mcpserver-transform.json"
     semantic_manifest_relative = "manifests/kernel-candidates/v2/source-ownership/semantic-representation.json"
-    semantic_runtime_relative = "benchmarks/longmemeval_s/semantic_representation.py"
-    semantic_executor_relative = "benchmarks/longmemeval_s/run.py"
+    semantic_runtime_relative = "benchmarks/acceptance/suite/fixtures/kernel_iteration_v2/semantic_representation.py"
+    semantic_executor_relative = "benchmarks/acceptance/suite/fixtures/kernel_iteration_v2/run.py"
     with tempfile.TemporaryDirectory(dir=output_root) as staging:
         stage = Path(staging)
         stage_service = stage / "core-service.go"

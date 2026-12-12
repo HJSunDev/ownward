@@ -89,7 +89,7 @@ class CompactFeasibilityTests(unittest.TestCase):
         module = feasibility.validation._load_longmemeval_module(Path(__file__).parent)
         manifest = Path(__file__).parent.parents[2] / "manifests/kernel-candidates/v2/resource-cost/semantic-representation.json"
         contract = module.semantic_representation.load_contract(manifest)
-        protocol = json.loads((Path(__file__).parents[2] / "longmemeval_s/protocol.json").read_text(encoding="utf-8"))
+        protocol = json.loads((Path(__file__).resolve().parent / "fixtures/kernel_iteration_v2/protocol.json").read_text(encoding="utf-8"))
         module.validate_protocol(protocol)
         self.assertEqual(protocol["memory"]["semantic_input_representation"], module.semantic_representation.DEFAULT_REPRESENTATION)
         work = [{

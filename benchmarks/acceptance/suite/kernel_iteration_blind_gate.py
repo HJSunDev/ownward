@@ -1646,15 +1646,15 @@ def _direct_dependencies(
     _require(stage5_freeze.get("rebuilt_packaging_subject_identity") == candidate["identity"], "阶段 6 盲测候选不是 Stage 5 干净重建制品")
     implementation = _implementation_identity()
     blind = _mapping(validation_contract, "blind")
-    long_root = repository / "benchmarks" / "longmemeval_s"
+    long_root = suite_root / "fixtures" / "kernel_iteration_v2"
     adapter = suite_root / "kernel_iteration_longmemeval.py"
-    mcp_transport = repository / "benchmarks" / "support" / "ownward_mcp.py"
+    mcp_transport = long_root / "transport.py"
     evaluator = Path(str(_mapping(candidate_runtime["environment"], "layout")["source"])) / "src" / "evaluation" / "evaluate_qa.py"
     executor_identity = evidence.canonical_sha256({
         "external-intelligence-contract": evidence.file_sha256(repository / "benchmarks" / "support" / "external_intelligence.py"),
         "external-intelligence-selection": evidence.file_sha256(__import__("external_intelligence").runtime_selection_path()),
         "longmemeval": evidence.file_sha256(long_root / "run.py"),
-        "runtime-adapter": evidence.file_sha256(long_root / "external_intelligence_runtime.py"),
+        "runtime-adapter": evidence.file_sha256(long_root / "runtime.py"),
         "transport-adapter": evidence.canonical_sha256({str(p): evidence.file_sha256(p) for p in __import__("external_intelligence_runtime").implementation_files("codex-app-server/v1")}),
         "nonformal-adapter": evidence.file_sha256(adapter),
         "ownward-mcp-transport": evidence.file_sha256(mcp_transport),

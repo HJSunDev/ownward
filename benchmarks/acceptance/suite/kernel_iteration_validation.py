@@ -26,7 +26,7 @@ for dependency_root in (LONGMEM_ROOT, SUPPORT_ROOT):
         sys.path.insert(0, str(dependency_root))
 import external_intelligence  # noqa: E402
 import external_intelligence_runtime  # noqa: E402
-import semantic_representation  # noqa: E402
+from fixtures.kernel_iteration_v2 import semantic_representation  # noqa: E402
 
 
 class KernelIterationValidationError(ValueError):
@@ -469,6 +469,8 @@ def validate_execution_config(
     embedding = Path(str(candidate.get("embedding_bundle_dir", ""))).resolve()
     environment_manifest = Path(str(community.get("environment_manifest", ""))).resolve()
     protocol = Path(str(community.get("protocol", ""))).resolve()
+    if protocol == (suite_root.resolve().parents[2] / "benchmarks/longmemeval_s/protocol.json"):
+        protocol = suite_root.resolve() / "fixtures/kernel_iteration_v2/protocol.json"
     try:
         external_configuration = external_intelligence_runtime.configuration_from_execution(community)
         external_intelligence_runtime.validate_configuration(external_configuration)
@@ -609,15 +611,16 @@ def execution_identities(
     runtime: dict[str, Any],
 ) -> dict[str, str]:
     repository = suite_root.resolve().parents[2]
-    long_root = repository / "benchmarks" / "longmemeval_s"
+    long_root = suite_root / "fixtures" / "kernel_iteration_v2"
     environment = runtime["environment"]
     evaluator = Path(str(_mapping(environment, "layout")["source"])) / "src" / "evaluation" / "evaluate_qa.py"
     implementation = {
         name: evidence.text_file_sha256(long_root / name)
-        for name in ("run.py", "external_intelligence_runtime.py", "protocol.json")
+        for name in ("run.py", "runtime.py", "protocol.json")
     }
+    implementation["provider-runtime"] = evidence.text_file_sha256(repository / "benchmarks" / "longmemeval_s" / "external_intelligence_runtime.py")
     implementation["selected-external-intelligence-adapter"] = external_runtime_implementation_identity(repository, runtime)
-    implementation["ownward-mcp-transport"] = evidence.text_file_sha256(repository / "benchmarks" / "support" / "ownward_mcp.py")
+    implementation["ownward-mcp-transport"] = evidence.text_file_sha256(long_root / "transport.py")
     implementation["external-intelligence-contract"] = evidence.text_file_sha256(repository / "benchmarks" / "support" / "external_intelligence.py")
     implementation["semantic-representation-runtime"] = evidence.text_file_sha256(long_root / "semantic_representation.py")
     implementation["iteration-validation"] = evidence.text_file_sha256(Path(__file__).resolve())
@@ -1940,7 +1943,7 @@ def _blind_dependencies(
     runtime_calibration: dict[str, Any],
 ) -> dict[str, str]:
     repository = suite_root.parents[2]
-    long_root = repository / "benchmarks" / "longmemeval_s"
+    long_root = suite_root / "fixtures" / "kernel_iteration_v2"
     protocol = runtime["protocol_value"]
     blind = _mapping(validation, "blind")
     implementation = _blind_implementation_identities()
@@ -1956,7 +1959,7 @@ def _blind_dependencies(
             "contract": evidence.text_file_sha256(repository / "benchmarks" / "support" / "external_intelligence.py"),
             "selection": evidence.text_file_sha256(external_intelligence.runtime_selection_path()),
             "run": evidence.text_file_sha256(long_root / "run.py"),
-            "runtime-adapter": evidence.text_file_sha256(long_root / "external_intelligence_runtime.py"),
+            "runtime-adapter": evidence.text_file_sha256(long_root / "runtime.py"),
             "selected-provider-adapter": external_runtime_implementation_identity(repository, runtime),
             "protocol": evidence.text_file_sha256(runtime["protocol"]),
         }),
@@ -2595,10 +2598,7 @@ def _verify_runtime_binary_binding(state_path: Path, binary: Path) -> None:
 
 
 def _load_longmemeval_module(suite_root: Path) -> Any:
-    path = suite_root.resolve().parents[1] / "longmemeval_s" / "run.py"
-    root = path.parent
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
+    path = suite_root.resolve() / "fixtures" / "kernel_iteration_v2" / "run.py"
     name = "ownward_kernel_iteration_longmemeval"
     if name in sys.modules:
         return sys.modules[name]

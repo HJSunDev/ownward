@@ -5,19 +5,16 @@ import hashlib
 import json
 from pathlib import Path
 import statistics
-import sys
 import time
 from typing import Any
 
+import frozen_inputs
 import kernel_iteration_evidence as evidence
 import kernel_iteration_stage4_resource_cost_matched_calibration as matched
 import kernel_iteration_validation as validation
 
 
-LONGMEM_ROOT = Path(__file__).resolve().parents[2] / "longmemeval_s"
-if str(LONGMEM_ROOT) not in sys.path:
-    sys.path.insert(0, str(LONGMEM_ROOT))
-import semantic_representation  # noqa: E402
+from fixtures.kernel_iteration_v2 import semantic_representation
 
 
 CONTRACT_SCHEMA = "ownward.kernel-iteration-stage4-resource-cost-compact-feasibility-contract/v1"
@@ -220,7 +217,8 @@ def run(
     protocol = _load_json(runtime["protocol"])
     matched_contract = matched.load_contract(suite_root)
     source_calls = [item for item in matched.discover_source_calls(runtime["runs"], matched_contract) if item["subject"] == "v2"]
-    matched_result = _load_json(repository / contract["matched_calibration"]["path"])
+    reference = contract["matched_calibration"]
+    matched_result = json.loads(frozen_inputs.read_text(repository, reference["path"], reference["sha256"]))
     _validate_identity(matched_result, matched.RESULT_SCHEMA, "匹配差分来源终态")
     _require(matched_result["identity"] == contract["matched_calibration"]["identity"], "匹配差分来源身份漂移")
     output_root.mkdir(parents=True, exist_ok=True)

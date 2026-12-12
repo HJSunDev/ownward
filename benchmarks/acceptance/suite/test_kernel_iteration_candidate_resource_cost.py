@@ -16,7 +16,7 @@ sys.path.insert(0, str(LONGMEM_ROOT))
 import kernel_iteration_candidate_latency as latency_candidate  # noqa: E402
 import kernel_iteration_candidate_resource_cost as resource_candidate  # noqa: E402
 import kernel_iteration_evidence as iteration_evidence  # noqa: E402
-import semantic_representation  # noqa: E402
+from fixtures.kernel_iteration_v2 import semantic_representation  # noqa: E402
 
 
 V2_BASE_COMMIT = "0c6bba6ecccf5a7436c6f0c2eb167a1e6af2fa19"

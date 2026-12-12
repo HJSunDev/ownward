@@ -837,7 +837,7 @@ class _PreparationFixture:
             "community": {
                 "codex_binary": str(self.codex_binary),
                 "codex_auth_file": str(self.auth_file),
-                "protocol": str(Path(__file__).parents[2] / "longmemeval_s" / "protocol.json"),
+                "protocol": str(Path(__file__).resolve().parent / "fixtures/kernel_iteration_v2/protocol.json"),
             },
         }) + "\n", encoding="utf-8")
         self.contract = suite.load_contract(suite_root)

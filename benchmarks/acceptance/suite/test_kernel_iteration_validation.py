@@ -320,7 +320,7 @@ class KernelIterationValidationTests(unittest.TestCase):
             original = iteration.text_file_sha256
 
             def drifted(path: Path) -> str:
-                if Path(path).resolve() == (REPOSITORY / "benchmarks" / "support" / "ownward_mcp.py").resolve():
+                if Path(path).resolve() == (HERE / "fixtures" / "kernel_iteration_v2" / "transport.py").resolve():
                     return "f" * 64
                 return original(path)
 

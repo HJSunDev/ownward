@@ -48,7 +48,7 @@ class _Runtime:
 class KernelIterationLongMemEvalTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.protocol = json.loads((REPOSITORY / "benchmarks" / "longmemeval_s" / "protocol.json").read_text(encoding="utf-8"))
+        cls.protocol = json.loads((Path(__file__).resolve().parent / "fixtures/kernel_iteration_v2/protocol.json").read_text(encoding="utf-8"))
 
     def test_v0_missing_evidence_tools_use_original_ranked_full_read_contract(self) -> None:
         runtime = _Runtime(evidence_available=False)

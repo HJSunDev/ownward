@@ -11,9 +11,7 @@ from typing import Any
 
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-LONG_ROOT = REPOSITORY / "benchmarks" / "longmemeval_s"
-if str(LONG_ROOT) not in sys.path:
-    sys.path.insert(0, str(LONG_ROOT))
+LONG_ROOT = Path(__file__).resolve().parent / "fixtures" / "kernel_iteration_v2"
 SPEC = importlib.util.spec_from_file_location("ownward_stage3_longmemeval", LONG_ROOT / "run.py")
 if SPEC is None or SPEC.loader is None:
     raise RuntimeError("cannot load the frozen LongMemEval-S adapter")

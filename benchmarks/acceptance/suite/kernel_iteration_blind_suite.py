@@ -933,15 +933,15 @@ def _partition_execution_dependencies(
 ) -> dict[str, str]:
     import kernel_iteration_blind_gate as evaluator
     repository = suite_root.parents[2]
-    long_root = repository / "benchmarks" / "longmemeval_s"
+    long_root = suite_root / "fixtures" / "kernel_iteration_v2"
     adapter = suite_root / "kernel_iteration_longmemeval.py"
     executor = evidence.canonical_sha256({
         "external-intelligence-contract": evidence.text_file_sha256(repository / "benchmarks" / "support" / "external_intelligence.py"),
         "longmemeval": evidence.text_file_sha256(long_root / "run.py"),
-        "runtime-adapter": evidence.text_file_sha256(long_root / "external_intelligence_runtime.py"),
+        "runtime-adapter": evidence.text_file_sha256(long_root / "runtime.py"),
         "selected-provider-adapter": validation.external_runtime_implementation_identity(repository, candidate_runtime),
         "adapter": evidence.text_file_sha256(adapter),
-        "ownward-mcp-transport": evidence.text_file_sha256(repository / "benchmarks" / "support" / "ownward_mcp.py"),
+        "ownward-mcp-transport": evidence.text_file_sha256(long_root / "transport.py"),
         "semantic-representation-runtime": evidence.text_file_sha256(long_root / "semantic_representation.py"),
         "protocol": evidence.text_file_sha256(candidate_runtime["protocol"]),
     })

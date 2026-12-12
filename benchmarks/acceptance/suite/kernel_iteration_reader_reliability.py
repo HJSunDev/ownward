@@ -72,11 +72,13 @@ def load_selection(suite_root: Path, *, require_result: bool = True) -> dict[str
     _require(value.get("selected_reasoning_effort") == "xhigh", "Reader 最低稳定 effort 漂移")
     _require(value.get("selected_reader_profile_identity") == "401aa7962b5ecd3d283093a2d5eee0fe76da941d20ce4aa317ef21216d55c83c", "Reader profile 身份漂移")
     migration = _mapping(value, "controller_identity_migration")
+    historical_diagnostic = str(migration.get("target_answer_diagnostic_identity", ""))
+    frozen_inputs.read_text(suite_root.parents[2], "benchmarks/acceptance/suite/kernel_iteration_answer_sufficiency.py",
+                            historical_diagnostic)
     _require(
         migration.get("source_plan_controller_identity") == "a05326f0e09817981227007f2b3e9de3aaa234c23b29ea64751214c7f630955b"
-        and migration.get("target_controller_identity") == _controller_identity()
+        and migration.get("target_controller_identity") == _controller_identity(historical_diagnostic)
         and migration.get("source_answer_diagnostic_identity") == "a0fec1e8525a3c7450ab2b855124a72d3229abe65a89763a59e4240f156cf3c2"
-        and migration.get("target_answer_diagnostic_identity") == evidence.file_sha256(Path(answer_sufficiency.__file__).resolve())
         and migration.get("calibration_result_rewritten") is False
         and migration.get("model_or_product_execution") is False,
         "Reader 可靠性控制器身份迁移无效",
@@ -448,10 +450,10 @@ def _validate_result(result: dict[str, Any], plan_identity: str) -> None:
     _require(result.get("raw_answers_persisted") is False, "Reader 可靠性结果持久化了原始答案")
 
 
-def _controller_identity() -> str:
+def _controller_identity(answer_diagnostic: str | None = None) -> str:
     return evidence.canonical_sha256({
         "run": inspect.getsource(run),
         "budget": inspect.getsource(_budget_proof),
         "result-validation": inspect.getsource(_validate_result),
-        "answer-diagnosis": evidence.file_sha256(Path(answer_sufficiency.__file__).resolve()),
+        "answer-diagnosis": answer_diagnostic or evidence.file_sha256(Path(answer_sufficiency.__file__).resolve()),
     })

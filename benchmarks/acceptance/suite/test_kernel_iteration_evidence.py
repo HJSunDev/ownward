@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import copy
 import shutil
 import subprocess
@@ -23,6 +24,17 @@ class KernelIterationEvidenceTests(unittest.TestCase):
         cls.suite_root = Path(__file__).resolve().parent
         cls.repository = cls.suite_root.parents[2]
         cls.contract = iteration.load_contract(cls.suite_root)
+
+    def test_documented_cli_starts_without_pythonpath(self):
+        environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+        with tempfile.TemporaryDirectory() as blank:
+            result = subprocess.run(
+                [sys.executable, str(self.suite_root / "kernel_iteration_run.py"), "--help"],
+                cwd=blank, env=environment, capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--iteration-manifest", result.stdout)
 
     def test_versioned_text_identity_accepts_historical_line_endings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
