@@ -56,7 +56,7 @@ def execute(
     workspace = Path(config["workspace"]).resolve()
     require(repository == suite_root.parents[2].resolve(), "执行配置指向另一仓库")
     if os.name == "nt":
-        require(bool(workspace.drive) and workspace.drive.lower() != Path.home().drive.lower(), "正式验收工作区不得位于系统盘")
+        require(bool(workspace.drive) and workspace.drive.casefold() != Path(os.environ.get("SystemRoot", r"C:\Windows")).drive.casefold(), "正式验收工作区不得位于系统盘")
     else:
         require(workspace.is_absolute(), "正式验收工作区必须使用绝对路径")
     if mode in {"qualification", "full"}:

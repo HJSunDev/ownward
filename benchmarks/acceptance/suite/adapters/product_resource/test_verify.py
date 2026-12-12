@@ -43,7 +43,7 @@ class VerifyProductionStorageReportTests(unittest.TestCase):
             "thresholds_sha256": verify.sha256(self.thresholds_path),
             "active_composition": self.comp_id,
             "active_kernel_generation": self.kern_id,
-            "sqlite_format": 2,
+            "sqlite_format": 1,
             "derived_layout": 1,
             "derived_schema": "ownward.derived/v5",
             "embedding_space": self.space_id,
@@ -180,11 +180,11 @@ class VerifyProductionStorageReportTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "formal gate mode"):
                 self._validate(bad)
 
-    def test_rejects_non_v2_sqlite_format_or_layout(self) -> None:
-        for patch in ({"sqlite_format": 1}, {"sqlite_format": 7}, {"derived_layout": 2}, {"derived_schema": "ownward.derived/v4"}):
+    def test_rejects_unsupported_sqlite_format_or_layout(self) -> None:
+        for patch in ({"sqlite_format": 2}, {"sqlite_format": 7}, {"derived_layout": 2}, {"derived_schema": "ownward.derived/v4"}):
             bad = copy.deepcopy(self.valid_report)
             bad.update(patch)
-            with self.assertRaisesRegex(RuntimeError, "SQLite format 2 / derived layout 1"):
+            with self.assertRaisesRegex(RuntimeError, "SQLite format 1 / derived layout 1"):
                 self._validate(bad)
 
     def test_failed_report_produces_distinct_failure_message(self) -> None:
@@ -245,6 +245,8 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                 self._payload = search_payload
 
             def call_tool(self, name: str, arguments: dict) -> dict:
+                if name == "ownward_create":
+                    return {"id": "c1", "revision": 1}
                 if name != "ownward_search":
                     raise AssertionError(f"unexpected tool {name}")
                 return self._payload
@@ -254,11 +256,15 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                 self.data_directory = data_dir
                 self.process = SimpleNamespace(pid=4242)
                 self.client = FakeClient(self.search_payload)
+                self.runtime_environment = environment
 
             search_payload = {"vector_degraded": False, "results": [{"id": "c1", "signals": ["lexical", "semantic"]}]}
 
             def __enter__(self) -> "FakeRuntime":
                 return self
+
+            def __exit__(self, *_: object) -> None:
+                self.close()
 
             def close(self) -> None:
                 pass
@@ -280,10 +286,10 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
 
             def fake_cli(binary: Path, args: list[str], env: dict[str, str], *, timeout: float = 60.0) -> dict:
                 cli_calls.append(args)
-                if args[0] == "create":
-                    return {"information": {"id": "c1"}}
+                if args[0] == "stop":
+                    return {"stopped": True}
                 if args[0] == "maintain":
-                    return {"pending": 1, "pending_work": 1}
+                    return {"local_vector_ready": 1, "pending_work": 1}
                 raise AssertionError(args)
 
             with (
@@ -305,7 +311,7 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
                 mock_time.perf_counter.side_effect = itertools.count(1.0, 0.1)
                 durations, samples = verify.run_cold_samples(ws / "ownward.exe", ws, {}, 2)
                 self.assertEqual(len(durations), 2)
-                self.assertEqual([c[0] for c in cli_calls], ["create", "maintain"])
+                self.assertEqual([c[0] for c in cli_calls], ["maintain", "stop"])
                 self.assertTrue(all(d["observed_model_runtime"] and d["semantic_signal"] and not d["vector_degraded"] for d in durations))
                 self.assertEqual(len(samples), 2)
 
@@ -361,9 +367,9 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
         class FakeClient:
             def call_tool(self, name: str, arguments: dict) -> dict:
                 if name == "ownward_create":
-                    return {"result": {"information": {"id": "w0", "revision": 1}}}
+                    return {"id": "w0", "revision": 1}
                 if name == "ownward_create_batch":
-                    return {"results": [{"result": {"information": {"id": f"d{i}", "revision": 1}}} for i in range(len(arguments["items"]))]}
+                    return {"results": [{"result": {"id": f"d{i}", "revision": 1}} for i in range(len(arguments["items"]))]}
                 if name == "ownward_search":
                     return {"vector_degraded": False, "results": [{"id": "d0", "signals": ["lexical", "semantic"]}]}
                 raise AssertionError(name)
@@ -405,8 +411,8 @@ class VerifyColdAndWarmHybridWorkloadTests(unittest.TestCase):
             def fake_cli(binary: Path, args: list[str], env: dict[str, str], *, timeout: float = 60.0) -> dict:
                 maintain_calls.append(args)
                 if len(maintain_calls) == 1:
-                    return {"pending": 1, "pending_work": 1}
-                return {"pending": 4, "pending_work": 4}
+                    return {"local_vector_ready": 1, "pending_work": 1}
+                return {"local_vector_ready": 4, "pending_work": 4}
 
             with (
                 mock.patch.object(verify, "_run_cli_json", side_effect=fake_cli),

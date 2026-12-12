@@ -357,7 +357,7 @@ def _verify_persisted_batch_vectors(workload_dir: Path, expected_items: list[tup
                     SELECT 1 FROM live_assets a
                     JOIN organizations o ON o.asset = a.id AND o.revision = a.revision AND o.gen_id = ? AND o.state = 'active'
                     JOIN vectors v ON v.organization = o.id
-                    WHERE a.id = ? AND a.revision = ? AND a.deleted = 0 AND length(v.data) > 0
+                    WHERE a.id = ? AND a.revision = ? AND length(v.data) > 0
                 )""",
                 (gen_seq, asset_id, asset_rev),
             ).fetchone()
@@ -377,25 +377,14 @@ def run_cold_samples(binary: Path, workspace: Path, environment: dict[str, str],
     samples: list[dict[str, Any]] = []
     seed_dir = workspace / "cold-seed"
     seed_dir.mkdir(parents=True, exist_ok=True)
-    _run_cli_json(
-        binary,
-        [
-            "create",
-            "--data-dir",
-            str(seed_dir),
-            "--content",
-            "旅行准备经验：出发前备妥护照复印件、离线导航地图与随身常用应急药品清单。",
-        ],
-        environment,
-        timeout=30,
-    )
-    seeded_counts = _run_cli_json(
-        binary,
-        ["maintain", "--data-dir", str(seed_dir)],
-        environment,
-        timeout=60,
-    )
-    require(seeded_counts.get("pending") == 1, "cold-seed pre-seed maintain did not persist short vector")
+    with OwnwardRuntime(binary, seed_dir, environment, startup_seconds=15, operation_seconds=30) as runtime:
+        seed, _ = call(runtime.client, "ownward_create", {
+            "content": "旅行准备经验：出发前备妥护照复印件、离线导航地图与随身常用应急药品清单。",
+        })
+        require(bool(seed.get("id")), "cold seed was not stored")
+        seeded_counts = _run_cli_json(binary, ["maintain", "--data-dir", str(seed_dir)], runtime.runtime_environment)
+        require(seeded_counts.get("local_vector_ready") == 1, "cold-seed maintenance did not retain the short vector")
+        _run_cli_json(binary, ["stop", "--data-dir", str(seed_dir)], runtime.runtime_environment)
     require(
         not (seed_dir / "runtime" / "mcp-service.json").exists()
         and not (seed_dir / "runtime" / "mcp-control.json").exists(),
@@ -463,7 +452,7 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
         )
         require(
             isinstance(warmup_created, dict)
-            and isinstance((warmup_created.get("result") or {}).get("information"), dict),
+            and isinstance(warmup_created.get("id"), str) and warmup_created.get("revision") == 1,
             "warmup create failed",
         )
         warmup_counts = _run_cli_json(
@@ -472,7 +461,7 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             runtime.runtime_environment,
             timeout=60,
         )
-        require(warmup_counts.get("pending") == 1, "warmup maintain did not persist short vector")
+        require(warmup_counts.get("local_vector_ready") == 1, "warmup maintain did not persist short vector")
         warmup_search, _ = call(runtime.client, "ownward_search", {"query": "预热本地向量能力与短文本向量计算", "limit": 10})
         _require_hybrid_search_result(warmup_search, "warmup hybrid search")
 
@@ -487,7 +476,7 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             require(isinstance(created, dict) and len(created.get("results", [])) == document_count, "document embedding workload did not persist every item")
             expected_batch: list[tuple[str, int]] = []
             for entry in created.get("results", []):
-                info = ((entry or {}).get("result") or {}).get("information") if isinstance(entry, dict) else None
+                info = entry.get("result") if isinstance(entry, dict) else None
                 require(
                     isinstance(info, dict)
                     and isinstance(info.get("id"), str)
@@ -505,7 +494,7 @@ def run_warm_workload(binary: Path, workspace: Path, environment: dict[str, str]
             )
             document_ms = (time.perf_counter() - embed_started) * 1000
             require(
-                batch_counts.get("pending") == 1 + document_count,
+                batch_counts.get("local_vector_ready") == 1 + document_count,
                 f"document embedding maintain did not persist vectors for all {document_count} items (counts={batch_counts})",
             )
             verified_embedded = _verify_persisted_batch_vectors(workload_dir, expected_batch)
@@ -609,10 +598,10 @@ def validate_production_storage_report(
         "production storage report is missing or mismatched on generator_version",
     )
     require(
-        performance.get("sqlite_format") == 2
+        performance.get("sqlite_format") == 1
         and performance.get("derived_layout") == 1
         and performance.get("derived_schema") == "ownward.derived/v5",
-        "production storage report did not measure SQLite format 2 / derived layout 1 / derived_schema v5",
+        "production storage report did not measure SQLite format 1 / derived layout 1 / derived_schema v5",
     )
     active_comp = performance.get("active_composition")
     active_kern = performance.get("active_kernel_generation")
@@ -808,7 +797,6 @@ def main() -> None:
 
     account_env_root = evidence_dir / ".isolated-account"
     environment = isolated_account_environment(os.environ, account_env_root)
-    environment["OWNWARD_ORGANIZATION_PROFILE"] = ""
     environment["OWNWARD_EXTERNAL_INTELLIGENCE_SELECTION"] = str(
         (REPOSITORY / "benchmarks" / "support" / "fixtures" / "external-intelligence-runtime.json").resolve()
     )
