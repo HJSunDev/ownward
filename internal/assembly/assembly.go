@@ -21,7 +21,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
-	"github.com/HJSunDev/ownward/internal/semantics"
 	compositionv1 "github.com/HJSunDev/ownward/manifests/compositions/v1"
 )
 
@@ -29,7 +28,6 @@ type ProductSemantics string
 
 const (
 	Basic         ProductSemantics = "basic"
-	Organized     ProductSemantics = "organized"
 	Collaborative ProductSemantics = "collaborative"
 )
 
@@ -46,8 +44,6 @@ type Request struct {
 	RestoreBackup       string
 	AllowDerivedRebuild bool
 	ProductSemantics    ProductSemantics
-	OrganizedProvider   contract.SemanticCapability
-	OrganizedVector     contract.VectorCapability
 	VectorBundleDir     string
 	WarmVector          bool
 }
@@ -203,8 +199,8 @@ func currentManifest() (composition.Manifest, error) {
 }
 
 func verifyComposition(manifest composition.Manifest, productSemantics ProductSemantics) (composition.Verification, error) {
-	if productSemantics != Basic && productSemantics != Organized && productSemantics != Collaborative {
-		return composition.Verification{}, fmt.Errorf("产品语义必须显式选择 basic、organized 或 collaborative，实际 %q", productSemantics)
+	if productSemantics != Basic && productSemantics != Collaborative {
+		return composition.Verification{}, fmt.Errorf("产品语义必须显式选择 basic 或 collaborative，实际 %q", productSemantics)
 	}
 	verification, err := composition.VerifySealed(manifest)
 	if err != nil {
@@ -233,15 +229,11 @@ func validateRequest(request Request, resource resources) (Request, error) {
 	}
 	switch request.ProductSemantics {
 	case Basic:
-		if request.OrganizedProvider != nil || request.OrganizedVector != nil || strings.TrimSpace(request.VectorBundleDir) != "" {
+		if strings.TrimSpace(request.VectorBundleDir) != "" {
 			return Request{}, errors.New("basic 语义不得声明组织或向量能力")
 		}
-	case Organized:
-		if request.OrganizedProvider == nil || request.OrganizedVector == nil || strings.TrimSpace(request.VectorBundleDir) != "" {
-			return Request{}, errors.New("organized 语义必须显式声明语义与向量能力")
-		}
 	case Collaborative:
-		if resource.openVector == nil || request.OrganizedProvider != nil || request.OrganizedVector != nil {
+		if resource.openVector == nil {
 			return Request{}, errors.New("collaborative 语义不得声明内置语义 Provider")
 		}
 		request.VectorBundleDir, err = requireAbsolute("向量能力目录", request.VectorBundleDir)
@@ -249,40 +241,9 @@ func validateRequest(request Request, resource resources) (Request, error) {
 			return Request{}, err
 		}
 	default:
-		return Request{}, fmt.Errorf("产品语义必须显式选择 basic、organized 或 collaborative，实际 %q", request.ProductSemantics)
+		return Request{}, fmt.Errorf("产品语义必须显式选择 basic 或 collaborative，实际 %q", request.ProductSemantics)
 	}
 	return request, nil
-}
-
-func validateDeclaredCapabilities(manifest composition.Manifest, request Request) error {
-	if request.ProductSemantics != Organized {
-		return nil
-	}
-	semantic, exists := component(manifest, "semantic")
-	if !exists {
-		return errors.New("组合缺少语义能力声明")
-	}
-	expectedSemantic := semanticsCapabilityFromConfig(semantic.Config)
-	if request.OrganizedProvider == nil || request.OrganizedProvider.Identity() != expectedSemantic || strings.TrimSpace(expectedSemantic.ID) == "" || strings.TrimSpace(expectedSemantic.Version) == "" {
-		return errors.New("语义能力身份与组合声明不一致")
-	}
-	vector, exists := component(manifest, "vector")
-	if !exists || request.OrganizedVector == nil {
-		return errors.New("组合缺少向量能力声明")
-	}
-	space := request.OrganizedVector.Space()
-	if configString(vector.Config, "capability") != request.OrganizedVector.Name() ||
-		configString(vector.Config, "space") != space.ID || configInt(vector.Config, "dimensions") != space.Dimensions {
-		return errors.New("向量能力身份或空间与组合声明不一致")
-	}
-	return nil
-}
-
-func semanticsCapabilityFromConfig(config map[string]any) semantics.Capability {
-	return semantics.Capability{
-		ID: configString(config, "provider"), Version: configString(config, "provider_version"),
-		Execution: configString(config, "provider_execution"),
-	}
 }
 
 func authorityInitial(manifest composition.Manifest) (contract.ControlState, error) {

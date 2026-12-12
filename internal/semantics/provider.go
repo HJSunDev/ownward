@@ -1,18 +1,12 @@
 package semantics
 
 import (
-	"context"
-	"hash/fnv"
 	"math"
-	"sort"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/HJSunDev/ownward/internal/domain"
 )
-
-const DefaultEmbeddingDimensions = 384
 
 var allowedRelationTypes = [...]string{
 	"same_as",
@@ -87,136 +81,15 @@ type Analysis struct {
 }
 
 type Candidate struct {
-	Organization *Organization    `json:"organization,omitempty"`
-	ID           string           `json:"id"`
-	Revision     uint64           `json:"revision"`
-	Content      string           `json:"content"`
-	Contexts     []domain.Context `json:"explicit_contexts,omitempty"`
-	Similarity   float64          `json:"semantic_similarity,omitempty"`
-}
-
-type Provider interface {
-	Analyze(context.Context, domain.Information, []Candidate) (Analysis, error)
-	Embed(context.Context, []string) ([][]float32, error)
-	Name() string
-}
-
-type Heuristic struct{}
-
-func (Heuristic) Name() string {
-	return "builtin-heuristic-v1"
-}
-
-func (Heuristic) Analyze(_ context.Context, value domain.Information, _ []Candidate) (Analysis, error) {
-	tokens := significantTokens(value.Content)
-	if len(tokens) > 12 {
-		tokens = tokens[:12]
-	}
-	cues := make([]Cue, 0, len(tokens)+len(value.Contexts))
-	for _, token := range tokens {
-		cues = append(cues, Cue{Text: token, Kind: "term"})
-	}
-	for _, item := range value.Contexts {
-		cues = append(cues, Cue{Text: item.Key + ":" + item.Value, Kind: "context"})
-	}
-	relations := make([]Relation, 0, len(value.Relations))
-	for _, relation := range value.Relations {
-		relations = append(relations, Relation{Type: relation.Type, TargetID: relation.TargetID, Confidence: 1})
-	}
-	return Analysis{
-		Summary:   truncate(value.Content, 240),
-		Cues:      cues,
-		Topics:    append([]string(nil), tokens...),
-		Relations: relations,
-	}, nil
-}
-
-func (Heuristic) Embed(_ context.Context, values []string) ([][]float32, error) {
-	result := make([][]float32, len(values))
-	for index, value := range values {
-		vector := make([]float32, DefaultEmbeddingDimensions)
-		tokens := significantTokens(value)
-		for _, token := range tokens {
-			hasher := fnv.New64a()
-			_, _ = hasher.Write([]byte(token))
-			hash := hasher.Sum64()
-			position := int(hash % DefaultEmbeddingDimensions)
-			sign := float32(1)
-			if hash&(1<<63) != 0 {
-				sign = -1
-			}
-			vector[position] += sign
-		}
-		normalize(vector)
-		result[index] = vector
-	}
-	return result, nil
-}
-
-func significantTokens(value string) []string {
-	counts := make(map[string]int)
-	var latin []rune
-	var han []rune
-	flushLatin := func() {
-		if len(latin) >= 2 {
-			counts[string(latin)]++
-		}
-		latin = latin[:0]
-	}
-	flushHan := func() {
-		for index := 0; index+1 < len(han); index++ {
-			counts[string(han[index:index+2])]++
-		}
-		han = han[:0]
-	}
-	for _, current := range strings.ToLower(value) {
-		switch {
-		case unicode.Is(unicode.Han, current):
-			flushLatin()
-			han = append(han, current)
-		case unicode.IsLetter(current) || unicode.IsDigit(current):
-			flushHan()
-			latin = append(latin, current)
-		default:
-			flushLatin()
-			flushHan()
-		}
-	}
-	flushLatin()
-	flushHan()
-	type pair struct {
-		value string
-		count int
-	}
-	pairs := make([]pair, 0, len(counts))
-	for value, count := range counts {
-		pairs = append(pairs, pair{value: value, count: count})
-	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].count == pairs[j].count {
-			return pairs[i].value < pairs[j].value
-		}
-		return pairs[i].count > pairs[j].count
-	})
-	result := make([]string, 0, len(pairs))
-	for _, item := range pairs {
-		result = append(result, item.value)
-	}
-	return result
-}
-
-func normalize(vector []float32) {
-	length := float64(0)
-	for _, value := range vector {
-		length += float64(value * value)
-	}
-	if length == 0 {
-		return
-	}
-	divisor := float32(math.Sqrt(length))
-	for index := range vector {
-		vector[index] /= divisor
-	}
+	SourceEpoch          uint64           `json:"source_epoch,omitempty"`
+	OrganizationSnapshot string           `json:"organization_snapshot,omitempty"`
+	InventoryOmitted     bool             `json:"inventory_omitted,omitempty"`
+	Organization         *Organization    `json:"organization,omitempty"`
+	ID                   string           `json:"id"`
+	Revision             uint64           `json:"revision"`
+	Content              string           `json:"content,omitempty"`
+	Contexts             []domain.Context `json:"explicit_contexts,omitempty"`
+	Similarity           float64          `json:"semantic_similarity,omitempty"`
 }
 
 func truncate(value string, length int) string {
@@ -296,14 +169,14 @@ func normalizeStrings(values []string, limit, length int) []string {
 func normalizeInferredContexts(explicit []domain.Context, inferred []InferredContext, limit int) []InferredContext {
 	explicitByKey := make(map[string]map[string]struct{}, len(explicit))
 	for _, value := range explicit {
-		key := strings.ToLower(strings.TrimSpace(value.Key))
+		key := domain.FoldContext(strings.TrimSpace(value.Key))
 		if explicitByKey[key] == nil {
 			explicitByKey[key] = make(map[string]struct{})
 		}
-		explicitByKey[key][strings.ToLower(strings.TrimSpace(value.Value))] = struct{}{}
+		explicitByKey[key][domain.FoldContext(strings.TrimSpace(value.Value))] = struct{}{}
 	}
 	result := make([]InferredContext, 0, minInt(len(inferred), limit))
-	seen := make(map[string]struct{}, len(inferred))
+	seen := make(map[domain.Context]struct{}, len(inferred))
 	for _, value := range inferred {
 		value.Key = truncate(strings.TrimSpace(value.Key), 128)
 		value.Value = truncate(strings.TrimSpace(value.Value), 256)
@@ -312,14 +185,14 @@ func normalizeInferredContexts(explicit []domain.Context, inferred []InferredCon
 			math.IsNaN(value.Confidence) || math.IsInf(value.Confidence, 0) {
 			continue
 		}
-		key := strings.ToLower(value.Key)
-		item := strings.ToLower(value.Value)
+		key := domain.FoldContext(value.Key)
+		item := domain.FoldContext(value.Value)
 		if allowed, constrained := explicitByKey[key]; constrained {
 			if _, matches := allowed[item]; !matches {
 				continue
 			}
 		}
-		identity := key + "\x00" + item
+		identity := domain.Context{Key: key, Value: item}
 		if _, exists := seen[identity]; exists {
 			continue
 		}

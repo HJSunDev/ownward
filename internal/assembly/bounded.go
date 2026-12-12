@@ -35,9 +35,6 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 	if e != nil {
 		return nil, e
 	}
-	if e = validateDeclaredCapabilities(manifest, request); e != nil {
-		return nil, e
-	}
 	targetContract, e := BuildDataContract(manifest, request.ProductSemantics)
 	if e != nil {
 		return nil, e
@@ -126,8 +123,6 @@ func openBoundedWith(request Request, manifest composition.Manifest, resource re
 			if vector == nil {
 				return nil, errors.New("缺少已声明的向量能力")
 			}
-		} else if request.OrganizedVector != nil {
-			vector = request.OrganizedVector
 		}
 		if vector != nil {
 			space = vector.Space().ID

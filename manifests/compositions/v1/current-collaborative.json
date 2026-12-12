@@ -219,14 +219,14 @@
       "dependencies": [
         {
           "role": "kernel",
-          "identity": "a399a446a1b676a4e132f1f041e9cfc5dcd282011a2a940b44bdf35b3ffd5cf8"
+          "identity": "1082200f58856ec0968bbc94ca0d83a1407fe5fd1c7d156da251d5a4fc307bb8"
         },
         {
           "role": "product-rules",
           "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
         }
       ],
-      "identity": "f3ac8b1f0f7cd755785d7696857b2654b84995c51259131c0eaa988b86a1de56"
+      "identity": "216fc38e8f4b4bfd9800442a138fc0ed647553b116dbac9e53f009ea07c62b7e"
     },
     {
       "role": "assembly",
@@ -256,7 +256,7 @@
         {
           "name": "explicit-assembly",
           "path": "internal/assembly/assembly.go",
-          "sha256": "667e59d272a19939001f10b49c2291ad39c7f20af8e77f849a6e4d92868fccb8"
+          "sha256": "7aaab1bfdad539b14c7586474dc12fb08001447a315e76d3a549da63f676c92c"
         },
         {
           "name": "go-mod",
@@ -271,7 +271,7 @@
         {
           "name": "internal-assembly-bounded-go",
           "path": "internal/assembly/bounded.go",
-          "sha256": "3ec88c570638748b59978305753a71c9535f08893ebc3a90620177fdcf3e1e88"
+          "sha256": "8667de73ca68a08011ec30895d8c203fa749ba5d1bf5e62802d25cdef1eab1ad"
         },
         {
           "name": "internal-assembly-compat-go",
@@ -314,7 +314,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "f3ac8b1f0f7cd755785d7696857b2654b84995c51259131c0eaa988b86a1de56"
+          "identity": "216fc38e8f4b4bfd9800442a138fc0ed647553b116dbac9e53f009ea07c62b7e"
         },
         {
           "role": "authority-substrate",
@@ -322,7 +322,7 @@
         },
         {
           "role": "kernel",
-          "identity": "a399a446a1b676a4e132f1f041e9cfc5dcd282011a2a940b44bdf35b3ffd5cf8"
+          "identity": "1082200f58856ec0968bbc94ca0d83a1407fe5fd1c7d156da251d5a4fc307bb8"
         },
         {
           "role": "product-rules",
@@ -330,14 +330,14 @@
         },
         {
           "role": "semantic",
-          "identity": "7ca54408667a30a55413e731085d11818368a7f9920b4717c6eba1a7637dcea7"
+          "identity": "a71410d7ef57d1bef65a78c07a8f7f65e169dacca96532932e922adc534efd92"
         },
         {
           "role": "vector",
           "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
         }
       ],
-      "identity": "dd4d1d98538f108b78091bc054ec03a77618125eb54dc04c7895733764c54fcf"
+      "identity": "c21916b3e3e172645485726964b064c4e10e041f9242799fe8d04fcd3978ce6b"
     },
     {
       "role": "authority-substrate",
@@ -1010,14 +1010,14 @@
         },
         {
           "role": "semantic",
-          "identity": "7ca54408667a30a55413e731085d11818368a7f9920b4717c6eba1a7637dcea7"
+          "identity": "a71410d7ef57d1bef65a78c07a8f7f65e169dacca96532932e922adc534efd92"
         },
         {
           "role": "vector",
           "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
         }
       ],
-      "identity": "a399a446a1b676a4e132f1f041e9cfc5dcd282011a2a940b44bdf35b3ffd5cf8"
+      "identity": "1082200f58856ec0968bbc94ca0d83a1407fe5fd1c7d156da251d5a4fc307bb8"
     },
     {
       "role": "product-rules",
@@ -1084,12 +1084,12 @@
         {
           "name": "semantic-analysis",
           "path": "internal/semantics/provider.go",
-          "sha256": "a22ddf278cbddda3b6e3cdb86a7ad9932376eb3e8d015937e5aa6b4f58910029"
+          "sha256": "97e14e650386699644b0192511f5a81f3173277b85a8217c8309162d0ae06517"
         },
         {
           "name": "semantic-work",
           "path": "internal/semantics/work.go",
-          "sha256": "53da61bebf9d971ff1799b02cc5e63e6e47a9030d4796b3229395b537fbd3bf8"
+          "sha256": "9baff0e86b27fe6b2bd3dc3a65d4cbc0951c6f796ad249775eae579079f035e7"
         }
       ],
       "config": {
@@ -1098,7 +1098,7 @@
         "writes_authority": false
       },
       "dependencies": [],
-      "identity": "7ca54408667a30a55413e731085d11818368a7f9920b4717c6eba1a7637dcea7"
+      "identity": "a71410d7ef57d1bef65a78c07a8f7f65e169dacca96532932e922adc534efd92"
     },
     {
       "role": "vector",
@@ -1296,7 +1296,7 @@
       "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
     }
   ],
-  "identity": "f158dc9103d95a81df356162190112266a651d21dcd4e7637966560fa799f962",
+  "identity": "954400f9a3a0941c19612aaa354e0f68f93f2fc7aac9693378aaad63d22276fe",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8"
   }

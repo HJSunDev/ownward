@@ -52,43 +52,14 @@ func TestSemanticSubmissionBindingRejectsEveryUntrustedIdentity(t *testing.T) {
 	}
 }
 
-type testSemanticCapability struct{ provider semantics.Provider }
-
-func (value testSemanticCapability) Identity() semantics.Capability {
-	return semantics.Capability{ID: value.provider.Name(), Version: "test-provider-v1", Execution: "in-process"}
-}
-
-func (value testSemanticCapability) Analyze(ctx context.Context, work semantics.Work) (semantics.Submission, error) {
-	analysis, err := value.provider.Analyze(ctx, work.Asset, work.Candidates)
-	if err != nil {
-		return semantics.Submission{}, err
-	}
-	return semantics.Submission{
-		Schema: semantics.SubmissionSchema, WorkID: work.ID, AssetID: work.Asset.ID,
-		Revision: work.Asset.Revision, Capability: value.Identity(), Status: semantics.SubmissionComplete,
-		Analysis: analysis,
-	}, nil
-}
-
-func TestLegacySemanticAdapterRemainsBindingEquivalent(t *testing.T) {
-	semantic := testSemanticCapability{provider: semantics.Heuristic{}}
-	asset := domain.Information{
-		ID: "asset-current", Revision: 1,
-		Relations: []domain.ExplicitRelation{{Type: "supports", TargetID: "candidate-current"}},
-	}
-	work := semantics.Work{
-		ID: "work-current", Asset: asset,
-		Candidates: []semantics.Candidate{{ID: "candidate-current", Revision: 2, Content: "candidate"}},
-	}
-	submission, err := semantic.Analyze(context.Background(), work)
-	if err != nil {
+func TestSemanticSubmissionBindingUsesPublishedCapability(t *testing.T) {
+	work := semantics.Work{ID: "work-current", Asset: domain.Information{ID: "asset-current", Revision: 1}, Candidates: []semantics.Candidate{{ID: "candidate-current", Revision: 2}}}
+	identity := semantics.Capability{ID: "local-test", Version: "1"}
+	submission := semantics.Submission{Schema: semantics.SubmissionSchema, WorkID: work.ID, AssetID: work.Asset.ID, Revision: work.Asset.Revision, Capability: identity, Status: semantics.SubmissionComplete, Analysis: semantics.Analysis{Summary: "test evidence"}}
+	if err := validateSemanticSubmissionBinding(work, identity, submission); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateSemanticSubmissionBinding(work, semantic.Identity(), submission); err != nil {
-		t.Fatalf("legal legacy submission changed semantics: %v", err)
-	}
 }
-
 func openAuthenticatedStreaming(t *testing.T) (context.Context, *StreamingAssets, *boundedstore.Store) {
 	t.Helper()
 	ctx := context.Background()

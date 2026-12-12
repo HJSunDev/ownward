@@ -20,7 +20,6 @@ import (
 	"github.com/HJSunDev/ownward/internal/core"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/embedding"
-	"github.com/HJSunDev/ownward/internal/semantics"
 )
 
 func TestInvalidCompositionFailsBeforeEveryRuntimeSideEffect(t *testing.T) {
@@ -204,22 +203,6 @@ func TestExplicitAssemblyExercisesBoundedModesAndVectorDegradation(t *testing.T)
 	}
 }
 
-func TestOrganizedCapabilityMismatchFailsBeforeProductResources(t *testing.T) {
-	manifest := testManifest(t, Organized)
-	semantic, vector := adaptProvider(failingProvider{})
-	dataDir := filepath.Join(t.TempDir(), "product")
-	_, err := openBoundedWith(Request{
-		DataDir: dataDir, ProductSemantics: Organized,
-		OrganizedProvider: semantic, OrganizedVector: vector,
-	}, manifest, resources{})
-	if err == nil || !strings.Contains(err.Error(), "语义能力身份") {
-		t.Fatalf("mismatched semantic capability was accepted: %v", err)
-	}
-	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
-		t.Fatalf("capability mismatch created product state: %v", err)
-	}
-}
-
 func TestAssemblyBackupRestoresSQLiteAndRejectsUnsupportedArchives(t *testing.T) {
 	manifest := testManifest(t, Basic)
 	source := filepath.Join(t.TempDir(), "source")
@@ -327,17 +310,11 @@ func TestExplicitModeRejectsNilAndManifestMismatchBeforeOpen(t *testing.T) {
 	base := Request{DataDir: filepath.Join(t.TempDir(), "data")}
 	for _, request := range []Request{
 		base,
-		func() Request { value := base; value.ProductSemantics = Organized; return value }(),
+		func() Request { value := base; value.ProductSemantics = ProductSemantics("organized"); return value }(),
 		func() Request {
 			value := base
 			value.ProductSemantics = Basic
 			value.VectorBundleDir = filepath.Join(t.TempDir(), "vector")
-			return value
-		}(),
-		func() Request {
-			value := base
-			value.ProductSemantics = Organized
-			value.OrganizedProvider, _ = adaptProvider(semantics.Heuristic{})
 			return value
 		}(),
 	} {
@@ -352,71 +329,10 @@ func TestExplicitModeRejectsNilAndManifestMismatchBeforeOpen(t *testing.T) {
 	}
 }
 
-type failingProvider struct{}
-
-func (failingProvider) Name() string { return "failing-provider" }
-func (failingProvider) Analyze(context.Context, domain.Information, []semantics.Candidate) (semantics.Analysis, error) {
-	return semantics.Analysis{}, errors.New("semantic unavailable")
-}
-func (failingProvider) Embed(context.Context, []string) ([][]float32, error) {
-	return nil, errors.New("semantic unavailable")
-}
-
-func adaptProvider(provider semantics.Provider) (contract.SemanticCapability, contract.VectorCapability) {
-	if provider == nil {
-		provider = semantics.Heuristic{}
-	}
-	return testSemanticCapability{provider: provider}, testVectorCapability{provider: provider}
-}
-
-type testSemanticCapability struct{ provider semantics.Provider }
-
-func (value testSemanticCapability) Identity() semantics.Capability {
-	return semantics.Capability{ID: value.provider.Name(), Version: "test-provider-v1", Execution: "in-process"}
-}
-
-func (value testSemanticCapability) Analyze(ctx context.Context, work semantics.Work) (semantics.Submission, error) {
-	analysis, err := value.provider.Analyze(ctx, work.Asset, work.Candidates)
-	if err != nil {
-		return semantics.Submission{}, err
-	}
-	return semantics.Submission{
-		Schema: semantics.SubmissionSchema, WorkID: work.ID, AssetID: work.Asset.ID,
-		Revision: work.Asset.Revision, Capability: value.Identity(), Status: semantics.SubmissionComplete,
-		Analysis: analysis,
-	}, nil
-}
-
-type testVectorCapability struct{ provider semantics.Provider }
-
-func (value testVectorCapability) Name() string { return value.provider.Name() }
-func (value testVectorCapability) Space() embedding.Space {
-	return embedding.Space{ID: "test:" + strings.TrimSpace(value.provider.Name()), Dimensions: semantics.DefaultEmbeddingDimensions}
-}
-func (value testVectorCapability) EmbedDocuments(ctx context.Context, inputs []string) ([][]float32, error) {
-	return value.provider.Embed(ctx, inputs)
-}
-func (value testVectorCapability) EmbedQuery(ctx context.Context, input string) ([]float32, error) {
-	values, err := value.provider.Embed(ctx, []string{input})
-	if err != nil {
-		return nil, err
-	}
-	if len(values) != 1 {
-		return nil, errors.New("test vector capability returned an invalid count")
-	}
-	return values[0], nil
-}
-func (testVectorCapability) Close() error { return nil }
-
 func testManifest(t *testing.T, mode ProductSemantics) composition.Manifest {
-	if mode == Organized {
-		semantic, vector := adaptProvider(semantics.Heuristic{})
-		return testManifestWithCapabilities(t, mode, semantic, vector)
-	}
 	return testManifestWithCapabilities(t, mode, nil, nil)
 }
-
-func testManifestWithCapabilities(t *testing.T, mode ProductSemantics, semantic contract.SemanticCapability, vector contract.VectorCapability) composition.Manifest {
+func testManifestWithCapabilities(t *testing.T, mode ProductSemantics, _ contract.SemanticCapability, vector contract.VectorCapability) composition.Manifest {
 	t.Helper()
 	repository := t.TempDir()
 	for _, definition := range contract.Definitions() {
@@ -438,23 +354,13 @@ func testManifestWithCapabilities(t *testing.T, mode ProductSemantics, semantic 
 			config["derived_schema"] = boundedstore.CurrentDerivedSchema
 			config["derived_layout"] = boundedstore.CurrentDerivedLayout
 		}
-		if role == "semantic" && semantic != nil {
-			identity := semantic.Identity()
-			config["provider"] = identity.ID
-			config["provider_version"] = identity.Version
-			config["provider_execution"] = identity.Execution
-		}
+
 		if role == "vector" {
-			if vector != nil {
-				space := vector.Space()
-				config["capability"] = vector.Name()
-				config["space"] = space.ID
-				config["dimensions"] = space.Dimensions
-				if mode == Collaborative {
-					config["bundle_schema"] = embedding.ManifestSchema
+			if mode == Collaborative {
+				var h contract.VectorCapability = embedding.HashForTesting{Dimensions: 512}
+				if vector != nil {
+					h = vector
 				}
-			} else if mode == Collaborative {
-				h := embedding.HashForTesting{Dimensions: 512}
 				space := h.Space()
 				config["bundle_schema"] = embedding.ManifestSchema
 				config["capability"] = h.Name()

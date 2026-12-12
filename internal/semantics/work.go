@@ -322,7 +322,7 @@ func normalizeSubmission(workID string, asset domain.Information, candidatesList
 	for index := range value.Analysis.Relations {
 		relation := &value.Analysis.Relations[index]
 		candidate, exists := candidates[relation.TargetID]
-		if !exists || !validRelationType(relation.Type) || !validRelationDirection(relation.Direction) ||
+		if !exists || !IsAllowedRelationType(relation.Type) || !IsAllowedRelationDirection(relation.Direction) ||
 			relation.Confidence < 0.75 || relation.Confidence > 1 || math.IsNaN(relation.Confidence) || math.IsInf(relation.Confidence, 0) || strings.TrimSpace(relation.Evidence) == "" {
 			return Submission{}, errors.New("语义关系未被当前工作和证据支持")
 		}
