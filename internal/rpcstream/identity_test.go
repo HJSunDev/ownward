@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -147,7 +147,8 @@ func TestIOEscapedRPCIdentity(t *testing.T) {
 	raw, _ := json.Marshal(result)
 	sent := make(chan error, 1)
 	go func() { sent <- conn.Write(ctx, &jsonrpc.Response{ID: req.ID, Result: raw}) }()
-	line, err := bufio.NewReader(receive).ReadBytes('\n')
+	reader := bufio.NewReader(receive)
+	line, err := reader.ReadBytes('\n')
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +157,30 @@ func TestIOEscapedRPCIdentity(t *testing.T) {
 	}
 	if !bytes.Contains(line, []byte("retained")) || bytes.Contains(line, []byte(outputField)) || bytes.Contains(line, []byte(call.token)) {
 		t.Fatalf("result not restored: %s", line)
+	}
+	// SDK 原样错误帧后紧接普通响应。严格逐行客户端不能多读到空帧。
+	for _, request := range []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ownward_read","arguments":{"id":"gone"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"ping"}`,
+	} {
+		go fmt.Fprintln(send, request)
+		message, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := message.(*jsonrpc.Request)
+		result := json.RawMessage(`{}`)
+		if req.Method == "tools/call" {
+			result = json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"unavailable"}]}`)
+		}
+		go func() { sent <- conn.Write(ctx, &jsonrpc.Response{ID: req.ID, Result: result}) }()
+		line, err = reader.ReadBytes('\n')
+		if err != nil || !json.Valid(line) || !bytes.Contains(line, result) {
+			t.Fatalf("invalid next frame %q: %v", line, err)
+		}
+		if err = <-sent; err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

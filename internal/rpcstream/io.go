@@ -91,7 +91,7 @@ func (t *IO) Connect(ctx context.Context) (mcp.Connection, error) {
 				t.Scope.mu.Unlock()
 			}
 			if call != nil {
-				err = call.Expand(ctx, t.Writer, line)
+				err = call.Expand(ctx, t.Writer, line[:len(line)-1])
 				call.Close()
 			} else {
 				_, err = t.Writer.Write(line)

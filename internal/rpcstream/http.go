@@ -25,17 +25,19 @@ func WithScope(ctx context.Context, s *Scope) context.Context {
 func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, diskBytes int64) *HTTPBridge {
 	bridge := &HTTPBridge{active: map[string]context.Context{}}
 	disk := resourcebudget.NewDisk(diskBytes)
-	admission := make(chan struct{}, 4)
+	queue := callQueue{backlog: 64}
 	bridge.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			next.ServeHTTP(w, r)
 			return
 		}
-		select {
-		case admission <- struct{}{}:
-			defer func() { <-admission }()
-		default:
+		ticket := queue.enter()
+		if ticket == nil {
 			http.Error(w, "在途请求已满", 503)
+			return
+		}
+		defer queue.leave(ticket)
+		if ticket.wait(r.Context()) != nil {
 			return
 		}
 		s := New(dir, budget, diskBytes)
@@ -187,3 +189,69 @@ func (r *response) Write(p []byte) (int, error) {
 	return n, err
 }
 func (r *response) Flush() {}
+
+const httpCallSlots = 4
+
+type callTicket struct {
+	ready   chan struct{}
+	running bool
+	queued  bool // immutable: this ticket arrived without an execution slot
+}
+
+func (t *callTicket) wait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil || t == nil {
+		return err
+	}
+	select {
+	case <-t.ready:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type callQueue struct {
+	mu              sync.Mutex
+	active, backlog int
+	wait            []*callTicket
+}
+
+func (q *callQueue) enter() *callTicket {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.wait) >= q.backlog && q.active == httpCallSlots {
+		return nil
+	}
+	t := &callTicket{ready: make(chan struct{})}
+	if q.active < httpCallSlots {
+		q.active++
+		t.running = true
+		close(t.ready)
+	} else {
+		t.queued = true
+		q.wait = append(q.wait, t)
+	}
+	return t
+}
+func (q *callQueue) leave(t *callTicket) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !t.running {
+		for i, v := range q.wait {
+			if v == t {
+				q.wait = append(q.wait[:i], q.wait[i+1:]...)
+				break
+			}
+		}
+		return
+	}
+	if len(q.wait) == 0 {
+		q.active--
+		return
+	}
+	next := q.wait[0]
+	q.wait[0] = nil
+	q.wait = q.wait[1:]
+	next.running = true
+	close(next.ready)
+}
