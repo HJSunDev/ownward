@@ -15,6 +15,20 @@ HERE = Path(__file__).resolve().parent
 
 
 class AnswerSufficiencyTests(unittest.TestCase):
+    def test_native_replay_uses_the_frozen_batch_read_including_its_correction(self):
+        row = {"id": "e1", "source_id": "a", "source_revision": 3, "text": "Use the new room",
+               "basis": "b1-fixture", "clarifications": [{"source_id": "b", "covered": False}]}
+        trace = {"evidence_read_ids": ["e1"], "selection_steps": [
+            {"success": True, "tool": "ownward_evidence_read", "result": {"items": [row]}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "retrieval.json").write_text(json.dumps({"retrieval": trace}), encoding="utf-8")
+            module = SimpleNamespace(_answer_prompt=lambda case, captured: json.dumps(captured))
+            prompt = answer_sufficiency._frozen_product_context_prompt(module, {}, root)
+            captured = json.loads(prompt)
+            self.assertEqual("a", captured[0]["id"])
+            self.assertEqual(row, json.loads(captured[0]["content"]))
+
     def test_frozen_product_context_replays_exact_authority_reads_in_trace_order(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             question_root = Path(directory)

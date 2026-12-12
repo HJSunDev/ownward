@@ -49,7 +49,6 @@ def build_preparation_dependencies(
     dataset_hash: str,
     ownward_binary: Path,
     embedding: Path,
-    contract_path: Path,
     protocol: dict,
     ext_config: runtime_config.RuntimeConfiguration,
     external_slots: int,
@@ -61,8 +60,7 @@ def build_preparation_dependencies(
         "binary_sha256": product.sha256(ownward_binary),
         "embedding_files": hash_tree(embedding),
         "memory": protocol["memory"],
-        "representation": product.load_json(contract_path),
-        "organization_contract": product.semantic_representation.organization_contract(),
+        "input_representation": product.NATIVE_WORK,
         "source_import": hashlib.sha256(inspect.getsource(source_only).encode()).hexdigest(),
         "preparation_implementation": product.semantic_implementation_identity(),
         "transport_driver": product.sha256(ext_config.binary),
@@ -225,15 +223,12 @@ def main():
     local_workers = host_budget.local_workers
     planned_slots = host_budget.external_max_active
     worker_processes = 1 if in_process_driver else planned_slots
-    contract_path = repo / "manifests/kernel-candidates/v2/source-ownership/semantic-representation.json"
-    contract = product.semantic_representation.load_contract(contract_path)
     embedding = Path(settings["candidate"]["embedding_bundle_dir"])
     # The preparation identity excludes the sample, task question, Reader and Judge.
     dependencies = build_preparation_dependencies(
         dataset_hash=dataset_hash,
         ownward_binary=args.binary,
         embedding=embedding,
-        contract_path=contract_path,
         protocol=protocol,
         ext_config=ext_config,
         external_slots=planned_slots,
@@ -298,7 +293,7 @@ def main():
                 begin = time.monotonic()
                 try:
                     value = product.process_question(q, state, dependency_id, args.binary, embedding,
-                        protocol, environment / "unused-evaluator", lambda: product.ExternalIntelligenceCapability(transport, contract),
+                        protocol, environment / "unused-evaluator", lambda: product.ExternalIntelligenceCapability(transport),
                         scheduler, prepare_only=True, runtime_workers=min(local_workers, max(1, len(pending))),
                         per_runtime_gomaxprocs=host_budget.per_runtime_gomaxprocs)
                     root = state / "questions" / qid

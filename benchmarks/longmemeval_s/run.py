@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable
 import zipfile
 
@@ -44,9 +45,6 @@ from external_intelligence import (  # noqa: E402
     usable_cpu_budget,
     validate_structured_output,
 )
-import semantic_representation  # noqa: E402
-import organization_repair  # noqa: E402
-import information_use_flow  # noqa: E402
 from external_intelligence_runtime import (  # noqa: E402
     CURRENT_DRIVER,
     clean_stale_runtime_roots,
@@ -65,7 +63,10 @@ OFFICIAL_DATA_REVISION = "98d7416c24c778c2fee6e6f3006e7a073259d48f"
 OFFICIAL_DATA_SHA256 = "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442"
 OFFICIAL_QUESTION_COUNT = 500
 PRODUCTION_PROFILE = "Ownward LongMemEval-S Production Profile"
-SEMANTIC_TRANSPORT_VERSION = "ownward.longmemeval-s-semantic-transport/v2"
+SEMANTIC_TRANSPORT_VERSION = "ownward.longmemeval-s-semantic-transport/v3"
+NATIVE_WORK = "ownward.semantic-work/v1"
+ANSWER_SCHEMA = {"type": "object", "required": ["answer"], "additionalProperties": False,
+                 "properties": {"answer": {"type": "string", "minLength": 1}}}
 RETRIEVAL_STAGE_VERSION = "ownward.longmemeval-s-retrieval/v6"
 READER_STAGE_VERSION = "ownward.longmemeval-s-reader/v2"
 JUDGE_STAGE_VERSION = "ownward.longmemeval-s-judge/v1"
@@ -145,7 +146,7 @@ def validate_protocol(value: dict[str, Any], *, formal: bool | None = None) -> N
         and memory.get("capability_source") == "codex"
         and 1 <= memory["create_batch_size"] <= 20
         and memory["semantic_batch_size"] == 20
-        and memory.get("semantic_input_representation") == "ownward.semantic-deduplicated-body-table/v1"
+        and memory.get("semantic_input_representation") == NATIVE_WORK
         and memory.get("semantic_context_window_tokens") == 1050000
         and memory.get("semantic_analysis_input_token_upper_bound") == 850000
         and memory.get("semantic_analysis_output_token_upper_bound") == 120000
@@ -348,6 +349,74 @@ def _add_usage(total: dict[str, float | int], value: dict[str, Any]) -> None:
 ExternalIntelligenceScheduler = BoundedScheduler
 
 
+def native_work(runtime: OwnwardRuntime, asset_id: str, first: dict[str, Any] | None = None) -> dict[str, Any]:
+    client = runtime.semantic_client
+    require(client is not None, "semantic endpoint is unavailable")
+
+    def page(arguments: dict[str, Any]) -> dict[str, Any]:
+        rows = client.call_tool("ownward_semantic_work", {"asset_ids": [asset_id], **arguments}).get("work", [])
+        require(len(rows) == 1 and rows[0].get("asset", {}).get("id") == asset_id, "semantic work source changed")
+        return rows[0]
+
+    first = first or page({})
+    if first.get("target_complete"):
+        return first
+    claim = client.call_tool("ownward_semantic_jobs", {"action": "claim", "asset_id": asset_id,
+                             "request_id": uuid.uuid4().hex, "lease_seconds": 600}).get("claim")
+    require(isinstance(claim, dict) and claim.get("lease"), "semantic work could not be claimed")
+    token = claim["lease"]
+    runtime.semantic_leases[asset_id] = token
+    pages = []
+    offset = covered = 0
+    while True:
+        current = page({"lease": token, "passage_offset": offset})
+        require(current["id"] == first["id"] and current["source_epoch"] == first["source_epoch"]
+                and current["asset"]["revision"] == first["asset"]["revision"]
+                and current["page_start_rune"] == covered, "semantic work page changed")
+        pages.append(current)
+        covered = current["covered_end_rune"]
+        if current["target_complete"]:
+            require(covered == current["total_runes"], "semantic source is incomplete")
+            break
+        following = current["next_passage_offset"]
+        require(following > offset, "semantic work did not advance")
+        offset = following
+    return {**first, "_pages": pages}
+
+
+def native_work_batch(runtime: OwnwardRuntime, asset_ids: list[str]) -> list[dict[str, Any]]:
+    work = []
+    pending = asset_ids
+    while pending:
+        result = runtime.semantic_client.call_tool("ownward_semantic_work", {"asset_ids": pending})
+        rows = result.get("work", [])
+        remaining = result.get("remaining_asset_ids", [])
+        require(bool(rows) and [row["asset"]["id"] for row in rows] + remaining == pending,
+                "semantic endpoint did not return the requested work or its exact continuation")
+        work.extend(native_work(runtime, row["asset"]["id"], row) for row in rows)
+        pending = remaining
+    return work
+
+
+def native_pages(work: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [page for item in work for page in item.get("_pages", [item])]
+
+
+def semantic_inputs(work: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Record every source supplied in this judgment using the server's original identities."""
+    inputs = {}
+    for page in native_pages(work):
+        asset = page["asset"]
+        sources = [{**asset, "source_epoch": page["source_epoch"]}, *page.get("candidates", [])]
+        for source in sources:
+            ref = {key: source[key] for key in ("id", "revision", "source_epoch")}
+            snapshot = source.get("organization_snapshot") or (source.get("organization") or {}).get("snapshot")
+            if snapshot:
+                ref["organization_snapshot"] = snapshot
+            inputs[(ref["id"], ref["revision"], snapshot or "")] = ref
+    return list(inputs.values())
+
+
 def freeze_semantic_batch(
     runtime: OwnwardRuntime,
     asset_ids: list[str],
@@ -359,11 +428,15 @@ def freeze_semantic_batch(
     require(runtime.client is not None, "Ownward client is unavailable")
     batch_id = hashlib.sha256("\n".join(asset_ids).encode()).hexdigest()[:16]
     work_path = trace_root / batch_id / "work.json"
+    catalog = ActiveRetrievalSession._list_tools(runtime.semantic_client)
+    schema = next((tool.get("inputSchema") for tool in catalog if tool.get("name") == "ownward_semantic_submit_batch"), None)
+    require(isinstance(schema, dict), "semantic endpoint did not publish the batch submission schema")
     if work_path.is_file():
         frozen = load_json(work_path)
         require(
             isinstance(frozen, dict)
             and frozen.get("schema") == "ownward.longmemeval-s-semantic-work/v1"
+            and frozen.get("submission_schema") == schema
             and frozen.get("question_identity") == question_identity
             and frozen.get("batch_index") == batch_index
             and frozen.get("batch_id") == batch_id
@@ -372,13 +445,7 @@ def freeze_semantic_batch(
         )
         require(frozen.get("work_sha256") == canonical_sha256(frozen.get("work")), f"frozen semantic work changed: {batch_id}")
         return frozen
-    work_result = runtime.client.call_tool("ownward_semantic_work", {"asset_ids": asset_ids})
-    work = work_result.get("work") if isinstance(work_result, dict) else None
-    require(isinstance(work, list) and len(work) == len(asset_ids), f"semantic work batch is incomplete: {batch_id}")
-    require(
-        [item.get("asset", {}).get("id") for item in work if isinstance(item, dict)] == asset_ids,
-        f"semantic work batch reordered assets: {batch_id}",
-    )
+    work = native_work_batch(runtime, asset_ids)
     frozen = {
         "schema": "ownward.longmemeval-s-semantic-work/v1",
         "question_identity": question_identity,
@@ -386,6 +453,7 @@ def freeze_semantic_batch(
         "batch_id": batch_id,
         "asset_ids": asset_ids,
         "work": work,
+        "submission_schema": schema,
         "work_sha256": canonical_sha256(work),
     }
     write_json(work_path, frozen)
@@ -397,22 +465,12 @@ def semantic_analysis_units(
     settings: dict[str, Any],
     capability: "ExternalIntelligenceCapability",
 ) -> list[dict[str, Any]]:
-    with semantic_representation.source_preparation_cache():
-        return _semantic_analysis_units(frozen, settings, capability)
-
-
-def _semantic_analysis_units(
-    frozen: dict[str, Any] | list[dict[str, Any]],
-    settings: dict[str, Any],
-    capability: "ExternalIntelligenceCapability",
-) -> list[dict[str, Any]]:
-    semantic_contract = (
-        capability.semantic_contract
-        if isinstance(capability, ExternalIntelligenceCapability)
-        else semantic_representation.load_contract(None)
-    )
     frozen_batches = [frozen] if isinstance(frozen, dict) else list(frozen)
     require(frozen_batches, "semantic analysis requires frozen work")
+    if isinstance(capability, ExternalIntelligenceCapability):
+        schemas = [batch["submission_schema"] for batch in frozen_batches]
+        require(all(value == schemas[0] for value in schemas), "semantic endpoint schema changed within the run")
+        capability.submission_schema = schemas[0]
     question_identity = frozen_batches[0]["question_identity"]
     require(all(item.get("question_identity") == question_identity for item in frozen_batches), "semantic batches cross question identity")
     input_maximum = int(settings["semantic_analysis_input_token_upper_bound"])
@@ -451,21 +509,15 @@ def _semantic_analysis_units(
     scope_id = canonical_sha256({
         "question_identity": question_identity,
         "batches": [{"batch_id": item["batch_id"], "work_sha256": item["work_sha256"]} for item in frozen_batches],
-        "representation": semantic_contract.representation,
+        "representation": NATIVE_WORK,
         "model": settings["semantic_model"],
         "effort": settings["semantic_reasoning_effort"],
     })[:20]
     for index, group in enumerate(groups):
         work = [item["work"] for item in group]
         prompt, schema, work_ids = capability.semantic_request(work, settings)
-        if isinstance(capability, ExternalIntelligenceCapability):
-            semantic_input = capability.encoded_semantic_input(work)
-            equivalence = capability.validate_encoded_semantic_input(work, semantic_input)
-            fact_equivalence_sha256 = capability.semantic_fact_identity(work)
-        else:
-            semantic_input = ExternalIntelligenceCapability.semantic_input(work)
-            equivalence = ExternalIntelligenceCapability.validate_semantic_input(work, semantic_input)
-            fact_equivalence_sha256 = ExternalIntelligenceCapability.semantic_fact_equivalence_sha256(work)
+        pages = native_pages(work)
+        fact_equivalence_sha256 = canonical_sha256(pages)
         input_bytes = len(prompt.encode("utf-8"))
         output_upper_bound = ExternalIntelligenceCapability.semantic_output_reservation(work)
         require(input_bytes <= input_maximum, f"one semantic work item exceeds the frozen external-intelligence input token upper bound: {work_ids[0]}")
@@ -487,11 +539,10 @@ def _semantic_analysis_units(
             "input_chars": len(prompt),
             "input_utf8_bytes": input_bytes,
             "output_token_upper_bound": output_upper_bound,
-            "body_count": equivalence["body_count"],
-            "body_chars": semantic_contract.body_chars(semantic_input),
-            "equivalence_sha256": canonical_sha256(equivalence),
+            "body_count": len(work),
+            "body_chars": sum(len(p.get("text", "")) for page in pages for p in page.get("passages", [])),
+            "equivalence_sha256": fact_equivalence_sha256,
             "fact_equivalence_sha256": fact_equivalence_sha256,
-            "legacy_input_utf8_bytes": ExternalIntelligenceCapability.legacy_semantic_input_chars(work),
         }
         unit["identity"] = canonical_sha256(unit)
         units.append(unit)
@@ -520,11 +571,7 @@ def analyze_semantic_unit(
             f"semantic analysis unit checkpoint identity changed: {unit_label}",
         )
         return existing
-    encoded_input = (
-        capability.encoded_semantic_input(unit["work"])
-        if isinstance(capability, ExternalIntelligenceCapability)
-        else ExternalIntelligenceCapability.semantic_input(unit["work"])
-    )
+    encoded_input = native_pages(unit["work"])
     write_json(unit_root / "input.json", {
         "schema": "ownward.longmemeval-s-semantic-analysis-input/v2",
         "identity": unit["identity"],
@@ -601,21 +648,9 @@ def combine_semantic_batch(
         require(isinstance(item, dict) and isinstance(item.get("asset"), dict), f"semantic work item is invalid: {batch_id}")
         analysis = by_work.get(item.get("id"))
         require(isinstance(analysis, dict), f"semantic model returned an unknown work identity: {batch_id}")
-        summary = analysis.get("summary")
-        topics = analysis.get("topics", [])
-        cues = analysis.get("cues", [])
-        require(isinstance(summary, str) and summary.strip(), f"semantic summary is empty: {batch_id}")
-        require(isinstance(topics, list) and all(isinstance(value, str) for value in topics), f"semantic topics are invalid: {batch_id}")
-        require(isinstance(cues, list) and all(isinstance(value, dict) and isinstance(value.get("text"), str) and isinstance(value.get("kind"), str) for value in cues), f"semantic cues are invalid: {batch_id}")
-        submissions.append({
-            "schema": "ownward.semantic-submission/v1", "work_id": item["id"], "asset_id": item["asset"]["id"],
-            **({"input_assets": analysis["input_assets"]} if "input_assets" in analysis else {}),
-            "asset_revision": item["asset"]["revision"],
-            "capability": {"id": settings.get("capability_id", "codex"), "version": settings["semantic_model"], "execution": "longmemeval-s"},
-            "status": "complete",
-            "analysis": {"summary": summary.strip(), "topics": topics[:4], "cues": cues[:4], "inferred_contexts": analysis.get("inferred_contexts", []), "relations": analysis.get("relations", []),
-                         **({"organization": analysis["organization"]} if "organization" in analysis else {})},
-        })
+        require(analysis.get("asset_id") == item["asset"]["id"] and analysis.get("asset_revision") == item["asset"]["revision"],
+                "semantic submission names a different source revision")
+        submissions.append(analysis)
     value = {
         "schema": "ownward.longmemeval-s-semantic-analysis/v1",
         "identity": analysis_identity,
@@ -631,6 +666,50 @@ def combine_semantic_batch(
     }
     write_json(analysis_path, value)
     return value
+
+
+def submission_for_runtime(runtime: OwnwardRuntime, submission: dict[str, Any], work: dict[str, Any], bases: dict[tuple, str]) -> dict[str, Any]:
+    asset = submission["asset_id"]
+    clean = dict(submission)
+    known = {(ref["id"], ref["revision"]) for ref in semantic_inputs([work])}
+    refs = []
+    for source in clean.get("input_assets", []):
+        ref = dict(source)
+        key = (ref["id"], ref["revision"], ref["source_epoch"])
+        if key[:2] not in known:
+            if key not in bases:
+                args = {"id": ref["id"], "max_runes": 1}
+                while True:
+                    read = runtime.client.call_tool("ownward_read", args)
+                    require(read.get("id") == ref["id"] and read.get("revision") == ref["revision"],
+                            "supplemental input no longer has the frozen revision")
+                    if read.get("basis") and read.get("content"):
+                        bases[key] = read["basis"]
+                        break
+                    cursor = read.get("continuation")
+                    require(cursor and cursor != args.get("continuation"), "supplemental input lacks a readable basis")
+                    args = {"continuation": cursor}
+            ref["basis"] = bases[key]
+        refs.append(ref)
+    if refs:
+        clean["input_assets"] = refs
+    if "_pages" not in work:
+        return clean
+    token = runtime.semantic_leases.get(asset)
+    if token:
+        try:
+            runtime.semantic_client.call_tool("ownward_semantic_jobs", {"action":"renew","asset_id":asset,"lease":token,"lease_seconds":600})
+        except MCPError:
+            token = None
+    if not token:
+        # A standalone anonymous read can fit a whole document that was paged in
+        # the original batch. Resume the frozen identity under a fresh claim.
+        current = native_work(runtime, asset, work)
+        require(semantic_inputs([current]) == semantic_inputs([work]),
+                "semantic source changed while resuming")
+        token = runtime.semantic_leases.get(asset)
+        require(bool(token), "semantic lease could not be resumed")
+    return {**clean,"execution_lease":token}
 
 
 def submit_semantic_batch(
@@ -672,6 +751,7 @@ def submit_semantic_batch(
         pending = load_json(pending_path)
         require(pending.get("analysis_identity") == analysis["identity"], "semantic repair checkpoint changed")
         submissions, usage, attempt = pending["submissions"], pending["usage"], pending["attempt"]
+    bases = {}
     pending_indices = list(range(len(submissions)))
     while True:
         # Analysis can share a batch, but publication is an independent commit
@@ -683,12 +763,13 @@ def submit_semantic_batch(
             if checkpoint.is_file():
                 item = load_json(checkpoint)
             else:
-                response = runtime.client.call_tool("ownward_semantic_submit_batch", {"submissions": [submissions[i]]})
+                response = runtime.semantic_client.call_tool("ownward_semantic_submit_batch", {"submissions": [submission_for_runtime(runtime, submissions[i], frozen["work"][i], bases)]})
                 rows = response.get("results") if isinstance(response, dict) else None
                 require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict),
                         f"semantic source submission is incomplete: {batch_id}")
                 item = rows[0]
                 if not item.get("error"):
+                    runtime.semantic_leases.pop(submissions[i]["asset_id"], None)
                     write_json(checkpoint, item)
             results.append(item)
         submitted = {"results": results}
@@ -731,8 +812,8 @@ def submit_semantic_batch(
             repaired = repaired_by_id.get(submissions[i]["work_id"])
             if repaired is None:
                 continue
-            submissions[i] = {**submissions[i], "input_assets": repaired.get("input_assets", []),
-                              "analysis": {key: value for key, value in repaired.items() if key not in {"work_id", "input_assets"}}}
+            require(repaired.get("asset_id") == submissions[i]["asset_id"] and repaired.get("asset_revision") == submissions[i]["asset_revision"], "corrected submission changed source")
+            submissions[i] = repaired
         write_json(pending_path, {"analysis_identity": analysis["identity"], "attempt": attempt,
                                   "submissions": submissions, "usage": usage})
         pending_indices = failed
@@ -788,6 +869,16 @@ def _active_answer_prompt(question: dict[str, Any], retrieval: dict[str, Any]) -
     )
 
 
+def evidence_text(item: dict[str, Any]) -> str:
+    start, end = item.get("start_rune", 0), item.get("end_rune")
+    text, prelude = item.get("text"), item.get("source_prelude", "")
+    require(type(start) is int and type(end) is int and 0 <= start < end
+            and isinstance(text, str) and len(text) == end - start,
+            "evidence text does not match its actual source range")
+    require(isinstance(prelude, str) and len(prelude) <= start, "evidence prelude overlaps the source range")
+    return (prelude + "\n\n" if prelude else "") + text
+
+
 class ActiveRetrievalSession:
     def __init__(self, client: Any, settings: dict[str, Any]) -> None:
         self.client = client
@@ -797,7 +888,10 @@ class ActiveRetrievalSession:
         self._calls: list[dict[str, Any]] = []
         self._observed_information_ids: set[str] = set()
         self._observed_evidence_ids: set[str] = set()
-        self._observed_navigation_cursors: set[str] = set()
+        self._cursor_limits: dict[tuple[str, str], int] = {}
+        self._limits: dict[str, tuple[int, int]] = {}
+        self._max_depth = 2
+        self._observed_read_cursors: set[str] = set()
         self._returned_information_ids: list[str] = []
         self._read_information_ids: list[str] = []
         self._read_evidence_ids: list[str] = []
@@ -833,18 +927,12 @@ class ActiveRetrievalSession:
                 return tools
             cursor = next_cursor
 
-    def retrieval_capacity(self) -> tuple[bool, bool]:
-        reads = sum(item.get('success') is True and item.get('tool') in
-                    {'ownward_read', 'ownward_evidence_read'} for item in self._calls)
-        return (len(self._calls) < int(self.settings['max_tool_calls']),
-                reads < int(self.settings['read_limit']) and
-                self._read_chars < int(self.settings['context_max_chars']))
-
     def reset_attempt(self) -> None:
         self._calls = []
         self._observed_information_ids = set()
         self._observed_evidence_ids = set()
-        self._observed_navigation_cursors = set()
+        self._cursor_limits.clear()
+        self._observed_read_cursors = set()
         self._returned_information_ids = []
         self._read_information_ids = []
         self._read_evidence_ids = []
@@ -860,10 +948,14 @@ class ActiveRetrievalSession:
             "ownward_navigate": ("navigate_limit_per_call", 50),
             "ownward_evidence_search": ("evidence_search_limit_per_source", 3),
         }
-        if tool.get("name") in limits and "limit" in schema.get("properties", {}):
+        properties = schema.get("properties", {})
+        if tool["name"] == "ownward_navigate":
+            self._max_depth = min(2, int(properties.get("depth", {}).get("maximum", 2)))
+        if tool["name"] in limits:
             setting, default = limits[tool["name"]]
-            limit = schema["properties"]["limit"]
+            limit = properties.get("limit", {})
             maximum = min(int(self.settings[setting]), int(limit.get("maximum", self.settings[setting])))
+            self._limits[tool["name"]] = (min(default, maximum), maximum)
             limit.update(minimum=1, maximum=maximum, default=min(default, maximum),
                          description=f"Number of results: 1 to {maximum}; default {min(default, maximum)}.")
         return {
@@ -885,72 +977,49 @@ class ActiveRetrievalSession:
         ]
 
     @staticmethod
-    def _adjacent_content(value: dict[str, Any]) -> tuple[str, str]:
-        before, after = value.get("context_before", ""), value.get("context_after", "")
-        require(isinstance(before, str) and isinstance(after, str),
-                "Ownward evidence returned invalid adjacent source content")
-        if before or after:
-            start, end = value.get("start_rune"), value.get("end_rune")
-            context_start, context_end = value.get("context_start_rune"), value.get("context_end_rune")
-            require(
-                all(type(v) is int for v in (start, end, context_start, context_end))
-                and 0 <= context_start <= start < end <= context_end
-                and start - context_start == len(before)
-                and context_end - end == len(after)
-                and max(len(before), len(after)) <= end - start,
-                "Ownward evidence returned non-source-bound adjacent content",
-            )
-        return before, after
-
-    @staticmethod
-    def _read_content(name: str, result: Any) -> tuple[str, str]:
+    def _read_items(name: str, result: Any) -> list[dict[str, Any]]:
         if not isinstance(result, dict):
-            return "", ""
+            return []
         if name == "ownward_read":
-            value = result.get("information")
-            if isinstance(value, dict):
-                return str(value.get("id", "")), str(value.get("content", ""))
+            return [result] if result.get("id") else []
         if name == "ownward_evidence_read":
-            value = result.get("evidence")
-            if isinstance(value, dict):
-                content = "\n\n".join(
-                    part for part in (
-                        str(value.get("source_prelude", "")),
-                        str(value.get("content", "")),
-                        str(value.get("source_complete", "")),
-                    ) if part
-                )
-                content += "".join(ActiveRetrievalSession._adjacent_content(value))
-                return str(value.get("source_id", "")), content
-        return "", ""
+            return [item for item in result.get("items", []) if isinstance(item, dict) and item.get("source_id") and not item.get("error")]
+        return []
 
     def _validate_arguments(self, name: str, arguments: dict[str, Any]) -> None:
         require(name in self.allowed_tools, f"Ownward tool is outside active retrieval: {name}")
+        if name in self._limits:
+            default, maximum = self._limits[name]
+            cursor = arguments.get("continuation" if name == "ownward_navigate" else "cursor")
+            if cursor:
+                require((name, cursor) in self._cursor_limits, "cursor was not observed from Ownward")
+                default = self._cursor_limits[name, cursor]
+            if not cursor or name != "ownward_navigate":
+                arguments.setdefault("limit", default)
+            limit = arguments.get("limit", default)
+            require(type(limit) is int and 1 <= limit <= maximum, "retrieval limit exceeds the frozen budget")
+            require(not cursor or limit == default, "continuation changed the original limit")
         if name == "ownward_search":
-            require(isinstance(arguments.get("query"), str) and arguments["query"].strip(), "search query is empty")
-            limit = int(arguments.get("limit", 10))
-            require(1 <= limit <= int(self.settings["search_limit_per_call"]), "search limit exceeds the frozen budget")
+            require(isinstance(arguments.get("query"), str), "search query must be a string")
         elif name == "ownward_navigate":
-            start_ids = arguments.get("start_ids")
+            ids = arguments.get("ids", [])
+            cursor = arguments.get("continuation")
             require(
-                isinstance(start_ids, list) and start_ids
-                and (all(isinstance(value, str) and value in self._observed_information_ids for value in start_ids)
-                     or (len(start_ids) == 1 and start_ids[0] in self._observed_navigation_cursors)),
+                isinstance(ids, list) and all(value in self._observed_information_ids for value in ids)
+                and bool(ids or cursor),
                 "navigation used an information ID not observed from Ownward",
             )
-            require(1 <= int(arguments.get("depth", 1)) <= 5, "navigation depth exceeds the product contract")
-            require(1 <= int(arguments.get("limit", 50)) <= int(self.settings["navigate_limit_per_call"]), "navigation limit exceeds the frozen budget")
+            require(1 <= int(arguments.get("depth", 1)) <= self._max_depth, "navigation depth exceeds the product contract")
         elif name == "ownward_evidence_search":
             require(arguments.get("source_id") in self._observed_information_ids, "evidence search source was not observed from Ownward")
             require(isinstance(arguments.get("query"), str) and arguments["query"].strip(), "evidence query is empty")
-            require(
-                1 <= int(arguments.get("limit", 3)) <= int(self.settings["evidence_search_limit_per_source"]),
-                "evidence search limit exceeds the frozen budget",
-            )
         elif name == "ownward_read":
-            require(arguments.get("id") in self._observed_information_ids, "read ID was not observed from Ownward")
+            require(arguments.get("id") in self._observed_information_ids or arguments.get("continuation") in self._observed_read_cursors, "read source or continuation was not observed from Ownward")
         elif name == "ownward_evidence_read":
-            require(arguments.get("id") in self._observed_evidence_ids, "evidence read ID was not observed from Ownward")
+            ids = arguments.get("ids", [arguments.get("id")])
+            require(isinstance(ids, list) and 1 <= len(ids) <= 16
+                    and all(ref in self._observed_evidence_ids for ref in ids),
+                    "evidence read ID was not observed from Ownward")
 
     def _observe_relations(self, relations: Any) -> None:
         if not isinstance(relations, list):
@@ -966,22 +1035,23 @@ class ActiveRetrievalSession:
                     self._observed_information_ids.add(ref["source_id"])
 
     def call(self, name: str, raw_arguments: Any) -> Any:
-        arguments = raw_arguments if isinstance(raw_arguments, dict) else {}
+        arguments = dict(raw_arguments) if isinstance(raw_arguments, dict) else {}
         with self._lock:
             require(len(self._calls) < int(self.settings["max_tool_calls"]), "active retrieval tool-call budget exhausted")
             started = time.monotonic()
             try:
                 self._validate_arguments(name, arguments)
                 if name in {"ownward_read", "ownward_evidence_read"}:
-                    require(
-                        sum(
-                            1 for item in self._calls
-                            if item.get("success") is True and item.get("tool") in {"ownward_read", "ownward_evidence_read"}
-                        ) < int(self.settings["read_limit"]),
-                        "active retrieval read budget exhausted",
-                    )
+                    requested = len(arguments["ids"]) if name == "ownward_evidence_read" and "ids" in arguments else 1
+                    used = sum(step.get("read_units", 0) for step in self._calls)
+                    require(used + requested <= int(self.settings["read_limit"]),
+                            "active retrieval read budget exhausted")
                 result = self.client.call_tool(name, arguments)
-                source_id, content = self._read_content(name, result)
+                items = self._read_items(name, result)
+                source_id = str(items[0].get("source_id",items[0].get("id",""))) if items else ""
+                content = "".join(evidence_text(item) if name == "ownward_evidence_read" else item["content"] for item in items)
+                if name == "ownward_search" and isinstance(result, dict):
+                    content += "".join(str(hit.get("content","")) for hit in result.get("results", []) if hit.get("usable_directly") and hit.get("basis"))
                 if content:
                     require(
                         self._read_chars + len(content) <= int(self.settings["context_max_chars"]),
@@ -996,44 +1066,8 @@ class ActiveRetrievalSession:
                 success = False
                 error = str(caught)
             elapsed_ms = (time.monotonic() - started) * 1000.0
-            result_ids: list[str] = []
-            if success and isinstance(result, dict):
-                if name == "ownward_search":
-                    result_ids = self._ids(result.get("results"))
-                    self._observed_information_ids.update(result_ids)
-                    self._returned_information_ids.extend(result_ids)
-                    for source in result.get("results", []):
-                        if isinstance(source, dict):
-                            self._observe_relations(source.get("relations"))
-                            references = source.get("evidence", [])
-                            if isinstance(references, list):
-                                self._observed_evidence_ids.update(self._ids([
-                                    ref for ref in references if isinstance(ref, dict)
-                                    and ref.get("source_id") == source.get("id")
-                                ]))
-                elif name == "ownward_navigate":
-                    navigation = result.get("result")
-                    if isinstance(navigation, dict):
-                        self._observe_relations([edge.get("grounded") for edge in navigation.get("edges", []) if isinstance(edge, dict)])
-                        if isinstance(navigation.get("continuation"), str) and navigation["continuation"]:
-                            self._observed_navigation_cursors.add(navigation["continuation"])
-                    result_ids = self._ids(navigation.get("nodes") if isinstance(navigation, dict) else None)
-                    self._observed_information_ids.update(result_ids)
-                    self._returned_information_ids.extend(result_ids)
-                elif name == "ownward_evidence_search":
-                    result_ids = self._ids(result.get("evidence"))
-                    self._observed_evidence_ids.update(result_ids)
-                elif name == "ownward_read":
-                    self._read_information_ids.append(source_id)
-                    self._read_paths.append({"source_id": source_id, "mode": "full", "evidence_ids": []})
-                    self._read_chars += len(content)
-                elif name == "ownward_evidence_read":
-                    evidence_id = str(arguments.get("id", ""))
-                    self._read_evidence_ids.append(evidence_id)
-                    self._read_paths.append({"source_id": source_id, "mode": "evidence", "evidence_ids": [evidence_id]})
-                    self._read_chars += len(content)
-                    if source_id:
-                        self._read_information_ids.append(source_id)
+            result_ids = self._observe(name, result, arguments) if success and isinstance(result, dict) else []
+            self._read_chars += len(content)
             self._calls.append({
                 "tool": name,
                 "arguments_sha256": canonical_sha256(arguments),
@@ -1045,34 +1079,92 @@ class ActiveRetrievalSession:
                 "result_ids": result_ids,
                 "read_source_id": source_id,
                 "read_chars": len(content),
+                "read_units": len(items) if success else 0,
             })
             if not success:
                 raise AdapterError(error)
             return result
 
-    def restore(self, value: Any) -> None:
-        require(isinstance(value, dict), "active retrieval checkpoint has no tool trace")
-        self._calls = list(value.get("selection_steps", []))
-        self._returned_information_ids = [str(item.get("id")) for item in value.get("returned", []) if isinstance(item, dict) and item.get("id")]
-        self._read_information_ids = [str(item) for item in value.get("read_ids", [])]
-        self._read_evidence_ids = [str(item) for item in value.get("evidence_read_ids", [])]
-        self._read_paths = list(value.get("read_paths", []))
-        self._read_chars = int(value.get("context_chars", 0))
-
-    def _preview_evidence(self) -> list[dict[str, Any]]:
-        previews = []
-        for call in self._calls:
-            if call.get('success') is not True or call.get('tool') != 'ownward_search':
+    def _observe(self, name: str, result: dict[str, Any], arguments: dict[str, Any]) -> list[str]:
+        if name in self._limits:
+            cursor = result.get("continuation" if name == "ownward_navigate" else "next_cursor")
+            if cursor:
+                previous = arguments.get("continuation" if name == "ownward_navigate" else "cursor")
+                size = arguments.get("limit", self._cursor_limits.get((name, previous), self._limits[name][0]))
+                self._cursor_limits[name, cursor] = size
+        result_ids = []
+        items = self._read_items(name, result)
+        if name == "ownward_search":
+            result_ids = self._ids(result.get("results"))
+            self._observed_information_ids.update(result_ids)
+            self._returned_information_ids.extend(result_ids)
+            for source in result.get("results", []):
+                if isinstance(source, dict):
+                    self._observe_relations(source.get("relations"))
+                    items.append(source)
+                    references = source.get("evidence", [])
+                    if isinstance(references, list):
+                        self._observed_evidence_ids.update(self._ids([
+                            ref for ref in references if isinstance(ref, dict)
+                            and ref.get("source_id") == source.get("id")
+                        ]))
+        elif name == "ownward_navigate":
+            navigation = result
+            if isinstance(navigation, dict):
+                for edge in navigation.get("edges", []):
+                    self._observe_relations([edge.get("grounded")])
+                    for field in edge.get("fields", []):
+                        value = field.get("value")
+                        if field.get("field") in {"grounded.source", "grounded.target", "grounded.context", "grounded.conditions"} and isinstance(value, dict):
+                            self._observe_relations([{"source": value}])
+            result_ids = self._ids(navigation.get("nodes") if isinstance(navigation, dict) else None)
+            self._observed_information_ids.update(result_ids)
+            self._returned_information_ids.extend(result_ids)
+        elif name == "ownward_evidence_search":
+            result_ids = self._ids(result.get("evidence"))
+            self._observed_evidence_ids.update(result_ids)
+        elif name in {"ownward_read", "ownward_evidence_read"}:
+            if result.get("continuation"):
+                self._observed_read_cursors.add(result["continuation"])
+        for item in items:
+            sid = item.get("source_id",item.get("id"))
+            self._observed_information_ids.add(sid)
+            for note in item.get("clarifications") or []:
+                if note.get("source_id"):
+                    self._observed_information_ids.add(note["source_id"])
+                if (note.get("evidence") or {}).get("id"):
+                    self._observed_evidence_ids.add(note["evidence"]["id"])
+            direct = name == "ownward_search"
+            if direct and not (item.get("usable_directly") and item.get("content")):
                 continue
-            result = call.get('result') or {}
-            for source in result.get('results', []):
-                if not isinstance(source, dict) or not source.get('id'):
-                    continue
-                for ref in source.get('evidence', []):
-                    if (isinstance(ref, dict) and ref.get('id') and ref.get('source_id') == source['id']
-                            and isinstance(ref.get('preview'), str) and ref['preview'].strip()):
-                        previews.append(ref)
-        return previews
+            if not item.get("basis"):
+                continue
+            if not direct:
+                self._read_information_ids.append(sid)
+            refs = [item["id"]] if name == "ownward_evidence_read" else []
+            self._read_evidence_ids.extend(refs)
+            offset = item.get("start_rune", 0) if refs else item.get("offset_runes", 0)
+            end = item["end_rune"] if refs else offset + len(item["content"])
+            self._read_paths.append({
+                "source_id": sid, "mode": "direct" if direct else "evidence" if refs else ("range" if offset or item.get("has_more") else "full"),
+                "evidence_ids": refs, "source_revision": item.get("source_revision", item.get("revision")),
+                "start_rune": offset, "end_rune": end, "basis": item["basis"],
+            })
+        return result_ids
+
+    def restore(self, value: Any) -> None:
+        require(isinstance(value, dict) and value.get("tool_manifest_identity") == self.tool_manifest_identity,
+                "active retrieval checkpoint belongs to a different tool contract")
+        self.reset_attempt()
+        for step in value.get("selection_steps", []):
+            if step.get("success") and isinstance(step.get("result"), dict):
+                self._observe(step["tool"], step["result"], step["arguments"])
+            self._calls.append(step)
+            self._read_chars += int(step.get("read_chars", 0))
+
+    def _direct_evidence(self) -> list[dict[str,Any]]:
+        return [hit for call in self._calls if call.get("success") and call["tool"]=="ownward_search"
+                for hit in call["result"].get("results",[]) if hit.get("usable_directly") and hit.get("basis") and hit.get("content")]
 
     def report(self) -> dict[str, Any]:
         calls = list(self._calls)
@@ -1081,7 +1173,7 @@ class ActiveRetrievalSession:
         read_ms = sum(float(item["elapsed_ms"]) for item in calls if item.get("tool") in {"ownward_read", "ownward_evidence_read"})
         returned = list(dict.fromkeys(self._returned_information_ids))
         read_ids = list(dict.fromkeys(value for value in self._read_information_ids if value))
-        previews = self._preview_evidence()
+        previews = self._direct_evidence()
         return {
             "mode": "external-agent-progressive/v1",
             "tool_manifest_identity": self.tool_manifest_identity,
@@ -1094,8 +1186,8 @@ class ActiveRetrievalSession:
             "evidence_read_ids": list(dict.fromkeys(self._read_evidence_ids)),
             "read_paths": list(self._read_paths),
             "context_chars": self._read_chars,
-            "preview_source_ids": list(dict.fromkeys(ref['source_id'] for ref in previews)),
-            "preview_chars": sum(len(ref['preview']) for ref in previews),
+            "preview_source_ids": list(dict.fromkeys(ref['id'] for ref in previews)),
+            "preview_chars": sum(len(ref['content']) for ref in previews),
             "limits": {
                 "tool_calls": int(self.settings["max_tool_calls"]),
                 "read_units": int(self.settings["read_limit"]),
@@ -1112,44 +1204,20 @@ class ActiveRetrievalSession:
         successful = [item for item in self._calls if item.get("success") is True]
         require(any(item.get("tool") == "ownward_search" for item in successful), "product evaluator bypassed active Ownward search")
         require(
-            any(item.get("tool") in {"ownward_read", "ownward_evidence_read"} for item in successful)
-            or bool(self._preview_evidence()),
+            bool(self._read_paths) or bool(self._direct_evidence()),
             "product evaluator answered without reading Ownward evidence",
         )
 
 
 class ExternalIntelligenceCapability:
-    def __init__(self, transport: ExternalIntelligenceTransport, semantic_contract: semantic_representation.SemanticInputContract | None = None) -> None:
+    def __init__(self, transport: ExternalIntelligenceTransport, submission_schema: dict[str, Any] | None = None) -> None:
         self.transport = transport
-        self._semantic_contract = semantic_contract or semantic_representation.load_contract(None)
-
-    @property
-    def semantic_contract(self) -> semantic_representation.SemanticInputContract:
-        return getattr(self, "_semantic_contract", None) or semantic_representation.load_contract(None)
-
-    def encoded_semantic_input(self, work: list[dict[str, Any]]) -> dict[str, Any]:
-        try:
-            return self.semantic_contract.encode(work)
-        except semantic_representation.SemanticRepresentationError as error:
-            raise AdapterError(str(error)) from error
-
-    def validate_encoded_semantic_input(self, work: list[dict[str, Any]], value: dict[str, Any]) -> dict[str, Any]:
-        try:
-            return self.semantic_contract.validate(work, value)
-        except semantic_representation.SemanticRepresentationError as error:
-            raise AdapterError(str(error)) from error
-
-    def semantic_fact_identity(self, work: list[dict[str, Any]]) -> str:
-        return self.semantic_contract.fact_identity(work)
-
-    def semantic_instruction_text(self) -> str:
-        return self.semantic_contract.instruction()
+        self.submission_schema = submission_schema
 
     def _invoke(
         self, *, role: str, prompt: str, schema: dict[str, Any], stage: Path, model: str, effort: str,
         timeout_seconds: float, attempts: int, validate: Callable[[dict[str, Any]], None] | None = None,
         active_retrieval: ActiveRetrievalSession | None = None,
-        prepare_context: Callable[[Callable[[str, Any], Any]], str] | None = None,
         base_instructions: str | None = None,
         resume_prompt: Callable[[str], str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, int]]:
@@ -1162,7 +1230,6 @@ class ExternalIntelligenceCapability:
             tool_handler=(active_retrieval.call if active_retrieval is not None else None),
             base_instructions=base_instructions,
             reset_attempt=(active_retrieval.reset_attempt if active_retrieval is not None else None),
-            prepare_context=prepare_context,
             restore=(active_retrieval.restore if active_retrieval is not None else None),
             validate=(active_retrieval.validate if active_retrieval is not None else None),
             report=(active_retrieval.report if active_retrieval is not None else None),
@@ -1187,351 +1254,57 @@ class ExternalIntelligenceCapability:
             raise AdapterError(str(error)) from error
 
     @staticmethod
-    def semantic_input(work: list[dict[str, Any]]) -> dict[str, Any]:
-        return semantic_representation.default_semantic_input(work)
-
-    @staticmethod
-    def validate_semantic_input(work: list[dict[str, Any]], value: dict[str, Any]) -> dict[str, Any]:
-        try:
-            return semantic_representation.validate_default_input(work, value)
-        except semantic_representation.SemanticRepresentationError as error:
-            raise AdapterError(str(error)) from error
-
-    @staticmethod
-    def semantic_fact_equivalence_sha256(work: list[dict[str, Any]]) -> str:
-        return semantic_representation.fact_equivalence_sha256(work)
-
-    @staticmethod
-    def legacy_semantic_input_chars(work: list[dict[str, Any]]) -> int:
-        assets = []
-        for item in work:
-            asset = item["asset"]
-            assets.append({
-                "work_id": item["id"], "content": asset["content"], "explicit_contexts": asset.get("contexts", []),
-                "candidates": [
-                    {key: candidate.get(key) for key in ("id", "revision", "content", "semantic_similarity")}
-                    for candidate in item.get("candidates", [])[:2] if isinstance(candidate, dict)
-                ],
-            })
-        prefix = (
-            "Act only as Ownward's external semantic capability. Analyze every supplied semantic work item exactly once. "
-            "The items came from Ownward's public semantic_work path; the host will validate and submit your result through "
-            "the public semantic_submit path. No query, expected answer, answer-session label, question type, or evaluator "
-            "signal is available. Preserve meaning, use only explicit content and candidate evidence, and do not invent "
-            "relationships. Return one analysis per work_id in the supplied order. Use one short sentence per summary, at "
-            "most 4 short topics, and at most 4 cues only for durable answer-bearing facts, entities, preferences, events or "
-            "decisions. Do not turn source IDs, conversation dates or acknowledgements into cues.\n\nSemantic work:\n"
-        )
-        return len((prefix + json.dumps(assets, ensure_ascii=False, separators=(",", ":"))).encode("utf-8"))
-
-    @staticmethod
-    def legacy_semantic_call_count(work: list[dict[str, Any]], maximum_bytes: int = 300000) -> int:
-        return len(ExternalIntelligenceCapability.legacy_semantic_request_sizes(work, maximum_bytes))
-
-    @staticmethod
-    def legacy_semantic_request_sizes(work: list[dict[str, Any]], maximum_bytes: int = 300000) -> list[int]:
-        groups: list[list[dict[str, Any]]] = []
-        current: list[dict[str, Any]] = []
-        for item in work:
-            trial = [*current, item]
-            if current and ExternalIntelligenceCapability.legacy_semantic_input_chars(trial) > maximum_bytes:
-                groups.append(current)
-                current = [item]
-            else:
-                current = trial
-        if current:
-            groups.append(current)
-        return [ExternalIntelligenceCapability.legacy_semantic_input_chars(group) for group in groups]
-
-    @staticmethod
-    def semantic_instruction() -> str:
-        return semantic_representation.default_instruction()
-
-    @staticmethod
-    def semantic_output_upper_bound(work_ids: list[str]) -> int:
-        # JSON punctuation plus every schema-constrained string at its maximum length.
-        per_item_fixed = 512 + 320 + (4 * 100) + (4 * (200 + 40))
-        return 64 + sum(per_item_fixed + len(work_id.encode("utf-8")) for work_id in work_ids)
-
-    @staticmethod
     def semantic_output_reservation(work: list[dict[str, Any]]) -> int:
-        reserved = ExternalIntelligenceCapability.semantic_output_upper_bound([str(item["id"]) for item in work])
-        if semantic_representation.organization_requested(work):
-            # Graph work has a variable output workload. Reserve room according
-            # to each owned source and its candidate references, rather than
-            # packing it as if it still produced only the legacy short cues.
-            # This plans batches; it neither truncates source nor caps answers.
-            reserved += sum(len(item["asset"]["content"].encode("utf-8")) +
-                            len(json.dumps([{k:v for k,v in c.items() if k!="content"} for c in item.get("candidates",[])],ensure_ascii=False).encode("utf-8"))
-                            for item in work)
-        return reserved
+        # This is the evaluation batch reservation; the service owns its schema.
+        return 512 * len(work) + sum(len(json.dumps(page, ensure_ascii=False).encode()) for page in native_pages(work))
 
     def semantic_prompt(self, work: list[dict[str, Any]]) -> tuple[str, list[str]]:
-        semantic_input = self.encoded_semantic_input(work)
-        work_ids = [str(item["id"]) for item in work]
-        instruction = self.semantic_instruction_text()
-        if semantic_representation.organization_requested(work):
-            instruction = instruction.removesuffix("\n\nSemantic input:\n") + "\n\n" + semantic_representation.organization_instruction(work, self.semantic_contract.representation)
-            if self.semantic_contract.representation in {semantic_representation.GROUNDED_REPRESENTATION, semantic_representation.LEGACY_GROUNDED_REPRESENTATION}:
-                instruction += "\n\nSource locators: asset_id 'self' identifies this work's target; other sources use their supplied source_ref, not numeric source indices. selector is an integer passage index or an inclusive two-integer [first,last] range; [0,last] covers the whole source. context is a list of these selectors, for example [11] or [[11,13],25]; omit it when unnecessary. Each endpoint uses either a source passage selector or unit/mention IDs, not both. Mention ranges must lie within their unit or its context."
-            instruction += "\n\nSemantic input:\n"
-        prompt = instruction + json.dumps(semantic_input, ensure_ascii=False, separators=(",", ":"))
-        return prompt, work_ids
+        pages = native_pages(work)
+        prompt = ("Organize the supplied work under its organization_instructions. Return one native submission per "
+                  "work ID in input order, using the supplied source identities and revisions.\n" +
+                  json.dumps(pages, ensure_ascii=False, separators=(",", ":")))
+        return prompt, [str(item["id"]) for item in work]
 
     def semantic_request(self, work: list[dict[str, Any]], settings: dict[str, Any]) -> tuple[str, dict[str, Any], list[str]]:
-        prompt, work_ids = self.semantic_prompt(work)
-        schema = {
-            "type": "object", "additionalProperties": False, "required": ["analyses"],
-            "properties": {
-                "analyses": {
-                    "type": "array", "minItems": len(work), "maxItems": len(work),
-                    "items": {
-                        "type": "object", "additionalProperties": False,
-                        "required": ["work_id", "summary", "topics", "cues"],
-                        "properties": {
-                            "work_id": {"type": "string", "enum": work_ids},
-                            "summary": {"type": "string", "maxLength": 320},
-                            "topics": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 100}},
-                            "cues": {
-                                "type": "array", "maxItems": 4,
-                                "items": {
-                                    "type": "object", "additionalProperties": False,
-                                    "required": ["text", "kind"],
-                                    "properties": {"text": {"type": "string", "maxLength": 200}, "kind": {"type": "string", "maxLength": 40}},
-                                },
-                            },
-                        },
-                    },
-                },
-            },
-        }
-        require(settings["semantic_batch_size"] == 20, "semantic request batch boundary changed")
-        return prompt, self.semantic_contract.output_schema(work, schema), work_ids
+        prompt, ids = self.semantic_prompt(work)
+        require(isinstance(self.submission_schema, dict), "missing schema from semantic tools/list")
+        return prompt, self.submission_schema, ids
 
     def semantics(self, work: list[dict[str, Any]], settings: dict[str, Any], stage: Path, *, feedback: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        if semantic_representation.organization_requested(work):
-            return self._organized_semantics(work, settings, stage, feedback)
-        prompt, schema, work_ids = self.semantic_request(work, settings)
+        prompt, schema, ids = self.semantic_request(work, settings)
         if feedback:
-            prompt += "\n\nThe product rejected these submissions. Correct the indicated reference errors using the supplied original sources:\n" + json.dumps(feedback, ensure_ascii=False)
-
+            prompt += "\nThe service rejected these submissions:\n" + json.dumps(feedback, ensure_ascii=False)
         def validate(value: dict[str, Any]) -> None:
-            try:
-                self.semantic_contract.decode_analyses(work, value)
-            except semantic_representation.SemanticRepresentationError as error:
-                raise AdapterError(str(error)) from error
-
-        value, usage = self._invoke(
-            role="semantic-organization", prompt=prompt, schema=schema, stage=stage, model=settings["semantic_model"],
-            effort=settings["semantic_reasoning_effort"], timeout_seconds=float(settings["semantic_timeout_seconds"]),
-            attempts=int(settings["semantic_attempts"]), validate=validate,
-        )
-        analyses = self.semantic_contract.decode_analyses(work, value)
-        require(isinstance(analyses, list) and [item.get("work_id") for item in analyses if isinstance(item, dict)] == work_ids, "external-intelligence semantic output omitted or reordered work items")
-        if semantic_representation.organization_requested(work):
-            inputs = semantic_representation.input_references(work)
-            analyses = [{**a, "input_assets": inputs} for a in analyses]
-        return analyses, usage
-
-    def _organized_semantics(self, work, settings, stage, feedback):
-        if len(work) > 1 and feedback and all(row.get('work_id') for row in feedback):
-            return self._repair_semantic_sources(work, settings, stage, feedback)
-        if feedback and all(isinstance(row.get("rejected_analysis", {}).get("organization"), dict) for row in feedback):
-            try:
-                prompt, schema = organization_repair.request(work, feedback, self.semantic_contract)
-            except (ExternalIntelligenceError, KeyError, TypeError, ValueError):
-                # Unrecognized or mixed semantic errors keep the full repair path.
-                feedback = [{key: value for key, value in row.items()
-                             if key in {"work_id", "error", "rejected_organization"}} for row in feedback]
-            else:
-                return self._repair_organization_locations(work, settings, stage, feedback, prompt, schema)
-        identity = canonical_sha256({"work": work, "settings": settings,
-                                     "contract": semantic_representation.organization_contract(),
-                                     "representation": self.semantic_contract.representation})
-        progress_path = stage / "organization-progress.json"
-        accepted, usage, start = {}, _empty_usage(), 0
-        if progress_path.is_file():
-            progress = load_json(progress_path)
-            require(progress["identity"] == identity, "organization repair inputs changed")
-            accepted, usage, start = progress["accepted"], progress["usage"], progress["attempt"]
-            feedback = progress["feedback"]
-        for attempt in range(start, int(settings["semantic_attempts"])):
-            remaining = [item for item in work if item["id"] not in accepted]
-            if not remaining:
-                break
-            if attempt and len(remaining) > 1 and feedback and all(row.get('work_id') for row in feedback):
-                try:
-                    repairs, extra = self._repair_semantic_sources(remaining,
-                        {**settings, 'semantic_attempts': int(settings['semantic_attempts']) - attempt},
-                        stage / f'source-repair-{attempt:03d}', feedback)
-                    accepted.update({row['work_id']: row for row in repairs})
-                    feedback = []
-                except AdapterError as error:
-                    if not hasattr(error, 'accepted_analyses'):
-                        raise
-                    accepted.update(error.accepted_analyses)
-                    extra, feedback = error.partial_usage, error.repair_feedback
-                _add_usage(usage, extra)
-                write_json(progress_path, {'identity': identity, 'attempt': int(settings['semantic_attempts']),
-                    'accepted': accepted, 'usage': usage, 'feedback': feedback})
-                break
-            prompt, schema, _ = self.semantic_request(remaining, settings)
-            if feedback:
-                prompt += "\n\nCorrect these rejected source references using the supplied material. Preserve supported connections while correcting the indicated definitions and references; return the requested output representation:\n" + json.dumps(feedback, ensure_ascii=False)
-            call_stage = stage if attempt == 0 else stage / f"source-repair-{attempt:03d}"
-            began = time.monotonic()
-            try:
-                value, extra = self._invoke(role="semantic-organization", prompt=prompt, schema=schema,
-                    stage=call_stage, model=settings["semantic_model"], effort=settings["semantic_reasoning_effort"],
-                    timeout_seconds=float(settings["semantic_timeout_seconds"]), attempts=1)
-            except AdapterError as error:
-                value = getattr(error.__cause__, "partial_output", None)
-                extra = {**getattr(error.__cause__, "partial_usage", {}),
-                         "attempts": 1, "wall_seconds": time.monotonic()-began}
-                if not isinstance(value, dict) or not isinstance(value.get("analyses"), list) or len(value["analyses"]) != len(remaining):
-                    _add_usage(usage, extra)
-                    feedback = [{"error": str(error)}]
-                    write_json(progress_path, {"identity": identity, "attempt": attempt+1,
-                        "accepted": accepted, "usage": usage, "feedback": feedback})
-                    continue
-            _add_usage(usage, extra)
-            if attempt:
-                usage["retries"] += 1
-            rows = value.get("analyses")
-            require(isinstance(rows, list) and len(rows) == len(remaining), "semantic output omitted work items")
-            inputs = semantic_representation.input_references(remaining)
-            feedback = []
-            for index, item in enumerate(remaining):
-                try:
-                    validate_structured_output(rows[index], schema["properties"]["analyses"]["items"])
-                    decoded = self.semantic_contract.decode_analysis(remaining, index, rows[index])
-                    accepted[item["id"]] = {**decoded, "input_assets": inputs}
-                except (semantic_representation.SemanticRepresentationError, ExternalIntelligenceError) as error:
-                    feedback.append({"work_id": item["id"], "error": str(error),
-                                     "rejected_output": rows[index],
-                                     "rejected_organization": rows[index].get("organization") if isinstance(rows[index], dict) else None})
-            # Preserve successfully decoded work across retries and interruptions.
-            # Each result retains the full material actually supplied to its call.
-            write_json(progress_path, {"identity": identity, "attempt": attempt+1,
-                "accepted": accepted, "usage": usage, "feedback": feedback})
-        if len(accepted) != len(work):
-            error = AdapterError(f"semantic source repair remains incomplete: {feedback}")
-            error.accepted_analyses = accepted
-            error.partial_usage = usage
-            error.repair_feedback = feedback
-            raise error
-        return [accepted[item["id"]] for item in work], usage
-
-    def _repair_semantic_sources(self, work, settings, stage, feedback):
-        # Native rejection and decode failure affect sources independently. Each
-        # source keeps its own context, repair path, checkpoint and remaining budget.
-        by_id = {row['work_id']: row for row in feedback}
-        accepted, errors, usage = {}, [], _empty_usage()
-        for index, item in enumerate(work):
-            source_feedback = [by_id[item['id']]] if item['id'] in by_id else None
-            try:
-                rows, extra = self.semantics([item], settings, stage / f'source-{index:03d}', feedback=source_feedback)
-                require(len(rows) == 1 and rows[0]['work_id'] == item['id'], 'source repair changed work identity')
-                accepted[item['id']] = rows[0]
-            except AdapterError as error:
-                if not hasattr(error, 'accepted_analyses'):
-                    raise
-                require(set(error.accepted_analyses) <= {item['id']}, 'source repair crossed work identity')
-                accepted.update(error.accepted_analyses)
-                extra = error.partial_usage
-                errors.extend(getattr(error, 'repair_feedback', [{'work_id': item['id'], 'error': str(error)}]))
-            _add_usage(usage, extra)
-        write_json(stage / 'source-repair-results.json', {'accepted': accepted, 'feedback': errors, 'usage': usage})
-        if len(accepted) != len(work):
-            error = AdapterError(f'semantic source repair remains incomplete: {errors}')
-            error.accepted_analyses, error.partial_usage, error.repair_feedback = accepted, usage, errors
-            raise error
-        return [accepted[item['id']] for item in work], usage
-
-    def _repair_organization_locations(self, work, settings, stage, feedback, prompt, schema):
-        began = time.monotonic()
-        partial = False
-        try:
-            value, usage = self._invoke(role="semantic-organization", prompt=prompt, schema=schema,
-                stage=stage, model=settings["semantic_model"], effort=settings["semantic_reasoning_effort"],
-                timeout_seconds=float(settings["semantic_timeout_seconds"]), attempts=1)
-        except AdapterError as error:
-            partial = True
-            value = getattr(error.__cause__, "partial_output", None)
-            usage = {**getattr(error.__cause__, "partial_usage", {}),
-                     "attempts": 1, "wall_seconds": time.monotonic() - began}
-            if not isinstance(value, dict) or not isinstance(value.get("repairs"), list):
-                error.accepted_analyses = {}
-                error.partial_usage = usage
-                raise
-        try:
-            accepted, errors = organization_repair.apply(work, feedback, value, partial=partial)
-        except ExternalIntelligenceError as error:
-            accepted, errors = {}, [{"error": str(error)}]
-        write_json(stage / "location-repair.json", {"accepted": accepted, "errors": errors, "usage": usage})
-        if errors:
-            error = AdapterError(f"organization location repair remains incomplete: {errors}")
-            error.accepted_analyses, error.partial_usage = accepted, usage
-            error.repair_feedback = errors
-            raise error
-        return [accepted[item["id"]] for item in work], usage
+            rows = value.get("submissions")
+            require(isinstance(rows, list) and all(isinstance(r, dict) and "execution_lease" not in r for r in rows)
+                    and [r.get("work_id") for r in rows] == ids, "native submissions changed work identity or order")
+            for item, row in zip(work, rows):
+                require(row.get("schema") == "ownward.semantic-submission/v1" and row.get("asset_id") == item["asset"]["id"]
+                        and row.get("asset_revision") == item["asset"]["revision"], "native submission changed source revision")
+        value, usage = self._invoke(role="semantic-organization", prompt=prompt, schema=schema, stage=stage,
+                                    model=settings["semantic_model"], effort=settings["semantic_reasoning_effort"],
+                                    timeout_seconds=float(settings["semantic_timeout_seconds"]), attempts=int(settings["semantic_attempts"]), validate=validate)
+        validate(value)
+        inputs = semantic_inputs(work)
+        provenance = {"id": str(self.transport.identity["provider"]),
+                      "version": settings["semantic_model"], "execution": "longmemeval-s"}
+        return [{**row, "capability": provenance, "input_assets": inputs} for row in value["submissions"]], usage
 
     def answer(self, prompt: str, settings: dict[str, Any], stage: Path, *, base_instructions: str | None = None) -> tuple[str, dict[str, int]]:
-        schema = information_use_flow.RESPONSE
-        value, usage = self._invoke(
-            role="reader", prompt=prompt + "\n\n" + information_use_flow.OFFER, schema=schema, stage=stage,
-            model=settings["model"], effort=settings["reasoning_effort"],
-            timeout_seconds=float(settings["timeout_seconds"]), attempts=int(settings["attempts"]),
-            base_instructions=base_instructions,
-        )
-        result = self._finish_information_use(value, stage)
-        return result['answer'].strip(), usage
+        value, usage = self._invoke(role="reader", prompt=prompt, schema=ANSWER_SCHEMA, stage=stage,
+                                   model=settings["model"], effort=settings["reasoning_effort"],
+                                   timeout_seconds=settings["timeout_seconds"], attempts=settings["attempts"], base_instructions=base_instructions)
+        return value["answer"].strip(), usage
 
-    @staticmethod
-    def _finish_information_use(response, stage):
-        result = information_use_flow.finish(response)
-        write_json(stage / "information-use-result.json", result)
-        return result
-
-    def active_answer(
-        self,
-        question: dict[str, Any],
-        client: Any,
-        reader_settings: dict[str, Any],
-        retrieval_settings: dict[str, Any],
-        stage: Path,
-    ) -> tuple[str, dict[str, int], dict[str, Any]]:
-        session = information_use_flow.EvidenceToolSession(
-            ActiveRetrievalSession(client, retrieval_settings), retrieval_settings['read_limit'])
-        task_payload = {"task": question["question"], "date": question.get("question_date", "")}
-        frame, frame_usage = self._invoke(
-            role="reader", prompt=information_use_flow.stage_prompt(information_use_flow.FRAME, task_payload),
-            schema=information_use_flow.FRAME_SCHEMA, stage=stage / "task-basis",
-            model=reader_settings["model"], effort=reader_settings["reasoning_effort"],
-            timeout_seconds=reader_settings["timeout_seconds"], attempts=reader_settings["attempts"],
-            resume_prompt=lambda notes: information_use_flow.stage_prompt(information_use_flow.FRAME, task_payload, notes),
-        )
-        instruction, schema = information_use_flow.task_contract(frame)
-        value, usage = self._invoke(
-            role="reader",
-            prompt=_active_answer_prompt(question, retrieval_settings) + "\n\n" + instruction,
-            schema=schema,
-            stage=stage,
-            model=reader_settings["model"],
-            effort=reader_settings["reasoning_effort"],
-            timeout_seconds=float(reader_settings["timeout_seconds"]),
-            attempts=int(reader_settings["attempts"]),
-            active_retrieval=session,
-            base_instructions=information_use_flow.RETRIEVAL_INSTRUCTIONS,
-            prepare_context=lambda call: information_use_flow.initial_context(question["question"], call),
-        )
-        _add_usage(usage, frame_usage)
+    def active_answer(self, question: dict[str, Any], client: Any, reader_settings: dict[str, Any],
+                      retrieval_settings: dict[str, Any], stage: Path) -> tuple[str, dict[str, int], dict[str, Any]]:
+        session = ActiveRetrievalSession(client, retrieval_settings)
+        value, usage = self._invoke(role="reader", prompt=_active_answer_prompt(question,retrieval_settings), schema=ANSWER_SCHEMA,
+                                    stage=stage, model=reader_settings["model"], effort=reader_settings["reasoning_effort"],
+                                    timeout_seconds=reader_settings["timeout_seconds"], attempts=reader_settings["attempts"],
+                                    active_retrieval=session, base_instructions=product_instructions(client))
         session.validate()
-        report = session.report()
-        result = self._finish_information_use(value, stage)
-        write_json(stage / 'tool-handles.json', session.reverse)
-        report['information_use'] = {'used': result['used_information_use']}
-        return result['answer'].strip(), usage, report
+        return value["answer"].strip(), usage, session.report()
 
     def judge(self, prompt: str, settings: dict[str, Any], stage: Path) -> tuple[bool, str, dict[str, int]]:
         schema = {
@@ -1594,136 +1367,56 @@ def passive_retrieve(runtime: OwnwardRuntime, question: str, protocol: dict[str,
     selection_steps: list[dict[str, Any]] = []
     path_by_source: dict[str, dict[str, Any]] = {}
 
-    def select_reference(
-        source_id: str,
-        reference: dict[str, Any],
-        depth: int,
-        source_rank: int,
-        priority_layer: int,
-        source_complete_runes: int = 0,
-    ) -> bool:
+    def select(source: str, reference: dict[str, Any] | None, depth: int, rank: int, layer: int,
+               expected_revision: int = 0) -> bool:
         nonlocal read_ms, used_chars
-        request_complete_source = (
-            source_complete_runes > 0
-            and used_chars + source_complete_runes <= settings["context_max_chars"]
-        )
-        step = {
-            "source_id": source_id, "source_rank": source_rank, "mode": "evidence", "depth": depth,
-            "priority_layer": priority_layer,
-            "evidence_id": reference["id"], "content_runes": reference["content_runes"],
-        }
-        if used_chars + reference["content_runes"] > settings["context_max_chars"]:
+        remaining = int(settings["context_max_chars"]) - used_chars
+        step = {"source_id": source, "source_rank": rank, "depth": depth, "priority_layer": layer,
+                "mode": "evidence" if reference else "full"}
+        if reference:
+            step.update(evidence_id=reference["id"], content_runes=reference["content_runes"])
+        if remaining <= 0 or (reference and reference["content_runes"] > remaining):
             selection_steps.append({**step, "selected": False, "reason": "context_budget"})
-            return
+            return False
         before = time.monotonic()
+        item = None
         try:
-            arguments = {"id": reference["id"]}
-            if request_complete_source:
-                arguments["source_context_limit"] = int(settings["context_max_chars"] - used_chars)
-            read = runtime.client.call_tool("ownward_evidence_read", arguments)
+            if reference:
+                page = runtime.client.call_tool("ownward_evidence_read", {"ids": [reference["id"]]})
+                items = page.get("items", [])
+                if len(items) == 1:
+                    read = items[0]
+                    if (not read.get("error") and read.get("basis") and read.get("id") == reference["id"]
+                            and read.get("source_id") == source and read.get("source_revision") == reference["source_revision"]
+                            and read.get("start_rune", 0) <= reference["start_rune"]
+                            and read.get("end_rune", 0) >= reference["end_rune"]):
+                        item = {"id": source, "evidence_id": reference["id"], "basis": read["basis"],
+                                "content": evidence_text(read)}
+                        step["source_prelude_runes"] = len(read.get("source_prelude", ""))
+            else:
+                read = runtime.client.call_tool("ownward_read", {"id": source, "max_runes": remaining})
+                if (read.get("id") == source and read.get("basis") and read.get("content")
+                        and not read.get("has_more") and (not expected_revision or read["revision"] == expected_revision)):
+                    item = {"id": source, "basis": read["basis"], "content": read["content"]}
         except MCPError:
+            pass
+        finally:
             read_ms += (time.monotonic() - before) * 1000
-            selection_steps.append({**step, "selected": False, "reason": "unreadable"})
+        if item is None or len(item["content"]) > remaining:
+            selection_steps.append({**step, "selected": False, "reason": "unreadable" if item is None else "context_budget"})
             return False
-        read_ms += (time.monotonic() - before) * 1000
-        narrowed_evidence = read.get("evidence") if isinstance(read, dict) else None
-        if not (
-            isinstance(narrowed_evidence, dict)
-            and narrowed_evidence.get("id") == reference["id"]
-            and narrowed_evidence.get("source_id") == source_id
-            and isinstance(narrowed_evidence.get("content"), str)
-            and len(narrowed_evidence["content"]) == reference["content_runes"]
-        ):
-            selection_steps.append({**step, "selected": False, "reason": "unreadable"})
-            return False
-        content = narrowed_evidence["content"]
-        source_prelude = narrowed_evidence.get("source_prelude", "")
-        require(isinstance(source_prelude, str), "Ownward evidence returned an invalid source prelude")
-        if source_prelude:
-            require(
-                narrowed_evidence.get("source_prelude_start_rune") == 0
-                and isinstance(narrowed_evidence.get("source_prelude_end_rune"), int)
-                and narrowed_evidence["source_prelude_end_rune"] == len(source_prelude)
-                and narrowed_evidence["source_prelude_end_rune"] <= reference.get("start_rune", -1)
-                and narrowed_evidence.get("source_revision") == reference.get("source_revision"),
-                "Ownward evidence returned a non-source-bound prelude",
-            )
-        source_complete = narrowed_evidence.get("source_complete", "")
-        require(isinstance(source_complete, str), "Ownward evidence returned invalid complete source content")
-        if request_complete_source:
-            require(
-                len(source_complete) == source_complete_runes
-                and narrowed_evidence.get("source_complete_start_rune") == 0
-                and narrowed_evidence.get("source_complete_end_rune") == source_complete_runes
-                and narrowed_evidence.get("source_revision") == reference.get("source_revision"),
-                "Ownward evidence returned non-source-bound complete content",
-            )
-        else:
-            require(not source_complete, "Ownward evidence returned unrequested complete source content")
-        context_before, context_after = ActiveRetrievalSession._adjacent_content(narrowed_evidence)
-        delivered_content = (
-            source_complete if request_complete_source
-            else source_prelude + ("\n\n" if source_prelude else "") + context_before + content + context_after
-        )
-        if used_chars + len(delivered_content) > settings["context_max_chars"]:
-            selection_steps.append({
-                **step, "selected": False, "reason": "context_budget",
-                "source_prelude_runes": len(source_prelude), "delivered_runes": len(delivered_content),
-            })
-            return False
-        evidence.append({
-            "id": source_id, "evidence_id": reference["id"], "content": delivered_content,
-            "source_prelude_runes": len(source_prelude),
-        })
-        evidence_read_ids.append(reference["id"])
-        used_chars += len(delivered_content)
-        path = path_by_source.get(source_id)
-        if path is None:
-            path = {
-                "source_id": source_id,
-                "mode": "complete-source" if request_complete_source else "evidence",
-                "evidence_ids": [],
-            }
-            path_by_source[source_id] = path
+        evidence.append(item)
+        used_chars += len(item["content"])
+        if source not in path_by_source:
+            path = {"source_id": source, "mode": step["mode"], "evidence_ids": []}
+            path_by_source[source] = path
             read_paths.append(path)
-            read_ids.append(source_id)
-        path["evidence_ids"].append(reference["id"])
-        selection_steps.append({
-            **step, "mode": "complete-source" if request_complete_source else "evidence",
-            "selected": True, "source_prelude_runes": len(source_prelude),
-            "delivered_runes": len(delivered_content),
-        })
-        return request_complete_source
-
-    def select_full(source_id: str, source_rank: int, priority_layer: int) -> None:
-        nonlocal read_ms, used_chars
-        base_step = {
-            "source_id": source_id, "source_rank": source_rank, "mode": "full", "depth": 0,
-            "priority_layer": priority_layer,
-        }
-        before = time.monotonic()
-        try:
-            read = runtime.client.call_tool("ownward_read", {"id": source_id})
-        except MCPError:
-            read_ms += (time.monotonic() - before) * 1000
-            selection_steps.append({**base_step, "selected": False, "reason": "unreadable"})
-            return
-        read_ms += (time.monotonic() - before) * 1000
-        information = read.get("information") if isinstance(read, dict) else None
-        if not isinstance(information, dict) or not isinstance(information.get("content"), str):
-            selection_steps.append({**base_step, "selected": False, "reason": "unreadable"})
-            return
-        content = information["content"]
-        step = {**base_step, "content_runes": len(content)}
-        if used_chars + len(content) > settings["context_max_chars"]:
-            selection_steps.append({**step, "selected": False, "reason": "context_budget"})
-            return
-        evidence.append({"id": information["id"], "content": content})
-        read_ids.append(source_id)
-        read_paths.append({"source_id": source_id, "mode": "full", "evidence_ids": []})
-        path_by_source[source_id] = read_paths[-1]
-        used_chars += len(content)
-        selection_steps.append({**step, "selected": True})
+            read_ids.append(source)
+        if reference:
+            evidence_read_ids.append(reference["id"])
+            path_by_source[source]["evidence_ids"].append(reference["id"])
+        selection_steps.append({**step, "selected": True, "delivered_runes": len(item["content"])})
+        return True
 
     # Search fixes source rank; evidence search fixes passage depth.  Traverse
     # their sum as a diagonal priority layer, breaking ties toward shallower
@@ -1755,23 +1448,15 @@ def passive_retrieve(runtime: OwnwardRuntime, question: str, protocol: dict[str,
                     and isinstance(reference.get("id"), str)
                     and reference.get("source_id") == source_id
                     and isinstance(reference.get("content_runes"), int)
-                    and reference["content_runes"] > 0,
+                    and reference["content_runes"] > 0
+                    and reference.get("source_revision", 0) > 0
+                    and reference.get("end_rune", 0) - reference.get("start_rune", 0) == reference["content_runes"],
                     "Ownward evidence search returned an invalid source-bound reference",
                 )
-            truncated = narrowed.get("truncated") is True if isinstance(narrowed, dict) else False
-            source_runes = narrowed.get("source_runes", 0) if isinstance(narrowed, dict) else 0
-            if truncated:
-                require(
-                    isinstance(source_runes, int) and source_runes > 0,
-                    "Ownward truncated evidence search omitted source size",
-                )
-            else:
-                require(source_runes in (0, None), "Ownward evidence search exposed unsolicited source size")
-                source_runes = 0
-            lanes.append({
-                "source_id": source_id, "references": references,
-                "truncated": truncated, "source_runes": source_runes, "complete_selected": False,
-            })
+            complete = False
+            if references and narrowed.get("incomplete"):
+                complete = select(source_id, None, 0, source_rank, priority_layer, references[0]["source_revision"])
+            lanes.append({"source_id": source_id, "references": references, "complete": complete})
         for depth in range(min(priority_layer, maximum_depth - 1) + 1):
             if len(evidence) >= settings["read_limit"]:
                 break
@@ -1779,17 +1464,13 @@ def passive_retrieve(runtime: OwnwardRuntime, question: str, protocol: dict[str,
             if source_rank >= len(lanes):
                 continue
             lane = lanes[source_rank]
-            if lane["complete_selected"]:
+            if lane["complete"]:
                 continue
             references = lane["references"]
             if depth < len(references):
-                complete_selected = select_reference(
-                    lane["source_id"], references[depth], depth, source_rank, priority_layer,
-                    lane["source_runes"] if depth == 0 and lane["truncated"] else 0,
-                )
-                lane["complete_selected"] = complete_selected
+                select(lane["source_id"], references[depth], depth, source_rank, priority_layer)
             elif depth == 0 and not references:
-                select_full(lane["source_id"], source_rank, priority_layer)
+                select(lane["source_id"], None, depth, source_rank, priority_layer)
     require(evidence, "Ownward retrieval produced no readable evidence")
     return evidence, {
         "search_ms": search_ms, "evidence_search_ms": evidence_search_ms, "read_ms": read_ms,
@@ -1818,14 +1499,12 @@ def semantic_implementation_identity() -> str:
     capability = ExternalIntelligenceCapability
     functions = (
         session_reference, session_content, freeze_semantic_batch,
-        semantic_analysis_units, _semantic_analysis_units,
+        semantic_analysis_units, native_work_batch, native_work, native_pages, semantic_inputs, submission_for_runtime,
         analyze_semantic_unit, combine_semantic_batch, submit_semantic_batch,
-        capability.__init__, capability.semantic_contract.fget, capability._invoke,
-        capability.encoded_semantic_input, capability.validate_encoded_semantic_input,
-        capability.semantic_fact_identity, capability.semantic_instruction_text,
+        capability.__init__, capability._invoke,
         capability.semantic_prompt, capability.semantic_request,
-        capability.semantic_output_upper_bound, capability.semantic_output_reservation,
-        capability.semantics, capability._organized_semantics, capability._repair_semantic_sources, capability._repair_organization_locations,
+        capability.semantic_output_reservation,
+        capability.semantics,
         validate_structured_output,
     )
     return canonical_sha256({
@@ -1833,8 +1512,6 @@ def semantic_implementation_identity() -> str:
         "external_intelligence_contract": EXTERNAL_INTELLIGENCE_CONTRACT_SCHEMA,
         "executor": inspect.getsource(ExternalIntelligenceExecutor),
         "runtime_adapter": sha256(Path(__file__).with_name("external_intelligence_runtime.py")),
-        "representation_runtime": sha256(Path(semantic_representation.__file__).resolve()),
-        "organization_repair_runtime": sha256(Path(organization_repair.__file__).resolve()),
     })
 
 
@@ -1842,14 +1519,13 @@ def stage_dependency_identities(
     *, protocol: dict[str, Any], candidate: str, binary_sha256: str, environment_sha256: str,
     input_manifest_sha256: str, dataset_sha256: str, formal: bool, evaluator_sha256: str,
     external_intelligence_runtime_identity: dict[str, Any] | None = None,
-    semantic_contract: semantic_representation.SemanticInputContract | None = None,
 ) -> dict[str, str]:
-    semantic_contract = semantic_contract or semantic_representation.load_contract(None)
     implementation = {
         "semantic": semantic_implementation_identity(),
         "retrieval": canonical_sha256({
             "active_prompt": inspect.getsource(_active_answer_prompt),
             "active_session": inspect.getsource(ActiveRetrievalSession),
+            "evidence_text": inspect.getsource(evidence_text),
         }),
         "reader": canonical_sha256({
             "external_intelligence_contract": EXTERNAL_INTELLIGENCE_CONTRACT_SCHEMA,
@@ -1858,8 +1534,8 @@ def stage_dependency_identities(
             "runtime_adapter": sha256(Path(__file__).with_name("external_intelligence_runtime.py")),
             "invoke": inspect.getsource(ExternalIntelligenceCapability._invoke),
             "answer": inspect.getsource(ExternalIntelligenceCapability.active_answer),
-            "information_use_adapter": inspect.getsource(ExternalIntelligenceCapability._finish_information_use),
-            "information_use": sha256(Path(information_use_flow.complete.__code__.co_filename)),
+
+
         }),
         "judge": canonical_sha256({
             "external_intelligence_contract": EXTERNAL_INTELLIGENCE_CONTRACT_SCHEMA,
@@ -1889,8 +1565,7 @@ def stage_dependency_identities(
         "version": SEMANTIC_TRANSPORT_VERSION,
         "implementation": implementation["semantic"],
         "memory": protocol["memory"],
-        "input_representation": semantic_contract.representation,
-        "input_representation_manifest": semantic_contract.manifest_identity,
+        "input_representation": NATIVE_WORK,
     })
     retrieval = canonical_sha256({"semantic": semantic, "version": RETRIEVAL_STAGE_VERSION, "implementation": implementation["retrieval"], "retrieval": protocol["retrieval"]})
     reader = canonical_sha256({"retrieval": retrieval, "version": READER_STAGE_VERSION, "implementation": implementation["reader"], "reader": protocol["reader"]})
@@ -2114,7 +1789,7 @@ def _diagnostic_record(
     tool_call_limit = int(limits.get("tool_calls", 0))
     tool_calls_used = len(selection_steps)
     read_units_used = sum(
-        1
+        int(step.get("read_units", 1))
         for step in selection_steps
         if isinstance(step, dict)
         and step.get("success") is True
@@ -2124,13 +1799,13 @@ def _diagnostic_record(
     if correct:
         first_gap = "none"
         possible_contributors: list[str] = []
-    elif expected and not expected.issubset(returned):
+    elif unread_expected - returned:
         first_gap = "target_evidence_not_search_returned"
         possible_contributors = ["semantic_organization_quality", "kernel_retrieval", "external_agent_retrieval_decision"]
-    elif expected and not expected.issubset(observed):
+    elif unread_expected:
         first_gap = "target_evidence_not_read"
         possible_contributors = ["external_agent_retrieval_decision"]
-    elif expected and expected.issubset(observed):
+    elif expected:
         first_gap = "evidence_read_answer_incorrect"
         possible_contributors = ["kernel_evidence_selection", "external_agent_retrieval_decision", "reader_reasoning"]
     elif abstention:
@@ -2332,12 +2007,7 @@ def process_question(
     if isinstance(capability, ExternalIntelligenceCapability):
         factory = getattr(capability.transport, "new_scope", None)
         if callable(factory):
-            capability = ExternalIntelligenceCapability(factory(), capability.semantic_contract)
-    semantic_contract = (
-        capability.semantic_contract
-        if isinstance(capability, ExternalIntelligenceCapability)
-        else semantic_representation.load_contract(None)
-    )
+            capability = ExternalIntelligenceCapability(factory(), capability.submission_schema)
     # Batch organization includes local vector generation; it is not a query.
     with OwnwardRuntime(binary, data_dir, environment, startup_seconds=60, operation_seconds=float(protocol["memory"]["semantic_timeout_seconds"])) as runtime:
         require(runtime.client is not None, "Ownward client is unavailable")
@@ -2356,8 +2026,7 @@ def process_question(
             values = created.get("results") if isinstance(created, dict) else None
             require(isinstance(values, list) and len(values) == len(contents), f"Ownward create batch failed: {identifier}")
             for index, value in enumerate(values):
-                mutation = value.get("result") if isinstance(value, dict) and not value.get("error") else None
-                information = mutation.get("information") if isinstance(mutation, dict) else None
+                information = value.get("result") if isinstance(value, dict) and not value.get("error") else None
                 require(isinstance(information, dict) and isinstance(information.get("id"), str), f"Ownward create item failed: {identifier}")
                 assets.append(information["id"])
                 asset_sources.append({
@@ -2392,7 +2061,7 @@ def process_question(
                     for name in (
                         "unit_index", "start", "end", "batch_indexes", "work_ids", "work_sha256",
                         "prompt_sha256", "schema_sha256", "input_chars", "input_utf8_bytes",
-                        "output_token_upper_bound", "body_count", "body_chars", "legacy_input_utf8_bytes", "identity",
+                        "output_token_upper_bound", "body_count", "body_chars", "identity",
                         "equivalence_sha256", "fact_equivalence_sha256",
                     )
                 } for unit in relevant_units],
@@ -2405,18 +2074,15 @@ def process_question(
             "batch_size": semantic_size,
             "batches": request_plan,
             "transport": {
-                "representation": semantic_contract.representation,
-                "representation_manifest_identity": semantic_contract.manifest_identity,
+                "representation": NATIVE_WORK,
                 "context_window_tokens": protocol["memory"]["semantic_context_window_tokens"],
                 "input_token_upper_bound": protocol["memory"]["semantic_analysis_input_token_upper_bound"],
                 "output_token_upper_bound": protocol["memory"]["semantic_analysis_output_token_upper_bound"],
                 "context_safety_tokens": protocol["memory"]["semantic_context_safety_tokens"],
                 "analysis_calls": len(units),
-                "legacy_analysis_calls": sum(ExternalIntelligenceCapability.legacy_semantic_call_count(batch["work"]) for batch in frozen_batches),
+
                 "new_input_utf8_bytes": sum(unit["input_utf8_bytes"] for unit in units),
-                "legacy_input_utf8_bytes": sum(
-                    sum(ExternalIntelligenceCapability.legacy_semantic_request_sizes(batch["work"])) for batch in frozen_batches
-                ),
+
             },
             "serial_identity_sha256": canonical_sha256(request_plan),
             "concurrent_identity_sha256": canonical_sha256(request_plan),
@@ -2581,7 +2247,7 @@ def process_question(
             for value in evaluation_question.get("answer_session_ids", [])
             if str(value) in source_to_asset
         ]
-        if not set(expected_assets).issubset(set(retrieval.get("read_ids", []))):
+        if not set(expected_assets).issubset(set(retrieval.get("read_ids", [])) | set(retrieval.get("preview_source_ids", []))):
             direct_question_probe = _direct_question_retrieval_probe(
                 runtime.client,
                 str(question["question"]),
@@ -2685,8 +2351,7 @@ def process_question(
             "analysis_units": len(units),
             "analysis_input_token_upper_bound": protocol["memory"]["semantic_analysis_input_token_upper_bound"],
             "analysis_output_token_upper_bound": protocol["memory"]["semantic_analysis_output_token_upper_bound"],
-            "input_representation": semantic_contract.representation,
-            "input_representation_manifest_identity": semantic_contract.manifest_identity,
+            "input_representation": NATIVE_WORK,
             "all_analyses_complete_before_submission": True,
         },
         "phase_seconds": phase_seconds,
@@ -2703,61 +2368,19 @@ def retrieve(runtime: OwnwardRuntime, question: str, protocol: dict[str, Any]) -
 
 
 def write_dry_plan_input_manifest(path: Path, units: list[dict[str, Any]], capability: ExternalIntelligenceCapability | None = None) -> None:
-    capability = capability or ExternalIntelligenceCapability(object())
-    manifest_units = []
+    rows = []
     for unit in units:
-        value = capability.encoded_semantic_input(unit["work"])
-        equivalence = capability.validate_encoded_semantic_input(unit["work"], value)
-        if capability.semantic_contract.representation == semantic_representation.GROUNDED_REPRESENTATION:
-            value = semantic_representation.default_semantic_input(unit["work"])
-        if capability.semantic_contract.representation == semantic_representation.COMPACT_REPRESENTATION:
-            bodies = [{
-                "body_index": index,
-                "id": item[0],
-                "revision": item[1],
-                "content_chars": len(item[2]),
-                "content_utf8_bytes": len(item[2].encode("utf-8")),
-                "content_sha256": hashlib.sha256(item[2].encode("utf-8")).hexdigest(),
-            } for index, item in enumerate(value["bodies"])]
-        else:
-            bodies = [{
-                "body_ref": item["body_ref"],
-                "id": item["id"],
-                "revision": item["revision"],
-                "content_chars": len(item["content"]),
-                "content_utf8_bytes": len(item["content"].encode("utf-8")),
-                "content_sha256": hashlib.sha256(item["content"].encode("utf-8")).hexdigest(),
-            } for item in value["bodies"]]
-        manifest_units.append({
-            "identity": unit["identity"],
-            "unit_index": unit["unit_index"],
-            "batch_indexes": unit["batch_indexes"],
-            "work_ids": unit["work_ids"],
-            "bodies": bodies,
-            "work_references": value["work"],
-            "equivalence": equivalence,
-            "fact_equivalence_sha256": unit["fact_equivalence_sha256"],
-            "prompt_sha256": unit["prompt_sha256"],
-            "schema_sha256": unit["schema_sha256"],
-            "input_chars": unit["input_chars"],
-            "input_utf8_bytes": unit["input_utf8_bytes"],
-            "output_token_upper_bound": unit["output_token_upper_bound"],
-        })
-    write_json(path, {
-        "schema": "ownward.longmemeval-s-dry-plan-input-manifest/v1",
-        "contains_body_content": False,
-        "units": manifest_units,
-        "identity": canonical_sha256(manifest_units),
-    })
+        pages = native_pages(unit["work"])
+        require(canonical_sha256(pages) == unit["fact_equivalence_sha256"], "native work pages changed")
+        rows.append({key: unit[key] for key in ("identity","unit_index","batch_indexes","work_ids","fact_equivalence_sha256","prompt_sha256","schema_sha256","input_chars","input_utf8_bytes","output_token_upper_bound")})
+    write_json(path, {"schema":"ownward.longmemeval-s-semantic-input-manifest/v2","input_representation":NATIVE_WORK,"units":rows})
 
 
 def dry_plan_question(
     question: dict[str, Any], output_root: Path, plan_identity: str,
     binary: Path, embedding: Path, protocol: dict[str, Any],
-    semantic_contract: semantic_representation.SemanticInputContract | None = None,
     *, runtime_workers: int = 1, per_runtime_gomaxprocs: int | None = None,
 ) -> dict[str, Any]:
-    semantic_contract = semantic_contract or semantic_representation.load_contract(None)
     question = _product_question(question)
     identifier = str(question["question_id"])
     root = output_root / "questions" / identifier
@@ -2774,7 +2397,7 @@ def dry_plan_question(
                 key=lambda value: int(value["batch_index"]),
             )
             require(frozen_batches, f"dry-plan input evidence is missing: {identifier}")
-            capability = ExternalIntelligenceCapability(object(), semantic_contract)
+            capability = ExternalIntelligenceCapability(object())
             units = semantic_analysis_units(frozen_batches, protocol["memory"], capability)
             write_dry_plan_input_manifest(input_manifest_path, units, capability)
         if result.get("input_manifest_sha256") != sha256(input_manifest_path):
@@ -2798,7 +2421,7 @@ def dry_plan_question(
         runtime_workers,
         per_runtime_gomaxprocs=per_runtime_gomaxprocs,
     )
-    capability = ExternalIntelligenceCapability(object(), semantic_contract)
+    capability = ExternalIntelligenceCapability(object())
     with OwnwardRuntime(binary, data_dir, environment, startup_seconds=60, operation_seconds=float(protocol["retrieval"]["query_timeout_seconds"])) as runtime:
         require(runtime.client is not None, "Ownward client is unavailable")
         sessions = [
@@ -2822,8 +2445,7 @@ def dry_plan_question(
             values = created.get("results") if isinstance(created, dict) else None
             require(isinstance(values, list) and len(values) == len(contents), f"dry-plan create batch failed: {identifier}")
             for index, value in enumerate(values):
-                mutation = value.get("result") if isinstance(value, dict) and not value.get("error") else None
-                information = mutation.get("information") if isinstance(mutation, dict) else None
+                information = value.get("result") if isinstance(value, dict) and not value.get("error") else None
                 require(isinstance(information, dict) and isinstance(information.get("id"), str), f"dry-plan create item failed: {identifier}")
                 assets.append(information["id"])
                 asset_sources.append({"asset_id": information["id"], "session_id": str(question["haystack_session_ids"][offset + index])})
@@ -2840,7 +2462,7 @@ def dry_plan_question(
         units = semantic_analysis_units(frozen_batches, protocol["memory"], capability)
     input_manifest_path = root / "input-manifest.json"
     write_dry_plan_input_manifest(input_manifest_path, units, capability)
-    old_sizes = [size for batch in frozen_batches for size in ExternalIntelligenceCapability.legacy_semantic_request_sizes(batch["work"])]
+
     source_body_chars = sum(len(session) for session in sessions)
     result = {
         "schema": "ownward.longmemeval-s-dry-plan-question/v1",
@@ -2851,9 +2473,9 @@ def dry_plan_question(
         "semantic_work_items": sum(len(batch["work"]) for batch in frozen_batches),
         "source_body_chars": source_body_chars,
         "analysis_calls": len(units),
-        "legacy_analysis_calls": len(old_sizes),
+
         "input_utf8_bytes": sum(unit["input_utf8_bytes"] for unit in units),
-        "legacy_input_utf8_bytes": sum(old_sizes),
+
         "maximum_input_utf8_bytes": max(unit["input_utf8_bytes"] for unit in units),
         "maximum_output_token_upper_bound": max(unit["output_token_upper_bound"] for unit in units),
         "units": [{
@@ -2865,7 +2487,7 @@ def dry_plan_question(
         } for unit in units],
         "all_work_preserved": [work_id for unit in units for work_id in unit["work_ids"]]
         == [item["id"] for batch in frozen_batches for item in batch["work"]],
-        "all_bodies_deduplicated_per_analysis_scope": True,
+        "all_native_pages_preserved": True,
         "model_invoked": False,
         "input_manifest_sha256": sha256(input_manifest_path),
     }
@@ -2878,7 +2500,7 @@ def dry_plan_question(
 def execute_dry_plan(
     *, environment_manifest: Path, protocol_path: Path, dataset_path: Path, output_dir: Path,
     binary: Path, embedding: Path, candidate: str, environment_sha256: str,
-    input_manifest_sha256: str, resume: bool, semantic_representation_manifest: Path | None = None,
+    input_manifest_sha256: str, resume: bool,
 ) -> dict[str, Any]:
     environment = validate_environment(environment_manifest, smoke=False)
     protocol = load_json(protocol_path)
@@ -2886,10 +2508,6 @@ def execute_dry_plan(
     validate_protocol(protocol, formal=True)
     questions = validate_dataset(dataset_path.resolve(), formal=True)
     require(binary.resolve().is_file() and embedding.resolve().is_dir(), "candidate artifacts are incomplete")
-    try:
-        semantic_contract = semantic_representation.load_contract(semantic_representation_manifest)
-    except (OSError, ValueError, json.JSONDecodeError, semantic_representation.SemanticRepresentationError) as error:
-        raise AdapterError(f"semantic representation contract is invalid: {error}") from error
     output_dir = output_dir.resolve()
     require(output_dir.is_relative_to(Path(environment["value"]["layout"]["runs"]).resolve()), "dry-plan must stay under persistent runs root")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2898,8 +2516,7 @@ def execute_dry_plan(
     semantic_protocol = {
         "transport_version": SEMANTIC_TRANSPORT_VERSION,
         "memory": protocol["memory"],
-        "input_representation": semantic_contract.representation,
-        "input_representation_manifest_identity": semantic_contract.manifest_identity,
+        "input_representation": NATIVE_WORK,
         "create_context": {"key": "source", "value": "LongMemEval-S"},
     }
     identity_value = {
@@ -2934,7 +2551,7 @@ def execute_dry_plan(
         futures = {
             pool.submit(
                 dry_plan_question, question, output_dir, identity_value["sha256"],
-                binary.resolve(), embedding.resolve(), protocol, semantic_contract,
+                binary.resolve(), embedding.resolve(), protocol,
                 runtime_workers=dry_workers,
                 per_runtime_gomaxprocs=dry_budget.per_runtime_gomaxprocs,
             ): question
@@ -2952,9 +2569,9 @@ def execute_dry_plan(
         "semantic_work_batches": sum(item["semantic_work_batches"] for item in ordered),
         "semantic_work_items": sum(item["semantic_work_items"] for item in ordered),
         "semantic_analysis_calls": sum(item["analysis_calls"] for item in ordered),
-        "legacy_semantic_analysis_calls": sum(item["legacy_analysis_calls"] for item in ordered),
+
         "input_utf8_bytes": sum(item["input_utf8_bytes"] for item in ordered),
-        "legacy_input_utf8_bytes": sum(item["legacy_input_utf8_bytes"] for item in ordered),
+
         "maximum_input_utf8_bytes": max(item["maximum_input_utf8_bytes"] for item in ordered),
         "maximum_output_token_upper_bound": max(item["maximum_output_token_upper_bound"] for item in ordered),
         "context": {
@@ -2965,12 +2582,12 @@ def execute_dry_plan(
             "input_bound_method": "utf8-bytes-upper-bound-token-count",
         },
         "process_projection": {
-            "legacy_codex_processes": sum(item["legacy_analysis_calls"] for item in ordered) + (2 * len(ordered)),
+
             "app_server_processes": 1,
             "fresh_threads": sum(item["analysis_calls"] for item in ordered) + (2 * len(ordered)),
         },
         "all_work_preserved": all(item["all_work_preserved"] for item in ordered),
-        "all_bodies_deduplicated_per_analysis_scope": all(item["all_bodies_deduplicated_per_analysis_scope"] for item in ordered),
+        "all_native_pages_preserved": all(item["all_native_pages_preserved"] for item in ordered),
         "model_invoked": False,
         "complete": True,
     }
@@ -3199,7 +2816,7 @@ def execute(
     binary: Path, embedding: Path, external_intelligence_driver: str,
     external_intelligence_binary: Path, external_intelligence_credential_file: Path,
     candidate: str, environment_sha256: str, input_manifest_sha256: str, tool_sha256: str,
-    formal: bool, resume: bool, semantic_representation_manifest: Path | None = None,
+    formal: bool, resume: bool,
     external_intelligence_roles: dict[str, dict[str, str]] | None = None,
     question_ids: list[str] | None = None, resume_compatible_transport: bool = False,
     stop_after_failures: int | None = None,
@@ -3262,10 +2879,6 @@ def execute(
         worker_processes=worker_processes,
     )
     effective_worker_processes = int(runtime_identity.get("worker_processes", worker_processes))
-    try:
-        semantic_contract = semantic_representation.load_contract(semantic_representation_manifest)
-    except (OSError, ValueError, json.JSONDecodeError, semantic_representation.SemanticRepresentationError) as error:
-        raise AdapterError(f"semantic representation contract is invalid: {error}") from error
     output_dir = output_dir.resolve()
     require(output_dir.is_relative_to(Path(environment["value"]["layout"]["runs"]).resolve()), "community run must stay under persistent runs root")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3280,7 +2893,6 @@ def execute(
         dataset_sha256=dataset_digest,
         formal=formal,
         evaluator_sha256=sha256(environment["evaluator"]),
-        semantic_contract=semantic_contract,
     )
     computed_stage_dependencies = stage_dependency_identities(
         **dependency_arguments, external_intelligence_runtime_identity=runtime_identity,
@@ -3291,8 +2903,7 @@ def execute(
             "source": runtime_identity["provider"],
             "model": protocol["memory"]["semantic_model"],
             "reasoning_effort": protocol["memory"]["semantic_reasoning_effort"],
-            "input_representation": semantic_contract.representation,
-            "input_representation_manifest_identity": semantic_contract.manifest_identity,
+            "input_representation": NATIVE_WORK,
         },
         "reader": {"source": runtime_identity["provider"], "model": protocol["reader"]["model"], "reasoning_effort": protocol["reader"]["reasoning_effort"]},
         "judge": {"source": runtime_identity["provider"], "model": protocol["judge"]["model"], "reasoning_effort": protocol["judge"]["reasoning_effort"]},
@@ -3384,7 +2995,7 @@ def execute(
                     f"below required concurrency {pool_size}",
                 )
             with ExternalIntelligenceScheduler(effective_pool_size) as external_intelligence_scheduler:
-                capability_factory = lambda: ExternalIntelligenceCapability(transport, semantic_contract)
+                capability_factory = lambda: ExternalIntelligenceCapability(transport)
                 with PersistentWallClock(output_dir / "wall-clock.json") as clock:
                     concurrency_record: dict[str, Any] = {
                         "max_workers": worker_count,
@@ -3619,7 +3230,6 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--environment-sha256")
     parser.add_argument("--input-manifest-sha256")
     parser.add_argument("--tool-sha256")
-    parser.add_argument("--semantic-representation-manifest", type=Path)
     parser.add_argument("--external-intelligence-driver", default=CURRENT_DRIVER)
     parser.add_argument("--external-intelligence-binary", type=Path)
     parser.add_argument("--external-intelligence-credential-file", type=Path)
@@ -3643,14 +3253,12 @@ def main() -> int:
             protocol = load_json(arguments.protocol)
             require(isinstance(protocol, dict), "protocol is not an object")
             validate_protocol(protocol)
-            semantic_contract = semantic_representation.load_contract(arguments.semantic_representation_manifest)
             result = {
                 "schema": "ownward.longmemeval-s-check/v1",
                 "passed": True,
                 "environment": str(environment["manifest"]),
                 "protocol_sha256": sha256(arguments.protocol),
-                "semantic_input_representation": semantic_contract.representation,
-                "semantic_input_representation_manifest_identity": semantic_contract.manifest_identity,
+                "semantic_input_representation": NATIVE_WORK,
             }
         elif arguments.action == "dry-plan":
             required = (
@@ -3664,7 +3272,6 @@ def main() -> int:
                 binary=arguments.ownward_binary, embedding=arguments.embedding_bundle_dir,
                 candidate=arguments.candidate, environment_sha256=arguments.environment_sha256,
                 input_manifest_sha256=arguments.input_manifest_sha256, resume=arguments.resume,
-                semantic_representation_manifest=arguments.semantic_representation_manifest,
             )
         else:
             required = (
@@ -3684,7 +3291,6 @@ def main() -> int:
                 environment_sha256=arguments.environment_sha256, input_manifest_sha256=arguments.input_manifest_sha256,
                 tool_sha256=arguments.tool_sha256,
                 formal=not arguments.non_formal, resume=arguments.resume,
-                semantic_representation_manifest=arguments.semantic_representation_manifest,
                 external_intelligence_roles=(
                     json.loads(arguments.external_intelligence_roles_json)
                     if arguments.external_intelligence_roles_json is not None else None

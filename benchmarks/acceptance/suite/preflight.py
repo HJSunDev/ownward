@@ -20,7 +20,6 @@ for dependency_root in (SUPPORT_ROOT, LONGMEM_ROOT):
         sys.path.insert(0, str(dependency_root))
 import external_intelligence  # noqa: E402
 import external_intelligence_runtime  # noqa: E402
-import semantic_representation  # noqa: E402
 
 
 class PreflightError(ValueError):
@@ -246,15 +245,8 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
     python = python_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     data = Path(layout["data"]).resolve()
     runs = Path(layout["runs"]).resolve()
-    representation_arguments: list[str] = []
-    representation = config.get("candidate", {}).get("semantic_representation")
-    if representation is not None:
-        _require(isinstance(representation, dict) and isinstance(representation.get("manifest"), str), "候选语义表示声明无效")
-        representation_path = Path(representation["manifest"]).resolve()
-        _require(representation_path.is_file(), "候选语义表示清单不存在")
-        representation_arguments = ["--semantic-representation-manifest", str(representation_path)]
     check = process_control.run(
-        [str(python), str(adapter), "check", "--environment-manifest", str(manifest_path), "--protocol", str(protocol_path), *representation_arguments],
+        [str(python), str(adapter), "check", "--environment-manifest", str(manifest_path), "--protocol", str(protocol_path)],
         cwd=repository, timeout=180,
     )
     _require(check.returncode == 0, f"LongMemEval-S 离线环境检查失败: {check.stderr[-2000:]}")
@@ -288,12 +280,6 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
         adapter.read_bytes() + runtime_path.read_bytes() + b"".join(path.read_bytes() for path in implementation_paths)
         + contract_path.read_bytes() + selection_bytes + protocol_path.read_bytes()
     ).hexdigest()
-    if representation_arguments:
-        representation_runtime = adapter.with_name("semantic_representation.py")
-        community_tool_sha256 = hashlib.sha256(bytes.fromhex(community_tool_sha256) + representation_runtime.read_bytes() + Path(representation_arguments[1]).read_bytes()).hexdigest()
-    semantic_contract = semantic_representation.load_contract(
-        Path(representation_arguments[1]) if representation_arguments else None
-    )
     dry_plan_identity = {
         "schema": "ownward.longmemeval-s-dry-plan/v1",
         "candidate": calibration_candidate,
@@ -302,10 +288,9 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
         "input_manifest_sha256": binding.sha256(data),
         "dataset_sha256": binding.sha256(data),
         "semantic_dependency_sha256": binding._canonical_sha256({
-            "transport_version": "ownward.longmemeval-s-semantic-transport/v2",
+            "transport_version": "ownward.longmemeval-s-semantic-transport/v3",
             "memory": protocol["memory"],
-            "input_representation": semantic_contract.representation,
-            "input_representation_manifest_identity": semantic_contract.manifest_identity,
+            "input_representation": "ownward.semantic-work/v1",
             "create_context": {"key": "source", "value": "LongMemEval-S"},
         }),
     }
@@ -342,7 +327,6 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
         "--dataset", str(data), "--output-dir", str(dry_plan_output), "--ownward-binary", str(config["candidate"]["binary"]),
         "--embedding-bundle-dir", str(config["candidate"]["embedding_bundle_dir"]), "--candidate", calibration_candidate,
         "--environment-sha256", binding.sha256(manifest_path), "--input-manifest-sha256", binding.sha256(data),
-        *representation_arguments,
     ]
     if not dry_plan_reused:
         if dry_plan_output.exists():
@@ -375,7 +359,6 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
         "--require-exact-concurrency",
         "--environment-sha256", binding.sha256(manifest_path), "--input-manifest-sha256", binding.sha256(data),
         "--tool-sha256", community_tool_sha256,
-        *representation_arguments,
     ]
     if output.exists():
         command.append("--resume")
@@ -415,16 +398,8 @@ def _community_preflight(suite_root: Path, config: dict[str, Any], isolation_dir
         "source": external_selection["provider"],
         "model": external_roles["semantic"]["model"],
         "reasoning_effort": external_roles["semantic"]["reasoning_effort"],
-        "input_representation": capabilities.get("semantic", {}).get("input_representation"),
-        "input_representation_manifest_identity": capabilities.get("semantic", {}).get("input_representation_manifest_identity"),
+        "input_representation": "ownward.semantic-work/v1",
     }, "LongMemEval-S 隔离预检未真实调用冻结的语义角色")
-    _require(
-        isinstance(capabilities["semantic"]["input_representation"], str)
-        and capabilities["semantic"]["input_representation"]
-        and isinstance(capabilities["semantic"]["input_representation_manifest_identity"], str)
-        and len(capabilities["semantic"]["input_representation_manifest_identity"]) == 64,
-        "LongMemEval-S 语义输入表示身份缺失",
-    )
     _require(capabilities.get("reader") == {
         "source": external_selection["provider"],
         "model": external_roles["reader"]["model"],

@@ -235,6 +235,17 @@ class KernelRuntimeResourceTests(unittest.TestCase):
                 env_direct = adapter.kernel_runtime_environment(root, runtime_workers=2)
                 self.assertEqual("1", env_direct["GOMAXPROCS"])
 
+NATIVE_SUBMIT_SCHEMA = {"type": "object", "required": ["submissions"],
+                        "properties": {"submissions": {"type": "array", "items": {"type": "object"}}}}
+
+
+def native_submission(work, summary):
+    return {"schema": "ownward.semantic-submission/v1", "work_id": work["id"],
+            "asset_id": work["asset"]["id"], "asset_revision": work["asset"]["revision"],
+            "capability": {"id": "codex", "version": "fixture", "execution": "test"},
+            "status": "complete", "analysis": {"summary": summary, "topics": [], "cues": []}}
+
+
 class FakeToolClient:
     def __init__(self) -> None:
         self.instructions = "来自当前 Ownward 的协作规则。"
@@ -248,7 +259,7 @@ class FakeToolClient:
             for item in arguments["items"]:
                 identifier = f"info-{len(self.contents) + 1}"
                 self.contents[identifier] = item["content"]
-                values.append({"result": {"information": {"id": identifier}}})
+                values.append({"result": {"id": identifier, "revision": 1}})
             return {"results": values}
         if name == "ownward_search":
             return {"results": [{"id": identifier, "score": 1.0, "signals": ["lexical"]} for identifier in self.contents]}
@@ -267,23 +278,33 @@ class FakeToolClient:
             for index, chunk in ranked:
                 evidence_id = f"evidence:{identifier}:{index}"
                 self.evidence[evidence_id] = (identifier, chunk)
-                values.append({"id": evidence_id, "source_id": identifier, "content_runes": len(chunk)})
+                values.append({"id": evidence_id, "source_id": identifier, "content_runes": len(chunk),
+                               "start_rune": index * 384, "end_rune": index * 384 + len(chunk), "source_revision": 1})
             return {"evidence": values}
         if name == "ownward_evidence_read":
-            identifier, content = self.evidence[arguments["id"]]
-            return {"evidence": {"id": arguments["id"], "source_id": identifier, "content": content}}
+            items = []
+            for ref in arguments.get("ids") or [arguments["id"]]:
+                identifier, content = self.evidence[ref]
+                start = int(ref.rsplit(":", 1)[1]) * 384 if ref.startswith("evidence:") else 0
+                items.append({"id": ref, "source_id": identifier, "source_revision": 1, "text": content,
+                              "start_rune": start, "end_rune": start + len(content), "basis": "b1-fixture"})
+            return {"items": items}
         if name == "ownward_read":
             identifier = arguments["id"]
-            return {"information": {"id": identifier, "content": self.contents[identifier]}}
+            text = self.contents[identifier]
+            part = text[:arguments.get("max_runes", len(text))]
+            return {"id": identifier, "revision": 1, "content": part, "basis": "b1-fixture",
+                    "total_runes": len(text), "returned_runes": len(part), "has_more": len(part) < len(text)}
         if name == "ownward_semantic_work":
             self.operations.append((name, list(arguments["asset_ids"])))
             return {"work": [
-                {"id": f"work-{identifier}", "asset": {"id": identifier, "revision": 1, "content": self.contents[identifier]}, "candidates": []}
+                {"schema": adapter.NATIVE_WORK, "id": f"work-{identifier}", "source_epoch": 1, "target_complete": True,
+                 "passages": [{"index": 0, "text": self.contents[identifier]}], "asset": {"id": identifier, "revision": 1, "content": self.contents[identifier]}, "candidates": []}
                 for identifier in arguments["asset_ids"]
             ]}
         if name == "ownward_semantic_submit_batch":
             self.operations.append((name, [item["asset_id"] for item in arguments["submissions"]]))
-            return {"results": [{"result": {"organization": {"status": "ready"}}} for _ in arguments["submissions"]]}
+            return {"results": [{"organization": {"status": "ready"}, "work_id": _["work_id"]} for _ in arguments["submissions"]]}
         raise AssertionError(name)
 
     def list_tools(self):
@@ -294,7 +315,7 @@ class FakeToolClient:
                 "inputSchema": {"type": "object", "additionalProperties": True},
             }
             for name in adapter.ACTIVE_RETRIEVAL_TOOLS
-        ]
+        ] + [{"name": "ownward_semantic_submit_batch", "inputSchema": NATIVE_SUBMIT_SCHEMA}]
 
 
 class FakeRuntime:
@@ -303,6 +324,8 @@ class FakeRuntime:
 
     def __init__(self, *_args, **_kwargs) -> None:
         self.client = FakeToolClient()
+        self.semantic_client = self.client
+        self.semantic_leases = {}
         FakeRuntime.last_client = self.client
         self.binding = object()
 
@@ -316,13 +339,14 @@ class FakeRuntime:
 
 class FakeCodex:
     def semantics(self, work: list[dict], _settings: dict, _stage: Path):
-        return ([{"work_id": item["id"], "summary": item["asset"]["content"], "topics": [], "cues": []} for item in work], {
+        return ([native_submission(item, item["asset"]["content"]) for item in work], {
             "input_tokens": 10, "output_tokens": 2, "calls": 1, "attempts": 1, "retries": 0,
             "rate_limit_events": 0, "interrupted_attempts": 0, "wall_seconds": 0.01,
         })
 
     def semantic_request(self, work: list[dict], settings: dict):
         real = object.__new__(adapter.ExternalIntelligenceCapability)
+        real.submission_schema = NATIVE_SUBMIT_SCHEMA
         return adapter.ExternalIntelligenceCapability.semantic_request(real, work, settings)
 
     def answer(self, prompt: str, _settings: dict, _stage: Path):
@@ -336,7 +360,7 @@ class FakeCodex:
     def active_answer(self, question: dict, client: FakeToolClient, _reader: dict, retrieval: dict, _stage: Path):
         search = client.call_tool("ownward_search", {"query": question["question"], "limit": retrieval["search_limit_per_call"]})
         source = search["results"][0]["id"]
-        read = client.call_tool("ownward_read", {"id": source})["information"]
+        read = client.call_tool("ownward_read", {"id": source})
         answer = "Kyoto" if "Kyoto" in read["content"] else "unknown"
         return answer, {
             "input_tokens": 10, "output_tokens": 1, "calls": 1, "attempts": 1, "retries": 0,
@@ -610,75 +634,20 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 self.assertTrue((output / "questions/failed/failure.json").is_file())
                 self.assertFalse((output / "report.json").exists())
 
-    def test_source_owned_semantics_decodes_before_submission_and_retries_bad_reference(self) -> None:
-        contract = adapter.semantic_representation.load_contract(
-            Path(adapter.__file__).resolve().parents[2] / "manifests/kernel-candidates/v2/source-ownership/semantic-representation.json")
-        work = [{"id": "work-a", "asset": {"id": "asset-a", "revision": 3,
-                 "content": "User: Choose violet.\nAssistant: Amber is not approved."}, "candidates": []}]
-        good = {"analyses": [{"index": 0, "summary": 0, "topics": ["choice"],
-                             "cues": [{"passage": 1, "kind": "constraint"}]}]}
-        bad = copy.deepcopy(good)
-        bad["analyses"][0]["summary"] = 99
-        transport = FakeTransport([bad, good])
-        capability = adapter.ExternalIntelligenceCapability(transport, contract)
-        settings = {**self.protocol["memory"], "semantic_attempts": 2}
+    def test_native_work_retries_changed_revision_and_binds_actual_inputs(self):
+        work = [{"id": "work-a", "asset": {"id": "asset-a", "revision": 3}, "source_epoch": 4,
+                 "passages": [{"index": 0, "text": "Use violet indoors."}],
+                 "candidates": [{"id": "asset-b", "revision": 2, "source_epoch": 6}]}]
+        good = native_submission(work[0], "Use violet indoors.")
+        bad = {**good, "asset_revision": 2}
+        transport = FakeTransport([{"submissions": [bad]}, {"submissions": [good]}])
+        capability = adapter.ExternalIntelligenceCapability(transport, NATIVE_SUBMIT_SCHEMA)
         with tempfile.TemporaryDirectory() as directory:
-            decoded, _ = capability.semantics(work, settings, Path(directory))
+            rows, usage = capability.semantics(work, {**self.protocol["memory"], "semantic_attempts": 2}, Path(directory))
         self.assertEqual(transport.calls, 2)
-        self.assertEqual(decoded, [{"work_id": "work-a", "summary": "User: Choose violet.",
-                                   "topics": ["choice"], "cues": [{"text": "Assistant: Amber is not approved.", "kind": "constraint"}]}])
-
-    def test_organization_source_repair_preserves_valid_work_and_actual_inputs(self):
-        contract = adapter.semantic_representation.SemanticInputContract(adapter.semantic_representation.GROUNDED_REPRESENTATION, "test", None)
-        work = [{"id": f"w{i}", "organization_schema": "ownward.organization/v1",
-                 "asset": {"id": f"a{i}", "revision": 1, "content": text}, "candidates": []}
-                for i, text in enumerate(["Keep violet.\nOnly indoors.", "Use Beacon."])]
-        def row(index, passage):
-            return {"index": index, "summary": passage, "topics": [], "cues": [],
-                    "organization": {"schema": "ownward.organization/v1", "units": [], "links": []}}
-        transport = FakeTransport([{"analyses": [row(0, 0), row(1, 99)]}, {"analyses": [row(0, 0)]}])
-        capability = adapter.ExternalIntelligenceCapability(transport, contract)
-        with tempfile.TemporaryDirectory() as directory:
-            decoded, usage = capability.semantics(work, {**self.protocol["memory"], "semantic_attempts": 2}, Path(directory))
-            repeated, _ = capability.semantics(work, {**self.protocol["memory"], "semantic_attempts": 2}, Path(directory))
-        self.assertEqual(transport.calls, 2)
-        self.assertEqual(decoded, repeated)
-        self.assertEqual([x["work_id"] for x in decoded], ["w0", "w1"])
-        self.assertEqual({x["id"] for x in decoded[0]["input_assets"]}, {"a0", "a1"})
-        self.assertEqual({x["id"] for x in decoded[1]["input_assets"]}, {"a1"})
-        self.assertEqual(usage["retries"], 1)
-
-    def test_transport_failure_keeps_valid_source_results_for_bounded_repair(self):
-        contract = adapter.semantic_representation.SemanticInputContract(adapter.semantic_representation.GROUNDED_REPRESENTATION, "test", None)
-        work = [{"id": f"w{i}", "organization_schema": "ownward.organization/v1",
-                 "asset": {"id": f"a{i}", "revision": 1, "content": text}, "candidates": []}
-                for i, text in enumerate(["Keep violet.", "Use Beacon."])]
-        good = {"index": 0, "summary": 0, "topics": [], "cues": [],
-                "organization": {"schema": "ownward.organization/v1", "units": [], "links": []}}
-        transport = FakeTransport([{"analyses": [good]}])
-        failure = adapter.ExternalIntelligenceError('format correction failed')
-        failure.partial_output = {"analyses": [good, None]}
-        failure.partial_usage = {"input_tokens": 9, "output_tokens": 5, "format_corrections": 1}
-        original_invoke = transport.invoke
-        invoked = []
-        def invoke(**kwargs):
-            invoked.append(kwargs)
-            if len(invoked) == 1:
-                raise failure
-            return original_invoke(**kwargs)
-        capability = adapter.ExternalIntelligenceCapability(transport, contract)
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(transport, 'invoke', side_effect=invoke):
-            decoded, usage = capability.semantics(work, {**self.protocol['memory'], 'semantic_attempts': 2}, Path(directory))
-            repeated, _ = capability.semantics(work, {**self.protocol['memory'], 'semantic_attempts': 2}, Path(directory))
-        self.assertEqual(['w0', 'w1'], [row['work_id'] for row in decoded])
-        self.assertEqual(decoded, repeated)
-        self.assertEqual(2, len(invoked))
-        self.assertNotIn('Keep violet.', invoked[1]['prompt'])
-        self.assertIn('Use Beacon.', invoked[1]['prompt'])
-        self.assertEqual(10, usage['input_tokens'])
-        self.assertEqual(1, usage['format_corrections'])
-
-
+        self.assertEqual(rows[0]["analysis"], good["analysis"])
+        self.assertEqual(rows[0]["capability"]["id"], transport.identity["provider"])
+        self.assertEqual([(v["id"],v["source_epoch"]) for v in rows[0]["input_assets"]], [("asset-a",4), ("asset-b",6)])
 
     def test_protocol_freezes_official_identity_models_and_cost_inventory(self) -> None:
         adapter.validate_protocol(self.protocol)
@@ -704,7 +673,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
         )
         self.assertEqual(8, self.protocol["execution"]["codex_max_active"])
         self.assertEqual(20, self.protocol["memory"]["semantic_analysis_max_works"])
-        self.assertEqual("ownward.semantic-deduplicated-body-table/v1", self.protocol["memory"]["semantic_input_representation"])
+        self.assertEqual(adapter.NATIVE_WORK, self.protocol["memory"]["semantic_input_representation"])
         self.assertEqual(1050000, self.protocol["memory"]["semantic_context_window_tokens"])
         self.assertEqual(850000, self.protocol["memory"]["semantic_analysis_input_token_upper_bound"])
         self.assertEqual(20400, self.protocol["execution"]["full_wall_seconds"])
@@ -822,6 +791,71 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
         with self.assertRaises(adapter.AdapterError):
             session.call('ownward_evidence_search', {'source_id': 'info-1', 'query': 'event', 'limit': limit['maximum'] + 1})
 
+    def test_active_limits_correction_and_resume_use_actual_wire(self):
+        client = FakeToolClient()
+        calls = []
+        def serve(name, args):
+            calls.append((name, dict(args)))
+            if name == "ownward_search":
+                return {"results": [{"id": "s", "clarifications": [
+                    {"source_id": "c", "source_revision": 2, "evidence": {"id": "corrected"}}]}]}
+            if name == "ownward_evidence_search":
+                return {"evidence": [], "next_cursor": "later"}
+            if name == "ownward_navigate":
+                return {"nodes": [], "continuation": "more"}
+            if name == "ownward_read":
+                return {"id": "c", "revision": 2, "content": "amended", "basis": "current"}
+            raise AssertionError(name)
+        client.call_tool = serve
+        start = adapter.ActiveRetrievalSession(client, self.protocol["retrieval"])
+        start.call("ownward_search", {"query": "term"})
+        start.call("ownward_evidence_search", {"query": "term", "source_id": "s"})
+        self.assertEqual(3, calls[-1][1]["limit"])
+        start.call("ownward_navigate", {"ids": ["s"], "limit": 1})
+        session = adapter.ActiveRetrievalSession(client, self.protocol["retrieval"])
+        session.restore(start.report())
+        session.call("ownward_navigate", {"continuation": "more"})
+        self.assertEqual({"continuation": "more"}, calls[-1][1])
+        with self.assertRaisesRegex(adapter.AdapterError, "depth"):
+            session.call("ownward_navigate", {"ids": ["s"], "depth": 3})
+        session.call("ownward_read", {"id": "c"})
+        self.assertEqual(["c"], session.report()["read_ids"])
+
+    def test_paged_semantic_submission_resumes_without_anonymous_whole_read(self):
+        page = {"id": "paged", "asset": {"id": "a", "revision": 1}, "source_epoch": 3,
+                "page_start_rune": 0, "covered_end_rune": 9, "total_runes": 9, "target_complete": True}
+        frozen = {**page, "target_complete": False, "covered_end_rune": 5, "_pages": [page]}
+        for change in ({}, {"id": "other"}, {"source_epoch": 4}, {"page_start_rune": 2}):
+            with self.subTest(change=change):
+                runtime = FakeRuntime()
+
+                def serve(name, args):
+                    if name == "ownward_semantic_jobs":
+                        self.assertEqual("claim", args["action"])
+                        return {"claim": {"lease": "fresh"}}
+                    self.assertEqual("ownward_semantic_work", name)
+                    return {"work": [{**page, **change} if args.get("lease") == "fresh"
+                                     else {**page, "id": "whole"}]}
+
+                runtime.semantic_client.call_tool = serve
+                if change:
+                    with self.assertRaises(adapter.AdapterError):
+                        adapter.submission_for_runtime(runtime, {"asset_id": "a"}, frozen, {})
+                else:
+                    sent = adapter.submission_for_runtime(runtime, {"asset_id": "a"}, frozen, {})
+                    self.assertEqual("fresh", sent["execution_lease"])
+
+    def test_supplemental_input_follows_metadata_until_basis(self):
+        client = FakeToolClient()
+        pending = {"id": "a", "revision": 1, "continuation": "second"}
+        actual = {"id": "a", "revision": 1, "basis": "b", "content": "x"}
+        with mock.patch.object(client, "call_tool", side_effect=[pending, actual]) as call:
+            with mock.patch.object(adapter, "semantic_inputs", return_value=[]):
+                result = adapter.submission_for_runtime(
+                    mock.Mock(client=client), {"asset_id":"s","input_assets":[{"id":"a","revision":1,"source_epoch":1}]}, {}, {})
+        self.assertEqual(call.call_args.args[1], {"continuation": "second"})
+        self.assertEqual(result["input_assets"][0]["basis"], "b")
+
     def test_search_evidence_can_be_read_directly_with_normal_read_budget(self) -> None:
         client = FakeToolClient()
         client.evidence['ref-a'] = ('info-1', 'The archive opens at noon.')
@@ -841,6 +875,23 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(adapter.AdapterError, 'not observed'):
             session.call('ownward_evidence_read', {'id': 'ref-foreign'})
 
+    def test_batch_evidence_consumes_the_actual_read_units(self):
+        client = FakeToolClient()
+        client.evidence = {"a": ("source", "one"), "b": ("source", "two")}
+        original = client.call_tool
+        def serve(name, arguments):
+            if name == "ownward_search":
+                return {"results": [{"id": "source", "evidence": [
+                    {"id": ref, "source_id": "source"} for ref in client.evidence]}]}
+            return original(name, arguments)
+        client.call_tool = serve
+        session = adapter.ActiveRetrievalSession(client, {**self.protocol["retrieval"], "read_limit": 2})
+        session.call("ownward_search", {"query": "source"})
+        session.call("ownward_evidence_read", {"ids": ["a", "b"]})
+        self.assertEqual(session.report()["selection_steps"][-1]["read_units"], 2)
+        with self.assertRaisesRegex(adapter.AdapterError, "read budget"):
+            session.call("ownward_evidence_read", {"id": "a"})
+
     def test_source_backed_search_excerpt_needs_no_redundant_read(self) -> None:
         for preview, source_id, accepted in [('The archive opens at noon.', 'info-1', True),
                                               ('', 'info-1', False),
@@ -848,6 +899,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
             with self.subTest(preview=preview, source_id=source_id):
                 client = FakeToolClient()
                 response = {'results': [{'id': 'info-1', 'summary': 'Unverified summary alone is not evidence.',
+                    'usable_directly': source_id == 'info-1', 'basis': 'b1-fixture', 'content': preview,
                     'evidence': [{'id': 'ref-a', 'source_id': source_id, 'preview': preview}]}]}
                 with mock.patch.object(client, 'call_tool', return_value=response):
                     session = adapter.ActiveRetrievalSession(client, self.protocol['retrieval'])
@@ -856,66 +908,41 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                     session.validate()
                     self.assertEqual(['info-1'], session.report()['preview_source_ids'])
                     self.assertEqual(len(preview), session.report()['preview_chars'])
-                    self.assertEqual(0, session.report()['context_chars'])
+                    self.assertEqual(len(preview), session.report()['context_chars'])
                     self.assertEqual([], session.report()['read_ids'])
+                    self.assertEqual("direct", session.report()["read_paths"][0]["mode"])
                 else:
                     with self.assertRaisesRegex(adapter.AdapterError, 'without reading'):
                         session.validate()
 
-    def test_active_reader_delivers_after_preparation_and_retrieval(self) -> None:
-        requests = []
+    def test_active_reader_delivers_in_one_call_using_only_native_rules_and_evidence(self):
+        client = FakeToolClient()
+        client.contents["info-1"] = "The selected city is Kyoto."
+        capability = adapter.ExternalIntelligenceCapability(FakeTransport())
         def invoke(**request):
-            requests.append(request)
-            if request['schema'] == adapter.information_use_flow.FRAME_SCHEMA:
-                self.assertNotIn('active_retrieval', request)
-                self.assertNotIn('base_instructions', request)
-                self.assertNotIn('prepare_context', request)
-                self.assertNotIn('SECRET GOLD', request['prompt'])
-                return {'purpose': 'Find the city', 'needs': ['Which city is selected?']}, {'calls': 1}
-            active = request['active_retrieval']
-            self.assertEqual(adapter.information_use_flow.RETRIEVAL_INSTRUCTIONS, request['base_instructions'])
-            context = request['prepare_context'](active.call)
-            self.assertIn('ownward_search', context)
-            active.call('ownward_read', {'id': 'info-1'})
-            self.assertIn(adapter.information_use_flow.OFFER, request['prompt'])
-            self.assertNotIn('SECRET GOLD', request['prompt'])
-            self.assertEqual(request['model'], self.protocol['reader']['model'])
-            self.assertEqual(request['effort'], self.protocol['reader']['reasoning_effort'])
-            return {'resolution': 'resolved',
-                    'answer': 'Kyoto', 'conditional_results': []}, {'calls': 1}
-        with tempfile.TemporaryDirectory() as directory:
-            client = FakeToolClient()
-            client.contents['info-1'] = 'The selected city is Kyoto.'
-            capability = adapter.ExternalIntelligenceCapability(FakeTransport())
-            with mock.patch.object(capability, '_invoke', side_effect=invoke):
-                answer, usage, report = capability.active_answer(
-                    {'question': 'Which city?', 'question_date': 'today', 'answer': 'SECRET GOLD',
-                     'haystack_sessions': ['UNREAD HAYSTACK']},
-                    client, self.protocol['reader'], self.protocol['retrieval'], Path(directory))
-            self.assertEqual(answer, 'Kyoto')
-            self.assertEqual(usage['calls'], 2)
-            self.assertEqual(len(requests), 2)
-            self.assertTrue(report['information_use']['used'])
-            self.assertEqual(len(report['selection_steps']), 2)
-            self.assertTrue((Path(directory) / 'information-use-result.json').is_file())
-
+            self.assertEqual(client.instructions, request["base_instructions"])
+            self.assertNotIn("SECRET GOLD", request["prompt"])
+            active = request["active_retrieval"]
+            active.call("ownward_search", {"query": "selected city", "limit": 1})
+            active.call("ownward_read", {"id": "info-1"})
+            return {"answer": "Kyoto"}, {"calls": 1}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(capability, "_invoke", side_effect=invoke) as model:
+            answer, usage, report = capability.active_answer(
+                {"question": "Which city?", "answer": "SECRET GOLD"}, client,
+                self.protocol["reader"], self.protocol["retrieval"], Path(directory))
+        self.assertEqual((answer, usage["calls"], model.call_count), ("Kyoto", 1, 1))
+        self.assertEqual(len(report["selection_steps"]), 2)
 
     def test_active_capability_exposes_tools_and_checkpoints_the_agent_trace(self) -> None:
         class ActiveTransport(FakeTransport):
             def invoke(self, **request):
                 self.calls += 1
-                if request['schema'] == adapter.information_use_flow.FRAME_SCHEMA:
-                    self.test_case.assertNotIn('base_instructions', request)
-                    self.test_case.assertNotIn('dynamic_tools', request)
-                    return {'purpose': 'Find the city', 'needs': ['Which city is selected?']}, {'input_tokens': 1, 'output_tokens': 1}, {'transport': 'fixture'}
                 self.test_case.assertEqual(self.expected_instructions, request["base_instructions"])
-                self.test_case.assertIn("initial_context", request)
-                self.test_case.assertIn("ownward_search", request["initial_context"])
                 names = [item["name"] for item in request["dynamic_tools"]]
-                self.test_case.assertEqual([*adapter.ACTIVE_RETRIEVAL_TOOLS, adapter.information_use_flow.READ_MANY], names)
+                self.test_case.assertEqual(list(adapter.ACTIVE_RETRIEVAL_TOOLS), names)
                 search = request["tool_handler"]("ownward_search", {"query": "selected city", "limit": 1})
                 request["tool_handler"]("ownward_read", {"id": search["results"][0]["id"]})
-                return {"answer": "Kyoto", "resolution": "resolved", "conditional_results": []}, {
+                return {"answer": "Kyoto"}, {
                     "input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1, "reasoning_output_tokens": 0,
                 }, {
                     "transport": "codex-app-server-stdio", "server_instance": "fixture",
@@ -928,7 +955,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
             client.contents["info-1"] = "The selected city is Kyoto."
             transport = ActiveTransport()
             transport.test_case = self
-            transport.expected_instructions = adapter.information_use_flow.RETRIEVAL_INSTRUCTIONS
+            transport.expected_instructions = client.instructions
             answer, _usage, report = adapter.ExternalIntelligenceCapability(transport).active_answer(
                 {"question": "Which city?", "question_date": "today"},
                 client,
@@ -941,15 +968,15 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
             checkpoint = adapter.load_json(Path(directory) / "complete.json")
             self.assertEqual("external-agent-progressive/v1", checkpoint["active_retrieval"]["mode"])
             request = adapter.load_json(Path(directory) / "request.json")
-            self.assertEqual(adapter.information_use_flow.RETRIEVAL_INSTRUCTIONS, request["base_instructions"])
-            self.assertEqual(3, len(report["selection_steps"]))
+            self.assertEqual(client.instructions, request["base_instructions"])
+            self.assertEqual(2, len(report["selection_steps"]))
 
-            with mock.patch.object(adapter.information_use_flow, 'RETRIEVAL_INSTRUCTIONS', 'Updated read-only instructions.'), self.assertRaisesRegex(adapter.AdapterError, "request identity changed"):
+            with mock.patch.object(client, 'instructions', 'Updated read-only instructions.'), self.assertRaisesRegex(adapter.AdapterError, "request identity changed"):
                 adapter.ExternalIntelligenceCapability(transport).active_answer(
                     {"question": "Which city?", "question_date": "today"}, client,
                     self.protocol["reader"], self.protocol["retrieval"], Path(directory),
                 )
-            self.assertEqual(2, transport.calls)
+            self.assertEqual(1, transport.calls)
 
 
     def test_official_answer_labels_are_validated_but_never_enter_memory_content(self) -> None:
@@ -1068,187 +1095,58 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
         self.assertTrue(any("VIOLET-731" in item["content"] for item in evidence))
         self.assertTrue(trace["evidence_read_ids"])
 
-    def test_adjacent_source_text_is_charged_and_invalid_ranges_are_rejected(self) -> None:
-        value = {"source_id": "source", "start_rune": 5, "end_rune": 9,
-                 "content": "原文片段", "context_before": "🙂前", "context_after": "后",
-                 "context_start_rune": 3, "context_end_rune": 10}
-        source, text = adapter.ActiveRetrievalSession._read_content(
-            "ownward_evidence_read", {"evidence": value})
-        self.assertEqual("source", source)
-        self.assertEqual(7, len(text))
-        self.assertEqual(("🙂前", "后"), adapter.ActiveRetrievalSession._adjacent_content(value))
-        for change in ({"context_start_rune": 2}, {"context_end_rune": 11},
-                       {"context_before": None}, {"context_start_rune": True}):
+    def test_expanded_evidence_accounts_for_the_actual_range_and_separate_prelude(self):
+        item = {"start_rune": 3, "end_rune": 10, "text": "🙂前原文片段后", "source_prelude": "标题"}
+        self.assertEqual(adapter.evidence_text(item), "标题\n\n🙂前原文片段后")
+        for change in ({"end_rune": 9}, {"start_rune": -1}, {"start_rune": True}, {"source_prelude": "1234"}):
             with self.subTest(change=change), self.assertRaises(adapter.AdapterError):
-                adapter.ActiveRetrievalSession._adjacent_content({**value, **change})
+                adapter.evidence_text({**item, **change})
 
-    def test_passive_retrieval_delivers_and_charges_adjacent_source_text(self) -> None:
+    def test_passive_retrieval_charges_expanded_text_and_preserves_revision_bound_prelude(self):
         class ContextClient(FakeToolClient):
-            def call_tool(self, name: str, arguments: dict):
+            def call_tool(self, name, arguments):
                 value = super().call_tool(name, arguments)
                 if name == "ownward_evidence_read":
-                    evidence = value["evidence"]
-                    start = evidence.get("start_rune", 0)
-                    end = start + len(evidence["content"])
-                    evidence.update(start_rune=start, end_rune=end, context_before="",
-                                    context_after=" SOURCE-CONTEXT", context_start_rune=start,
-                                    context_end_rune=end + len(" SOURCE-CONTEXT"))
+                    for item in value["items"]:
+                        item["text"] += " SOURCE-CONTEXT"
+                        item["end_rune"] += len(" SOURCE-CONTEXT")
+                        if item["start_rune"] > 0:
+                            item["source_prelude"] = "Conversation date: 2031-02-15"
                 return value
         runtime = FakeRuntime()
         runtime.client = ContextClient()
-        runtime.client.contents = {"info-1": "signal alpha. " * 40}
-        evidence, trace = adapter.passive_retrieve(runtime, "signal", self.protocol)
-        self.assertTrue(evidence)
-        self.assertTrue(all(item["content"].endswith(" SOURCE-CONTEXT") for item in evidence))
-        self.assertEqual(sum(len(item["content"]) for item in evidence), trace["context_chars"])
-
-    def test_two_stage_retrieval_preserves_revision_bound_source_prelude(self) -> None:
-        class PreludeClient(FakeToolClient):
-            def call_tool(self, name: str, arguments: dict):
-                value = super().call_tool(name, arguments)
-                if name == "ownward_evidence_search":
-                    for reference in value["evidence"]:
-                        reference.update({"start_rune": 256, "source_revision": 1})
-                if name == "ownward_evidence_read":
-                    evidence = value["evidence"]
-                    prelude = "Conversation date: 2031-02-15\n\nSource session: independent"
-                    evidence.update({
-                        "start_rune": 256,
-                        "source_revision": 1,
-                        "source_prelude_start_rune": 0,
-                        "source_prelude_end_rune": len(prelude),
-                        "source_prelude": prelude,
-                    })
-                return value
-
-        class Runtime:
-            def __init__(self) -> None:
-                self.client = PreludeClient()
-
-        runtime = Runtime()
         runtime.client.contents = {"info-1": "neutral detail. " * 40 + "the selected marker is IVORY-17"}
-        evidence, trace = adapter.passive_retrieve(runtime, "What is the selected marker?", self.protocol)
+        evidence, trace = adapter.passive_retrieve(runtime, "selected marker", self.protocol)
         self.assertTrue(evidence[0]["content"].startswith("Conversation date: 2031-02-15"))
-        self.assertEqual(sum(len(item["content"]) for item in evidence), trace["context_chars"])
-        selected = next(step for step in trace["selection_steps"] if step["selected"])
-        self.assertGreater(selected["source_prelude_runes"], 0)
-        self.assertEqual(len(evidence[0]["content"]), selected["delivered_runes"])
+        self.assertTrue(all(row["content"].endswith(" SOURCE-CONTEXT") for row in evidence))
+        self.assertEqual(sum(len(row["content"]) for row in evidence), trace["context_chars"])
 
-    def test_two_stage_retrieval_rejects_unbound_source_prelude(self) -> None:
-        class PreludeClient(FakeToolClient):
-            def __init__(self, failure: str) -> None:
-                super().__init__()
-                self.failure = failure
-
-            def call_tool(self, name: str, arguments: dict):
-                value = super().call_tool(name, arguments)
+    def test_incomplete_search_reads_a_complete_source_only_at_the_requested_revision_and_budget(self):
+        class IncompleteClient(FakeToolClient):
+            revision = 1
+            read_calls = 0
+            def call_tool(self, name, arguments):
+                result = super().call_tool(name, arguments)
                 if name == "ownward_evidence_search":
-                    for reference in value["evidence"]:
-                        reference.update({"start_rune": 256, "source_revision": 1})
-                if name == "ownward_evidence_read":
-                    evidence = value["evidence"]
-                    prelude = "Conversation date: 2031-02-15"
-                    evidence.update({
-                        "start_rune": 256,
-                        "source_revision": 2 if self.failure == "revision" else 1,
-                        "source_prelude_start_rune": 1 if self.failure == "origin" else 0,
-                        "source_prelude_end_rune": 300 if self.failure == "overlap" else len(prelude),
-                        "source_prelude": prelude,
-                    })
-                return value
-
-        class Runtime:
-            def __init__(self, failure: str) -> None:
-                self.client = PreludeClient(failure)
-                self.client.contents = {"info-1": "neutral detail. " * 40 + "the selected marker is IVORY-17"}
-
-        for failure in ("revision", "origin", "overlap"):
-            with self.subTest(failure=failure):
-                with self.assertRaisesRegex(adapter.AdapterError, "non-source-bound prelude"):
-                    adapter.passive_retrieve(Runtime(failure), "What is the selected marker?", self.protocol)
-
-    def test_truncated_candidate_evidence_uses_one_revision_bound_budget_fit_complete_source(self) -> None:
-        source = "header " + ("neutral record. " * 80) + "FACT-A FACT-B FACT-C FACT-D"
-
-        class CompleteSourceClient:
-            def __init__(self) -> None:
-                self.read_arguments: list[dict] = []
-
-            def call_tool(self, name: str, arguments: dict):
-                if name == "ownward_search":
-                    return {"results": [{"id": "info-1", "score": 1.0, "signals": ["lexical"]}]}
-                if name == "ownward_evidence_search":
-                    return {
-                        "evidence": [
-                            {
-                                "id": f"evidence-{index}", "source_id": "info-1", "source_revision": 7,
-                                "start_rune": index * 100, "end_rune": index * 100 + 80, "content_runes": 80,
-                            }
-                            for index in range(3)
-                        ],
-                        "truncated": True,
-                        "source_runes": len(source),
-                    }
-                if name == "ownward_evidence_read":
-                    self.read_arguments.append(dict(arguments))
-                    return {"evidence": {
-                        "id": arguments["id"], "source_id": "info-1", "source_revision": 7,
-                        "start_rune": 0, "end_rune": 80, "content": source[:80],
-                        "source_complete_start_rune": 0,
-                        "source_complete_end_rune": len(source),
-                        "source_complete": source,
-                    }}
-                raise AssertionError(name)
-
-        client = CompleteSourceClient()
-        runtime = type("Runtime", (), {"client": client})()
-        evidence, trace = adapter.passive_retrieve(runtime, "List FACT-A through FACT-D", self.protocol)
-
-        self.assertEqual(1, len(evidence))
-        self.assertEqual(source, evidence[0]["content"])
-        self.assertEqual("complete-source", trace["read_paths"][0]["mode"])
-        self.assertEqual(1, len(client.read_arguments))
-        self.assertEqual(self.protocol["retrieval"]["context_max_chars"], client.read_arguments[0]["source_context_limit"])
-        selected = [step for step in trace["selection_steps"] if step["selected"]]
-        self.assertEqual([("info-1", 0, "complete-source")], [
-            (step["source_id"], step["depth"], step["mode"]) for step in selected
-        ])
-
-    def test_truncated_source_that_does_not_fit_keeps_original_fragment_path(self) -> None:
-        class OversizedClient:
-            def __init__(self) -> None:
-                self.read_arguments: list[dict] = []
-
-            def call_tool(self, name: str, arguments: dict):
-                if name == "ownward_search":
-                    return {"results": [{"id": "info-1", "score": 1.0, "signals": ["lexical"]}]}
-                if name == "ownward_evidence_search":
-                    return {
-                        "evidence": [
-                            {
-                                "id": f"evidence-{index}", "source_id": "info-1", "source_revision": 3,
-                                "start_rune": index * 80, "end_rune": index * 80 + 80, "content_runes": 80,
-                            }
-                            for index in range(3)
-                        ],
-                        "truncated": True,
-                        "source_runes": 30000,
-                    }
-                if name == "ownward_evidence_read":
-                    self.read_arguments.append(dict(arguments))
-                    return {"evidence": {
-                        "id": arguments["id"], "source_id": "info-1", "source_revision": 3,
-                        "start_rune": 0, "end_rune": 80, "content": "x" * 80,
-                    }}
-                raise AssertionError(name)
-
-        client = OversizedClient()
-        runtime = type("Runtime", (), {"client": client})()
-        evidence, trace = adapter.passive_retrieve(runtime, "x", self.protocol)
-
-        self.assertEqual(3, len(evidence))
-        self.assertTrue(all("source_context_limit" not in value for value in client.read_arguments))
-        self.assertTrue(all(path["mode"] == "evidence" for path in trace["read_paths"]))
+                    result["incomplete"] = True
+                if name == "ownward_read":
+                    self.read_calls += 1
+                    result["revision"] = self.revision
+                return result
+        source = "neutral detail. " * 50 + "FACT-A FACT-B FACT-C FACT-D"
+        for revision, budget, complete in [(1, 24000, True), (2, 24000, False), (1, 500, False)]:
+            with self.subTest(revision=revision, budget=budget):
+                runtime = FakeRuntime()
+                runtime.client = IncompleteClient()
+                runtime.client.revision = revision
+                runtime.client.contents["info-1"] = source
+                protocol = copy.deepcopy(self.protocol)
+                protocol["retrieval"]["context_max_chars"] = budget
+                evidence, trace = adapter.passive_retrieve(runtime, "FACT-A", protocol)
+                self.assertEqual(1, runtime.client.read_calls)
+                self.assertEqual(complete, trace["read_paths"][0]["mode"] == "full")
+                self.assertEqual(complete, evidence[0]["content"] == source)
+                self.assertLessEqual(trace["context_chars"], budget)
 
     def test_budget_loading_uses_rank_depth_diagonal_order(self) -> None:
         runtime = FakeRuntime()
@@ -1296,8 +1194,8 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
     def test_unreadable_evidence_does_not_block_later_candidates(self) -> None:
         class UnreadableClient(FakeToolClient):
             def call_tool(self, name: str, arguments: dict):
-                if name == "ownward_evidence_read" and ":info-1:" in arguments["id"]:
-                    return {"evidence": None}
+                if name == "ownward_evidence_read" and ":info-1:" in arguments["ids"][0]:
+                    return {"items": [{"id": arguments["ids"][0], "error": "stale reference"}]}
                 return super().call_tool(name, arguments)
 
         class Runtime:
@@ -1401,6 +1299,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 (["info-1"], {"returned": [], "read_ids": []}, "target_evidence_not_search_returned"),
                 (["info-1"], {"returned": [{"id": "info-1"}], "read_ids": []}, "target_evidence_not_read"),
                 (["info-1"], {"returned": [{"id": "info-1"}], "read_ids": ["info-1"]}, "evidence_read_answer_incorrect"),
+                (["info-1"], {"returned": [{"id": "original"}], "read_ids": ["info-1"]}, "evidence_read_answer_incorrect"),
             )
             for organized, retrieval, expected in cases:
                 record = adapter._diagnostic_record(base, organized_asset_ids=organized, retrieval=retrieval, **common)
@@ -1511,8 +1410,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 return {"results": ([{"error": "unknown local unit"}] if len(submitted) == 2 else [{}])}
             runtime.client.call_tool = submit
             repaired = mock.Mock()
-            repaired.semantics.return_value = ([{"work_id": "work-info-2", "summary": "Beacon needs shelter.",
-                                                "topics": [], "cues": [], "input_assets": []}], {"calls": 1, "input_tokens": 7})
+            repaired.semantics.return_value = ([native_submission(frozen["work"][1], "Beacon needs shelter.")], {"calls": 1, "input_tokens": 7})
             result = adapter.submit_semantic_batch(runtime, frozen, initial, root, repaired, self.protocol["memory"])
             self.assertEqual([len(s) for s in submitted], [1, 1, 1])
             self.assertEqual(submitted[0][0], result["submissions"][0])
@@ -1541,7 +1439,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
                 return {'results': [{} if valid else {'error': 'invalid reference'}]}
             runtime.client.call_tool = submit
             def fixed(work_id):
-                return {'work_id': work_id, 'summary': 'fixed', 'topics': [], 'cues': [], 'input_assets': []}
+                return native_submission(next(w for w in frozen["work"] if w["id"] == work_id), "fixed")
             partial = adapter.AdapterError('one correction remains incomplete')
             partial.accepted_analyses = {'work-info-2': fixed('work-info-2')}
             partial.partial_usage = {'calls': 1}
@@ -1609,40 +1507,14 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
         self.assertTrue(all(unit["input_utf8_bytes"] <= settings["semantic_analysis_input_token_upper_bound"] for unit in units))
         self.assertEqual(len({unit["identity"] for unit in units}), len(units))
 
-    def test_deduplicated_semantic_input_is_lossless_and_transmits_each_body_once(self) -> None:
-        shared = {
-            "id": "info-shared", "revision": 2, "content": "shared body",
-            "explicit_contexts": [{"key": "r", "value": "v"}],
-            "relations": [{"source_id": "info-1", "target_id": "info-shared", "kind": "related"}],
-        }
-        work = [
-            {"id": "work-1", "asset": {"id": "info-1", "revision": 1, "content": "asset one", "contexts": []}, "candidates": [shared]},
-            {"id": "work-2", "asset": {"id": "info-shared", "revision": 2, "content": "shared body", "contexts": []}, "candidates": []},
-        ]
-        encoded = adapter.ExternalIntelligenceCapability.semantic_input(work)
-        proof = adapter.ExternalIntelligenceCapability.validate_semantic_input(work, encoded)
-        serialized = json.dumps(encoded, ensure_ascii=False)
-        self.assertTrue(proof["equivalent"])
-        self.assertEqual(2, proof["body_count"])
-        self.assertEqual(1, serialized.count("shared body"))
-        self.assertEqual(["work-1", "work-2"], proof["work_ids"])
-        renamed = json.loads(json.dumps(work))
-        replacements = {"work-1": "new-work-a", "work-2": "new-work-b", "info-1": "new-info-a", "info-shared": "new-info-b"}
-
-        def replace(value):
-            if isinstance(value, str):
-                return replacements.get(value, value)
-            if isinstance(value, list):
-                return [replace(item) for item in value]
-            if isinstance(value, dict):
-                return {key: replace(item) for key, item in value.items()}
-            return value
-
-        renamed = replace(renamed)
-        self.assertEqual(
-            adapter.ExternalIntelligenceCapability.semantic_fact_equivalence_sha256(work),
-            adapter.ExternalIntelligenceCapability.semantic_fact_equivalence_sha256(renamed),
-        )
+    def test_native_pages_preserve_distinct_passages_and_forward_schema_unchanged(self):
+        pages = [{"id":"w1", "passages":[{"start_rune":0, "text":"before"}]},
+                 {"id":"w1", "passages":[{"start_rune":6, "text":"after"}]}]
+        capability = adapter.ExternalIntelligenceCapability(FakeTransport(), NATIVE_SUBMIT_SCHEMA)
+        prompt, schema, ids = capability.semantic_request([{**pages[0], "_pages": pages}], self.protocol["memory"])
+        self.assertEqual(json.loads(prompt.split("\n", 1)[1]), pages)
+        self.assertIs(schema, NATIVE_SUBMIT_SCHEMA)
+        self.assertEqual(ids, ["w1"])
 
     def test_global_codex_scheduler_never_exceeds_its_bound(self) -> None:
         active = 0
@@ -2006,7 +1878,7 @@ class LongMemEvalSAdapterTests(unittest.TestCase):
         self.assertNotIn('evidence, retrieval = retrieve(', source)
         self.assertIn('capability.judge,', source)
         self.assertIn('external_intelligence_scheduler.submit(', source)
-        self.assertIn('"capability": {"id": settings.get("capability_id", "codex")', source)
+        self.assertIn("ExternalIntelligenceExecutor(self.transport).invoke(", source)
         self.assertNotIn('"/responses"', source)
         self.assertNotIn("OfficialJudgeClient", source)
         self.assertNotIn("OPENAI_API_KEY", source)

@@ -11,10 +11,10 @@ import threading
 import time
 from typing import Any
 
-import psutil
 
 import kernel_iteration_evidence as evidence
-import kernel_iteration_longmemeval as longmemeval
+import frozen_inputs
+import kernel_iteration_stage4_latency_data as latency_data
 import kernel_iteration_stage4_vector_runtime as vector_runtime
 import kernel_iteration_validation as validation
 
@@ -56,6 +56,8 @@ def run(
         _require(resume, "真实规模检索结果已存在；禁止随机重跑")
         value = _load_json(result_path)
         _validate_identity(value, RESULT_SCHEMA, "真实规模检索结果")
+        _require(value.get("controller_sha256") == evidence.file_sha256(Path(__file__).resolve()),
+                 "该结果属于另一执行器版本，不能接续为本版实测")
         _require(value.get("contract_identity") == contract["identity"], "真实规模检索结果合同漂移")
         _require(evidence.file_sha256(state_path) == value.get("formal_state_sha256_after"), "真实规模恢复时正式 state 漂移")
         return {**value, "path": str(result_path), "reused": True, "product_executions": 0, "vector_executions": 0}
@@ -149,7 +151,8 @@ def load_contract(suite_root: Path) -> dict[str, Any]:
     value = _load_json(suite_root / "iteration" / "v2" / "stage4-retrieval-latency-real-scale-contract.json")
     _validate_identity(value, CONTRACT_SCHEMA, "真实规模检索合同")
     _require(value.get("frozen_before_measurement") is True and value.get("candidate_results_seen") is False, "真实规模门槛未在结果前冻结")
-    _require(value.get("controller_sha256") == evidence.file_sha256(Path(__file__).resolve()), "真实规模控制器漂移")
+    frozen_inputs.read_text(suite_root.resolve().parents[2], "benchmarks/acceptance/suite/" + Path(__file__).name,
+                            str(value.get("controller_sha256", "")))
     _require(value.get("materials_identity") == load_materials(suite_root)["identity"], "真实规模材料错绑")
     return value
 
@@ -196,7 +199,7 @@ def _prepare_or_resume(
     for name, binary in binaries.items():
         for case in materials["cases"]:
             data_dir = roots[name] / str(case["case_id"]) / "ownward-data"
-            target_ids[name][str(case["case_id"])] = _prepare_case(binary, runtime, data_dir, materials, case)
+            target_ids[name][str(case["case_id"])] = _prepare_case(binary, runtime, data_dir, materials, case, historical=name == "v0")
             authority_identities[name][str(case["case_id"])] = _authority_sha256(data_dir)
     baseline_authority = next(iter(authority_identities.values()))
     _require(all(value == baseline_authority for value in authority_identities.values()), "三代真实规模权威事实不同尺")
@@ -220,13 +223,13 @@ def _prepare_or_resume(
     return value
 
 
-def _prepare_case(binary: Path, runtime: dict[str, Any], data_dir: Path, materials: dict[str, Any], case: dict[str, Any]) -> str:
+def _prepare_case(binary: Path, runtime: dict[str, Any], data_dir: Path, materials: dict[str, Any], case: dict[str, Any], *, historical: bool = False) -> str:
     environment = os.environ.copy()
     environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(runtime["embedding"])
     sources = expanded_sources(materials, case)
     data_dir.parent.mkdir(parents=True, exist_ok=True)
     asset_ids: list[str] = []
-    with longmemeval.adapter.OwnwardRuntime(binary, data_dir, environment, startup_seconds=90, operation_seconds=240) as service:
+    with latency_data.runtime_class(historical)(binary, data_dir, environment, startup_seconds=90, operation_seconds=240) as service:
         for start in range(0, len(sources), 20):
             chunk = sources[start:start + 20]
             created = service.client.call_tool("ownward_create_batch", {"items": [{
@@ -238,14 +241,17 @@ def _prepare_case(binary: Path, runtime: dict[str, Any], data_dir: Path, materia
             _require(isinstance(values, list) and len(values) == len(chunk), f"真实规模资产创建失败: {case['case_id']}")
             for value in values:
                 mutation = value.get("result") if isinstance(value, dict) and not value.get("error") else None
-                information = mutation.get("information") if isinstance(mutation, dict) else None
+                information = mutation.get("information") if historical and isinstance(mutation, dict) else mutation
                 _require(isinstance(information, dict) and isinstance(information.get("id"), str), "真实规模资产创建结果无效")
                 asset_ids.append(str(information["id"]))
         source_by_asset = {asset_id: source for asset_id, source in zip(asset_ids, sources)}
         for start in range(0, len(asset_ids), 20):
             chunk_ids = asset_ids[start:start + 20]
-            frozen = service.client.call_tool("ownward_semantic_work", {"asset_ids": chunk_ids})
-            works = frozen.get("work") if isinstance(frozen, dict) else None
+            semantic = service.client if historical else service.semantic_client
+            if historical:
+                works = semantic.call_tool("ownward_semantic_work", {"asset_ids": chunk_ids}).get("work")
+            else:
+                works = latency_data.current.native_work_batch(service, chunk_ids)
             _require(isinstance(works, list) and len(works) == len(chunk_ids), f"真实规模语义工作不完整: {case['case_id']}")
             submissions = []
             for work in works:
@@ -259,7 +265,9 @@ def _prepare_case(binary: Path, runtime: dict[str, Any], data_dir: Path, materia
                     "status": "complete",
                     "analysis": {"summary": source["headline"], "topics": [str(case["query"])[:120]], "cues": [], "inferred_contexts": [], "relations": []},
                 })
-            submitted = service.client.call_tool("ownward_semantic_submit_batch", {"submissions": submissions})
+            if not historical:
+                submissions = [latency_data.current.submission_for_runtime(service, row, work, {}) for row, work in zip(submissions, works)]
+            submitted = semantic.call_tool("ownward_semantic_submit_batch", {"submissions": submissions})
             results = submitted.get("results") if isinstance(submitted, dict) else None
             _require(isinstance(results, list) and len(results) == len(submissions) and all(isinstance(item, dict) and not item.get("error") for item in results), "真实规模语义提交失败")
     return asset_ids[int(case["target_index"]) - 1]
@@ -323,7 +331,7 @@ def _run_round(
         environment = os.environ.copy()
         environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(runtime["embedding"])
         result = []
-        with longmemeval.adapter.OwnwardRuntime(binary, root / case_id / "ownward-data", environment, startup_seconds=90, operation_seconds=60) as service:
+        with latency_data.runtime_class(name == "v0")(binary, root / case_id / "ownward-data", environment, startup_seconds=90, operation_seconds=60) as service:
             for index in range(int(schedule["warmups_per_round"]) + int(schedule["measured_repetitions_per_round"])):
                 barrier.wait(timeout=90)
                 calls: list[dict[str, Any]] = []
@@ -335,7 +343,7 @@ def _run_round(
                     if name == "v0":
                         _, trace = _retrieve_v0(service, str(case["query"]), runtime["protocol_value"])
                     else:
-                        _, trace = longmemeval.adapter.retrieve(service, str(case["query"]), runtime["protocol_value"])
+                        _, trace = latency_data.current.passive_retrieve(service, str(case["query"]), runtime["protocol_value"])
                 finally:
                     service.client = original
                 wall_ms = (time.perf_counter() - started) * 1000
@@ -482,6 +490,8 @@ def _data_identities(root: Path, materials: dict[str, Any]) -> dict[str, str]:
 
 
 def _tree_sha256(root: Path) -> str:
+    if (root / "storage.json").is_file():
+        return latency_data._tree_sha256(root)
     _require(root.is_dir(), f"真实规模数据目录不存在: {root}")
     manifest = []
     for path in sorted(root.rglob("*")):
@@ -491,6 +501,8 @@ def _tree_sha256(root: Path) -> str:
 
 
 def _authority_sha256(root: Path) -> str:
+    if (root / "storage.json").is_file():
+        return latency_data._materialized_authority_sha256(root)
     path = root / "assets" / "information.jsonl"
     _require(path.is_file(), "真实规模权威日志不存在")
     values = []
@@ -504,6 +516,8 @@ def _authority_sha256(root: Path) -> str:
 
 
 def _process_tree_working_set(pid: int) -> int:
+    import psutil
+
     if pid <= 0:
         return 0
     try:

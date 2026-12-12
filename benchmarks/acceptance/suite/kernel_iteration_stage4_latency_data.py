@@ -5,11 +5,22 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any
 
 import kernel_iteration_evidence as evidence
 import kernel_iteration_validation as validation
 import kernel_iteration_longmemeval as longmemeval
+
+BENCHMARKS = Path(__file__).resolve().parents[2]
+for path in (BENCHMARKS, BENCHMARKS / "longmemeval_s"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+from longmemeval_s import run as current
+
+
+def runtime_class(historical: bool):
+    return longmemeval.adapter.OwnwardRuntime if historical else current.OwnwardRuntime
 
 
 MATERIALS_SCHEMA = "ownward.kernel-iteration-stage4-retrieval-latency-materials/v1"
@@ -95,7 +106,7 @@ def prepare(
     for name, subject_runtime in (("current-v2", runtime), ("v0", v0_runtime)):
         for case in materials["cases"]:
             data_dir = subject_roots[name] / str(case["case_id"]) / "ownward-data"
-            _prepare_case(subject_runtime, data_dir, materials, case)
+            _prepare_case(subject_runtime, data_dir, materials, case, historical=name == "v0")
     identities = {
         name: {str(case["case_id"]): _tree_sha256(root / str(case["case_id"]) / "ownward-data") for case in materials["cases"]}
         for name, root in subject_roots.items()
@@ -135,13 +146,13 @@ def prepare(
     return {**receipt, "path": str(receipt_path), "reused": False}
 
 
-def _prepare_case(runtime: dict[str, Any], data_dir: Path, materials: dict[str, Any], case: dict[str, Any]) -> None:
+def _prepare_case(runtime: dict[str, Any], data_dir: Path, materials: dict[str, Any], case: dict[str, Any], *, historical: bool = False) -> None:
     environment = os.environ.copy()
     environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(runtime["embedding"])
     data_dir.parent.mkdir(parents=True, exist_ok=True)
     sources = expanded_sources(materials, case)
     generation = _mapping(materials, "generation")
-    with longmemeval.adapter.OwnwardRuntime(
+    with runtime_class(historical)(
         runtime["binary"], data_dir, environment, startup_seconds=60,
         # Preparation is outside the measured read-only query path.  V0 may
         # legitimately need longer than one query budget to embed an eight-
@@ -162,44 +173,49 @@ def _prepare_case(runtime: dict[str, Any], data_dir: Path, materials: dict[str, 
         asset_ids: list[str] = []
         for value in values:
             mutation = value.get("result") if isinstance(value, dict) and not value.get("error") else None
-            information = mutation.get("information") if isinstance(mutation, dict) else None
+            information = mutation.get("information") if historical and isinstance(mutation, dict) else mutation
             _require(isinstance(information, dict) and isinstance(information.get("id"), str), f"检索时延资产创建结果无效: {case['case_id']}")
             asset_ids.append(str(information["id"]))
-        _organize_assets(service, materials, case, asset_ids, sources)
+        _organize_assets(service, materials, case, asset_ids, sources, historical=historical)
 
 
-def _organize_assets(service: Any, materials: dict[str, Any], case: dict[str, Any], asset_ids: list[str], sources: list[dict[str, str]]) -> None:
-        frozen = service.client.call_tool("ownward_semantic_work", {"asset_ids": asset_ids})
-        works = frozen.get("work") if isinstance(frozen, dict) else None
-        _require(isinstance(works, list) and len(works) == len(asset_ids), f"检索时延语义工作不完整: {case['case_id']}")
-        source_by_asset = {asset_id: source for asset_id, source in zip(asset_ids, sources)}
-        submissions = []
-        for work in works:
-            asset = _mapping(work, "asset")
-            source = source_by_asset.get(str(asset.get("id", "")))
-            _require(source is not None, f"检索时延语义工作资产错绑: {case['case_id']}")
-            submissions.append({
-                "schema": "ownward.semantic-submission/v1",
-                "work_id": work["id"],
-                "asset_id": asset["id"],
-                "asset_revision": asset["revision"],
-                "capability": {"id": "codex", "version": "gpt-5.6-luna", "execution": "longmemeval-s"},
-                "status": "complete",
-                "analysis": {
-                    "summary": source["headline"],
-                    "topics": [str(case["shared_phrase"])[:120]],
-                    "cues": [],
-                    "inferred_contexts": [],
-                    "relations": [],
-                },
-            })
-        submitted = service.client.call_tool("ownward_semantic_submit_batch", {"submissions": submissions})
-        results = submitted.get("results") if isinstance(submitted, dict) else None
-        _require(
-            isinstance(results, list) and len(results) == len(submissions)
-            and all(isinstance(item, dict) and not item.get("error") and _mapping(item, "organization").get("status") == "ready" for item in results),
-            f"检索时延派生表示准备失败: {case['case_id']}",
-        )
+def _organize_assets(service: Any, materials: dict[str, Any], case: dict[str, Any], asset_ids: list[str], sources: list[dict[str, str]], *, historical: bool = False) -> None:
+    client = service.client if historical else service.semantic_client
+    if historical:
+        works = client.call_tool("ownward_semantic_work", {"asset_ids": asset_ids}).get("work")
+    else:
+        works = current.native_work_batch(service, asset_ids)
+    _require(isinstance(works, list) and len(works) == len(asset_ids), f"检索时延语义工作不完整: {case['case_id']}")
+    source_by_asset = {asset_id: source for asset_id, source in zip(asset_ids, sources)}
+    submissions = []
+    for work in works:
+        asset = _mapping(work, "asset")
+        source = source_by_asset.get(str(asset.get("id", "")))
+        _require(source is not None, f"检索时延语义工作资产错绑: {case['case_id']}")
+        submissions.append({
+            "schema": "ownward.semantic-submission/v1",
+            "work_id": work["id"],
+            "asset_id": asset["id"],
+            "asset_revision": asset["revision"],
+            "capability": {"id": "codex", "version": "gpt-5.6-luna", "execution": "longmemeval-s"},
+            "status": "complete",
+            "analysis": {
+                "summary": source["headline"],
+                "topics": [str(case["shared_phrase"])[:120]],
+                "cues": [],
+                "inferred_contexts": [],
+                "relations": [],
+            },
+        })
+    if not historical:
+        submissions = [current.submission_for_runtime(service, row, work, {}) for row, work in zip(submissions, works)]
+    submitted = client.call_tool("ownward_semantic_submit_batch", {"submissions": submissions})
+    results = submitted.get("results") if isinstance(submitted, dict) else None
+    _require(
+        isinstance(results, list) and len(results) == len(submissions)
+        and all(isinstance(item, dict) and not item.get("error") and _mapping(item, "organization").get("status") == ("ready" if historical else "organized") for item in results),
+        f"检索时延派生表示准备失败: {case['case_id']}",
+    )
 
 
 def _validate_receipt(
@@ -289,16 +305,13 @@ def _sqlite_logical_sha256(db_path: Path) -> str:
             "assets": _dump_table("assets"),
             "asset_originals": _dump_table("asset_originals"),
             "source_epochs": _dump_table("source_epochs"),
-            "control_records": _dump_table("control_records"),
             "access_header": _dump_table("access_header"),
-            "access_principals": _dump_table("access_principals"),
             "authority_header": _dump_table("authority_header"),
-            "authority_items": _dump_table("authority_items"),
             "semantic_jobs": _dump_table("semantic_jobs"),
-            "owner_drafts": _dump_table("owner_drafts"),
-            "owner_draft_grants": _dump_table("owner_draft_grants"),
-            "forget_operations": _dump_table("forget_operations"),
-            "forget_targets": _dump_table("forget_targets"),
+            "purge_operations": _dump_table("purge_operations"),
+            "purge_targets": _dump_table("purge_targets"),
+            "operation_receipts": _dump_table("operation_receipts"),
+            "receipt_assets": _dump_table("receipt_assets"),
             "lexical_documents": _dump_table("lexical_documents"),
             "lexical_payload_ids": _dump_table("lexical_payload_ids"),
             "lexical_contexts": _dump_table("lexical_contexts"),
@@ -331,7 +344,6 @@ def _sqlite_logical_sha256(db_path: Path) -> str:
                     ("organization_contexts", "organization"),
                     ("dependencies", "organization"),
                     ("graph_links", "organization"),
-                    ("graph_explicit", "organization"),
                     ("graph_units", "organization"),
                     ("graph_names", "organization"),
                     ("vectors", "organization"),
@@ -341,7 +353,7 @@ def _sqlite_logical_sha256(db_path: Path) -> str:
             else:
                 for child_tbl in (
                     "organization_headers", "organization_chunks", "organization_contexts",
-                    "dependencies", "graph_links", "graph_explicit", "graph_units", "graph_names", "vectors",
+                    "dependencies", "graph_links", "graph_units", "graph_names", "vectors",
                 ):
                     snapshot[child_tbl] = []
         raw_encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -378,7 +390,7 @@ def _materialized_authority_sha256(root: Path) -> str:
         try:
             cur = conn.cursor()
             rows = list(cur.execute(
-                "SELECT id, revision, kind, payload FROM assets WHERE deleted = 0 ORDER BY id"
+                "SELECT id, revision, kind, payload FROM live_assets ORDER BY id"
             ))
             values = []
             for _aid, rev, kind, payload_id in rows:

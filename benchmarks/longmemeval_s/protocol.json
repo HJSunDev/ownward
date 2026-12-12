@@ -12,7 +12,7 @@
     "capability_source": "codex",
     "create_batch_size": 20,
     "semantic_batch_size": 20,
-    "semantic_input_representation": "ownward.semantic-deduplicated-body-table/v1",
+    "semantic_input_representation": "ownward.semantic-work/v1",
     "semantic_context_window_tokens": 1050000,
     "semantic_analysis_input_token_upper_bound": 850000,
     "semantic_analysis_output_token_upper_bound": 120000,

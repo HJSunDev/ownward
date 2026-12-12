@@ -10,6 +10,7 @@ import kernel_iteration_candidate_system_budget as system_candidate
 import frozen_inputs
 import kernel_iteration_evidence as evidence
 import kernel_iteration_stage4_latency_real_scale as real_scale
+import kernel_iteration_stage4_latency_data as latency_data
 import kernel_iteration_validation as validation
 
 
@@ -173,6 +174,10 @@ def _prepare_candidate_data(
     for case in materials["cases"]:
         data_dir = candidate_root / str(case["case_id"]) / "ownward-data"
         lock_path = data_dir / "assets" / ".ownward.lock"
+        if (data_dir / "storage.json").is_file():
+            _require(not (data_dir / "runtime" / "mcp-service.json").exists(),
+                     "候选复制需要已停止的资料库")
+            continue
         control_path = data_dir / "authority" / "control.json"
         if lock_path.exists():
             lock_path.unlink()
@@ -184,7 +189,7 @@ def _prepare_candidate_data(
         data_dir = candidate_root / str(case["case_id"]) / "ownward-data"
         environment = os.environ.copy()
         environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(runtime["embedding"])
-        with real_scale.longmemeval.adapter.OwnwardRuntime(binary, data_dir, environment, startup_seconds=90, operation_seconds=60) as service:
+        with latency_data.runtime_class(not (data_dir / "storage.json").is_file())(binary, data_dir, environment, startup_seconds=90, operation_seconds=60) as service:
             rules = service.client.call_tool("ownward_rules", {})
             _require(isinstance(rules, dict), "系统线程预算候选控制初始化失败")
     _require(_payload_identities(candidate_root, materials) == source_payload, "系统线程预算候选控制初始化改写了权威资产或派生记录")
@@ -239,7 +244,6 @@ def _payload_identities(root: Path, materials: dict[str, Any]) -> dict[str, str]
             db_path = data_dir / "stores" / store_id / "ownward.sqlite"
             marker_path = data_dir / "assets" / "manifest.json"
             _require(db_path.is_file() and marker_path.is_file(), "系统线程预算 SQLite prepared payload 缺失")
-            import kernel_iteration_stage4_latency_data as latency_data
             entries = [
                 {"path": "storage.json", "size": storage_ptr.stat().st_size, "sha256": evidence.file_sha256(storage_ptr)},
                 {"path": "assets/manifest.json", "size": marker_path.stat().st_size, "sha256": evidence.file_sha256(marker_path)},

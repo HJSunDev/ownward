@@ -112,6 +112,33 @@ def _mapping(value: dict[str, Any], key: str) -> dict[str, Any]:
 def _frozen_product_context_prompt(module: Any, case: dict[str, Any], question_root: Path) -> str:
     retrieval_document = _load_json(question_root / "retrieval.json")
     retrieval = _mapping(retrieval_document, "retrieval")
+    # Current reader checkpoints store the exact public result, including bounded
+    # text, revision, corrections and basis. A later library revision cannot
+    # reconstruct what the reader actually received.
+    captured = []
+    native = False
+    for call in retrieval.get("selection_steps", []):
+        if not call.get("success") or not isinstance(call.get("result"), dict):
+            continue
+        result = call["result"]
+        name = call.get("tool")
+        if name == "ownward_read" and "returned_runes" in result:
+            native = True
+            rows = [(result.get("id"), result)]
+        elif name == "ownward_evidence_read" and isinstance(result.get("items"), list):
+            native = True
+            rows = [(item.get("source_id"), item) for item in result["items"] if not item.get("error")]
+        elif name == "ownward_search" and any("usable_directly" in hit for hit in result.get("results", [])):
+            native = True
+            rows = [(hit.get("id"), hit) for hit in result["results"] if hit.get("usable_directly")]
+        else:
+            continue
+        for source, item in rows:
+            if source and item.get("basis"):
+                captured.append({"id": source, "content": json.dumps(item, ensure_ascii=False)})
+    if native:
+        _require(bool(captured), "公开取证记录缺少可核验的原文")
+        return str(module._answer_prompt(case, captured))
     _require(not retrieval.get("evidence_read_ids"), "冻结产品上下文暂不支持缺少原文快照的细粒度证据读取")
     read_paths = retrieval.get("read_paths")
     _require(isinstance(read_paths, list) and read_paths, "冻结产品上下文缺少读取轨迹")

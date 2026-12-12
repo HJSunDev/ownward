@@ -343,14 +343,7 @@ def validate_config(config: dict[str, Any]) -> None:
         candidate = _mapping(config, "candidate")
         for name in ("binary", "embedding_bundle_dir"):
             _require(isinstance(candidate.get(name), str) and candidate[name].strip(), f"执行配置缺少 candidate.{name}")
-        representation = candidate.get("semantic_representation")
-        if representation is not None:
-            _require(isinstance(representation, dict), "候选语义表示声明无效")
-            _require(set(representation) == {"manifest", "identity", "composition_identity", "semantic_component_identity"}, "候选语义表示声明字段漂移")
-            representation_path = Path(str(representation["manifest"])).resolve()
-            _require(representation_path.is_file(), "候选语义表示清单不存在")
-            representation_value = load_json(representation_path)
-            _require(representation_value.get("identity") == representation["identity"], "候选语义表示清单身份错绑")
+        _require("semantic_representation" not in candidate, "现役候选的语义契约由自身 MCP 服务发布")
         runtime_identity = candidate.get("runtime_identity")
         component_manifest = candidate.get("component_manifest")
         if runtime_identity is not None or component_manifest is not None:
@@ -465,14 +458,6 @@ def _input_manifest(suite_root: Path, config: dict[str, Any], scope: str) -> dic
             {"id": "longmemeval_s.data", "name": data.name, "sha256": sha256(data)},
             {"id": "longmemeval_s.protocol", "name": protocol_path.name, "sha256": sha256(protocol_path)},
         ]
-        representation = _mapping(config, "candidate").get("semantic_representation")
-        if isinstance(representation, dict):
-            representation_path = Path(str(representation["manifest"])).resolve()
-            result["external_files"].append({
-                "id": "longmemeval_s.semantic_representation",
-                "name": representation_path.name,
-                "sha256": sha256(representation_path),
-            })
         common_protocol = {
             "official_code_revision": LONGMEMEVAL_S_CODE_REVISION,
             "official_data_revision": LONGMEMEVAL_S_DATA_REVISION,
@@ -515,7 +500,7 @@ def _tool_manifest(suite_root: Path, scope: str, config: dict[str, Any] | None =
         "frontier": [suite_root / name for name in ("execution_frontier.py", "frontier.py", "execution_support.py", "evidence.py", "contract.py", "materials.py", "process_control.py")] + [repository / "cmd" / "ownward-frontier" / "main.go"],
         "core": [suite_root / name for name in ("execution_core.py", "execution_support.py", "evidence.py", "contract.py", "materials.py", "process_control.py")] + [suite_root / "adapters" / "core" / "verify.py", repository / "benchmarks" / "support" / "ownward_mcp.py"],
         "product": [],
-        "community": [suite_root / name for name in ("execution_community.py", "community.py", "evidence.py", "contract.py", "materials.py", "process_control.py")] + [repository / "benchmarks" / "longmemeval_s" / name for name in ("run.py", "external_intelligence_runtime.py", "semantic_representation.py", "environment.py", "protocol.json", "constraints.txt")] + [repository / "benchmarks" / "support" / name for name in ("external_intelligence.py", "ownward_mcp.py")],
+        "community": [suite_root / name for name in ("execution_community.py", "community.py", "evidence.py", "contract.py", "materials.py", "process_control.py")] + [repository / "benchmarks" / "longmemeval_s" / name for name in ("run.py", "external_intelligence_runtime.py", "environment.py", "protocol.json", "constraints.txt")] + [repository / "benchmarks" / "support" / name for name in ("external_intelligence.py", "ownward_mcp.py")],
     }[scope]
     if scope == "community":
         section = _mapping(config, "community") if config is not None else {}
@@ -776,7 +761,8 @@ def _executable_command(path: Path) -> list[str]:
 
 def _require_isolated_path(path: Path, label: str) -> None:
     if os.name == "nt":
-        _require(bool(path.drive) and path.drive.lower() != Path.home().drive.lower(), f"{label}不得位于系统盘")
+        system_drive = Path(os.environ.get("SystemRoot", r"C:\Windows")).drive.casefold()
+        _require(bool(path.drive) and path.drive.casefold() != system_drive, f"{label}不得位于系统盘")
     else:
         _require(path.is_absolute(), f"{label}必须使用绝对路径")
 

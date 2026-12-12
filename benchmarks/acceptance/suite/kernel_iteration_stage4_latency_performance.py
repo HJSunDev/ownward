@@ -10,7 +10,6 @@ import time
 from typing import Any
 
 import kernel_iteration_evidence as evidence
-import kernel_iteration_longmemeval as longmemeval
 import kernel_iteration_stage4_latency_data as latency_data
 import kernel_iteration_validation as validation
 
@@ -189,7 +188,7 @@ def _run_round(name: str, runtime: dict[str, Any], root: Path, cases: dict[str, 
         environment = os.environ.copy()
         environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(runtime["embedding"])
         result: list[dict[str, Any]] = []
-        with longmemeval.adapter.OwnwardRuntime(
+        with latency_data.runtime_class(name == "v0")(
             runtime["binary"], data_dir, environment, startup_seconds=60,
             operation_seconds=float(runtime["protocol_value"]["retrieval"]["query_timeout_seconds"]),
         ) as service:
@@ -204,7 +203,7 @@ def _run_round(name: str, runtime: dict[str, Any], root: Path, cases: dict[str, 
                     if name == "v0":
                         _, trace = _retrieve_v0(service, question, runtime["protocol_value"])
                     else:
-                        _, trace = longmemeval.adapter.retrieve(service, question, runtime["protocol_value"])
+                        _, trace = latency_data.current.passive_retrieve(service, question, runtime["protocol_value"])
                 finally:
                     service.client = original
                 wall_ms = (time.perf_counter() - started) * 1000

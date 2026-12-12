@@ -125,11 +125,9 @@ class PreparationProtocolTests(unittest.TestCase):
         before = product.semantic_implementation_identity()
         stages = product.stage_dependency_identities(**arguments)
         getsource = inspect.getsource
-        callees = (capability.__init__, capability.semantic_contract.fget,
-                   capability.semantic_prompt, capability.semantic_output_reservation,
-                   capability.semantic_output_upper_bound, capability.semantic_instruction_text,
-                   capability.encoded_semantic_input, capability.validate_encoded_semantic_input,
-                   capability.semantic_fact_identity, capability._invoke, product._semantic_analysis_units,
+        callees = (product.native_work, product.native_pages, product.semantic_inputs,
+                   product.submission_for_runtime, product.semantic_analysis_units,
+                   capability.semantic_prompt, capability.semantic_request, capability._invoke,
                    product.validate_structured_output)
         for changed in callees:
             with self.subTest(callee=changed.__qualname__), mock.patch.object(inspect, "getsource",
@@ -208,7 +206,6 @@ class PreparationProtocolTests(unittest.TestCase):
 
     def test_preparation_dependencies_bind_protocol_implementation_without_invalidating_on_concurrency(self):
         repo = Path(__file__).resolve().parents[2]
-        contract_path = repo / "manifests/kernel-candidates/v2/source-ownership/semantic-representation.json"
         protocol = subject.product.load_json(repo / "benchmarks/longmemeval_s/protocol.json")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -230,12 +227,12 @@ class PreparationProtocolTests(unittest.TestCase):
             ):
                 dep_a = subject.build_preparation_dependencies(
                     dataset_hash="d" * 64, ownward_binary=ownward_bin, embedding=embedding,
-                    contract_path=contract_path, protocol=protocol, ext_config=ext_config,
+                    protocol=protocol, ext_config=ext_config,
                     external_slots=8, worker_processes=1,
                 )
                 dep_b = subject.build_preparation_dependencies(
                     dataset_hash="d" * 64, ownward_binary=ownward_bin, embedding=embedding,
-                    contract_path=contract_path, protocol=protocol, ext_config=ext_config,
+                    protocol=protocol, ext_config=ext_config,
                     external_slots=16, worker_processes=1,
                 )
             # Pure concurrency change preserves material reuse when preparation_uses_entry_identity is True
@@ -250,7 +247,7 @@ class PreparationProtocolTests(unittest.TestCase):
             ):
                 dep_c = subject.build_preparation_dependencies(
                     dataset_hash="d" * 64, ownward_binary=ownward_bin, embedding=embedding,
-                    contract_path=contract_path, protocol=protocol, ext_config=ext_config,
+                    protocol=protocol, ext_config=ext_config,
                     external_slots=8, worker_processes=1,
                 )
             self.assertNotEqual(subject.product.canonical_sha256(dep_a), subject.product.canonical_sha256(dep_c))

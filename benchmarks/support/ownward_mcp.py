@@ -35,11 +35,16 @@ _ISOLATED_ACCOUNT_KEYS = (
 )
 
 
+def _isolated_process_settings(base: Mapping[str, str]) -> dict[str, str]:
+    # The harness owns organization work. Host settings must not start a second executor.
+    return {key: value for key, value in base.items()
+            if key.upper() != "OWNWARD_DATA_DIR" and not key.upper().startswith("OWNWARD_ORGANIZATION_")}
+
+
 def isolated_account_environment(base_environment: Mapping[str, str], account_root: Path) -> dict[str, str]:
     resolved_root = account_root.resolve()
     resolved_root.mkdir(parents=True, exist_ok=True)
-    env = dict(base_environment)
-    env.pop("OWNWARD_DATA_DIR", None)
+    env = _isolated_process_settings(base_environment)
     for key in _ISOLATED_ACCOUNT_KEYS:
         subdir = resolved_root / key
         subdir.mkdir(parents=True, exist_ok=True)
@@ -101,14 +106,25 @@ def _control_json_request(
         conn.close()
 
 
+def _loopback_endpoint(endpoint: str):
+    parsed = urlsplit(endpoint)
+    try:
+        valid = (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+                 and parsed.username is None and parsed.password is None and bool(parsed.port)
+                 and not parsed.fragment)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise MCPError("Ownward MCP endpoint must be an explicit loopback HTTP endpoint")
+    return parsed
+
+
 def _fetch_operation_generation(
     endpoint: str,
     bearer_token: str,
     timeout_seconds: float,
 ) -> int:
-    parsed = urlsplit(endpoint)
-    if parsed.hostname is None or parsed.port is None:
-        return 0
+    parsed = _loopback_endpoint(endpoint)
     gen_status, gen_body = _control_json_request(
         parsed.hostname,
         parsed.port,
@@ -133,7 +149,7 @@ def product_instructions(client: Any) -> str:
     return instructions
 
 
-_ASSET_MUTATION_TOOLS = frozenset({"ownward_create", "ownward_create_batch", "ownward_update"})
+_ASSET_MUTATION_TOOLS = frozenset({"ownward_create", "ownward_create_batch", "ownward_update", "ownward_curate", "ownward_purge"})
 
 
 class StreamableHTTPClient:
@@ -148,9 +164,7 @@ class StreamableHTTPClient:
         self.timeout_seconds = timeout_seconds
         self.bearer_token = bearer_token
         self.operation_generation = operation_generation
-        parsed = urlsplit(endpoint)
-        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.port is None:
-            raise MCPError("Ownward MCP endpoint must be an explicit loopback HTTP endpoint")
+        parsed = _loopback_endpoint(endpoint)
         self._host = parsed.hostname
         self._port = parsed.port
         self._path = parsed.path or "/"
@@ -260,9 +274,9 @@ class StreamableHTTPClient:
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         extra: dict[str, str] | None = None
-        if name in _ASSET_MUTATION_TOOLS and self.operation_generation > 0:
+        if name in _ASSET_MUTATION_TOOLS and self.operation_generation > 0 and not (name == "ownward_purge" and arguments.get("action") == "status"):
             extra = {
-                "X-Ownward-Operation": secrets.token_hex(24),
+                "X-Ownward-Operation": arguments.get("client_operation_id") or secrets.token_hex(24),
                 "X-Ownward-Generation": str(self.operation_generation),
             }
         result = self._request("tools/call", {"name": name, "arguments": arguments}, extra_headers=extra)
@@ -326,6 +340,8 @@ class OwnwardRuntime:
         self.operation_seconds = operation_seconds
         self.process: subprocess.Popen[str] | None = None
         self.client: StreamableHTTPClient | None = None
+        self.semantic_client: StreamableHTTPClient | None = None
+        self.semantic_leases: dict[str, str] = {}
         self.binding: RuntimeBinding | None = None
         self._stderr: list[str] = []
         self._stderr_thread: threading.Thread | None = None
@@ -339,7 +355,7 @@ class OwnwardRuntime:
 
     def _prepare_runtime_environment(self) -> dict[str, str]:
         if _has_explicit_isolated_account_root(self.environment):
-            self._runtime_environment = dict(self.environment)
+            self._runtime_environment = _isolated_process_settings(self.environment)
             return self._runtime_environment
         self.data_directory.parent.mkdir(parents=True, exist_ok=True)
         self._owned_account_root = Path(
@@ -420,7 +436,10 @@ class OwnwardRuntime:
                     endpoint = str(metadata.get("endpoint", "")).strip()
                 break
             if not endpoint.startswith("http://127.0.0.1:"):
-                raise MCPError(f"Ownward MCP did not publish a loopback endpoint: {output[-2000:]}")
+                raise MCPError("Ownward MCP did not publish a loopback endpoint")
+            parsed = _loopback_endpoint(endpoint)
+            if parsed.path != "/mcp" or parsed.query:
+                raise MCPError("Ownward did not publish the MCP route")
             operation_generation = _fetch_operation_generation(
                 endpoint,
                 self._bearer_token,
@@ -432,6 +451,7 @@ class OwnwardRuntime:
                 self._bearer_token,
                 operation_generation=operation_generation,
             )
+            self.semantic_client = self.client
         except BaseException:
             self.close()
             raise
@@ -439,6 +459,17 @@ class OwnwardRuntime:
         return self
 
     def close(self) -> None:
+        if self.semantic_client is not None:
+            for asset, token in self.semantic_leases.items():
+                try:
+                    self.semantic_client.call_tool("ownward_semantic_jobs", {
+                        "action": "release", "asset_id": asset, "lease": token,
+                    })
+                except (MCPError, OSError):
+                    # The isolated process is stopped below. A lost grant also expires in storage.
+                    pass
+            self.semantic_leases.clear()
+            self.semantic_client = None
         if self.client is not None:
             self.client.close()
             self.client = None
@@ -446,6 +477,18 @@ class OwnwardRuntime:
         self.process = None
         try:
             if process is not None:
+                if process.poll() is None and self.binding is not None:
+                    # Stop the private service through its control route so the model
+                    # child releases its mapped files before the fixture is removed.
+                    try:
+                        subprocess.run(
+                            [str(self.binary), "stop", "--data-dir", str(self.data_directory)],
+                            env=self.runtime_environment, timeout=15, check=False,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
                 if process.poll() is None:
                     if os.name == "nt":
                         subprocess.run(

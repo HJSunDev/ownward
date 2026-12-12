@@ -1,10 +1,10 @@
 # 信息使用能力的持续探索方法
 
-目标与职责以[产品需求](../product/requirements.md#信息使用能力)为准；本文只规定如何高效发现、验证和取舍实现路径，不预定产品形态。结果统一进入[探索记录](../research/information-use-exploration.md)，待处理问题与续跑位置由[问题收集文档](../tasks/archive/final-test-continuation-issues.md)维护。
+目标与职责以[产品需求](../product/requirements.md#信息使用能力)为准。实验结果进入[探索记录](../research/information-use-exploration.md)，未解决事项按[工程待办](../workbench/engineering-backlog.md)与当前专项接续。是否取到证据以实际工具调用、返回、原文直取及显式读取消耗为准。
 
 ## 组件迭代基线与固定保底集
 
-以已验证的[信息使用组件](../../integrations/python/ownward_information_use.py)为基线迭代；固定防退化集为 **82、114、116、123、361、370，共6题**，只维护这一套组件保底集。基线验证日期为2026-09-08，六题均通过；具体实现、运行与验证边界见[验证记录](../research/information-use-exploration.md#2026-09-08低效推演专项)。
+以现行[信息使用契约](../modules/information-use/README.md)和[实际调用记录](../../benchmarks/longmemeval_s/run.py)核对迭代效果。固定防退化集为 **82、114、116、123、361、370，共6题**，只维护这一套组件保底集。基线验证日期为2026-09-08，六题均通过；具体实现、运行与验证边界见[验证记录](../research/information-use-exploration.md#2026-09-08低效推演专项)。
 
 | 固定题目 | 保底能力 | 已通过的任务结果 |
 | --- | --- | --- |

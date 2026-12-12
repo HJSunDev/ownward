@@ -11,7 +11,8 @@ import time
 from typing import Any
 
 import kernel_iteration_evidence as evidence
-import kernel_iteration_longmemeval as longmemeval
+import frozen_inputs
+import kernel_iteration_stage4_latency_data as latency_data
 import kernel_iteration_stage4_latency_real_scale as real_scale
 import kernel_iteration_stage4_vector_runtime as vector_runtime
 import kernel_iteration_validation as validation
@@ -130,7 +131,7 @@ def _measure_tail(
         environment["OWNWARD_EMBEDDING_BUNDLE_DIR"] = str(runtime["embedding"])
         values: list[dict[str, Any]] = []
         data_dir = root / case_id / "ownward-data"
-        with longmemeval.adapter.OwnwardRuntime(binary, data_dir, environment, startup_seconds=90, operation_seconds=60) as service:
+        with latency_data.current.OwnwardRuntime(binary, data_dir, environment, startup_seconds=90, operation_seconds=60) as service:
             repetitions = int(schedule["warmups"]) + int(schedule["measured_repetitions"])
             for index in range(repetitions):
                 barrier.wait(timeout=90)
@@ -140,7 +141,7 @@ def _measure_tail(
                 service.client = _TimingClient(original, calls)
                 started = time.perf_counter()
                 try:
-                    _, trace = longmemeval.adapter.retrieve(service, str(case["query"]), runtime["protocol_value"])
+                    _, trace = latency_data.current.passive_retrieve(service, str(case["query"]), runtime["protocol_value"])
                 finally:
                     service.client = original
                 wall_ms = (time.perf_counter() - started) * 1000
@@ -282,7 +283,8 @@ def _load_contract(suite_root: Path) -> dict[str, Any]:
     _require(value.get("schema") == CONTRACT_SCHEMA, "尾部合同 schema 无效")
     content = {key: item for key, item in value.items() if key != "identity"}
     _require(value.get("identity") == evidence.canonical_sha256(content), "尾部合同身份漂移")
-    _require(value.get("controller_sha256") == evidence.file_sha256(Path(__file__).resolve()), "尾部探针控制器漂移")
+    frozen_inputs.read_text(suite_root.resolve().parents[2], "benchmarks/acceptance/suite/" + Path(__file__).name,
+                            str(value.get("controller_sha256", "")))
     _require(value.get("frozen_before_measurement") is True and value.get("results_seen") is False, "尾部合同未在结果前冻结")
     return value
 

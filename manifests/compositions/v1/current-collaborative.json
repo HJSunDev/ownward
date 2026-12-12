@@ -48,11 +48,6 @@
           "sha256": "cca50595fc2a1ac874c63a49df3834eba90bfac309eae3af0d05447cb4f0a559"
         },
         {
-          "name": "integrations-python-ownward_information_use-py",
-          "path": "integrations/python/ownward_information_use.py",
-          "sha256": "b12d2d3e8923049592d442a3ea51d704404db73e6d0aade99912e01be0732880"
-        },
-        {
           "name": "internal-adapter-mcpserver-streaming-go",
           "path": "internal/adapter/mcpserver/streaming.go",
           "sha256": "3a629d85e3bf0676f37867d275300eee535b23ceb243b10b8b035f430ca19281"
@@ -146,7 +141,7 @@
           "identity": "b5841170c584e74109557b08d8f921529e5bcb7f8cf1399d77e534d32124a934"
         }
       ],
-      "identity": "962474b5d9715cecc00a88cbbb47348d7fa36381f223615548c36b49019a5695"
+      "identity": "85b8858ab0a3a83fb2248a05244aba7fe17662472eb79c59a47d5f8822ba6677"
     },
     {
       "role": "assembly",
@@ -234,7 +229,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "962474b5d9715cecc00a88cbbb47348d7fa36381f223615548c36b49019a5695"
+          "identity": "85b8858ab0a3a83fb2248a05244aba7fe17662472eb79c59a47d5f8822ba6677"
         },
         {
           "role": "authority-substrate",
@@ -257,7 +252,7 @@
           "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
         }
       ],
-      "identity": "18f76089ca17dee490ea2e45917abf81fb36193616ee4b2bfedb13d37bd34e1d"
+      "identity": "dbecbdcf88f18dd3b96cdc9e74e100b08ef9610853076eef46402432c80cbf14"
     },
     {
       "role": "authority-substrate",
@@ -1231,7 +1226,7 @@
       "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
     }
   ],
-  "identity": "115aaf3f760d139fc984ba223c680bdd8f3742f4f16f35c06e11ff023a103261",
+  "identity": "f5f23b504d3713ed9e543e72bcc30ff1d21c8e9d50b0bbebb76b65c32296a748",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8"
   }

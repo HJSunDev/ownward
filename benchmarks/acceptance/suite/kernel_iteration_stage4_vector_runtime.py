@@ -16,7 +16,6 @@ import time
 from typing import Any
 from urllib import request
 
-import psutil
 
 import kernel_iteration_evidence as evidence
 import kernel_iteration_validation as validation
@@ -181,6 +180,8 @@ class _Server:
     def _sample_memory(self) -> None:
         if self.process is None:
             return
+        import psutil
+
         try:
             memory = psutil.Process(self.process.pid).memory_info()
             current = int(getattr(memory, "peak_wset", memory.rss))
