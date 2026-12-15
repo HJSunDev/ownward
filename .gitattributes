@@ -1,5 +1,8 @@
 * text=auto
 *.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+*.patch text eol=lf
 *.py text eol=lf
 *.json text eol=lf
 *.jsonl text eol=lf

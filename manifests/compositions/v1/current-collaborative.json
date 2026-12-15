@@ -134,14 +134,14 @@
       "dependencies": [
         {
           "role": "kernel",
-          "identity": "879ddd907eb8478bc55025f8535f33f23374db9bb45b54e41a28ec3bb3f3c224"
+          "identity": "336b87f3e1c05c00a7d5ffdacfca06114aaced8e310d11c04cfb76feb351e299"
         },
         {
           "role": "product-rules",
           "identity": "47979a1dbe0e6649845a6dd2c960dd4721da82c801e9fdb2e7011dcd2aa9433f"
         }
       ],
-      "identity": "a5c6de6b99058621d867a65d3a6d5dc429bdc0d7ede852944f8d92351213b3b7"
+      "identity": "41d820c44df1b8cbc47fc03d27a92d749aa6d9c4f83846ea7f6f41d50a768cfb"
     },
     {
       "role": "assembly",
@@ -176,12 +176,12 @@
         {
           "name": "go-mod",
           "path": "go.mod",
-          "sha256": "6a9ae4c0440e769d55b207a3d767d40f7e96b0a53c20f74c6ff8f7fd2816d998"
+          "sha256": "dd662eb8b969f7a4f0033c6063ccbfce6c1b3bda20188290d60ced093608f95e"
         },
         {
           "name": "go-sum",
           "path": "go.sum",
-          "sha256": "87ae6d8247d8a6a67e3c353edfadf7cda1557904c4d4ed516eedd3940c069a18"
+          "sha256": "43ee2e00b0c0d86a2b96d4079e3412f9bdec3121f69350a7023399f6b535d978"
         },
         {
           "name": "internal-assembly-bounded-go",
@@ -229,7 +229,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "a5c6de6b99058621d867a65d3a6d5dc429bdc0d7ede852944f8d92351213b3b7"
+          "identity": "41d820c44df1b8cbc47fc03d27a92d749aa6d9c4f83846ea7f6f41d50a768cfb"
         },
         {
           "role": "authority-substrate",
@@ -237,7 +237,7 @@
         },
         {
           "role": "kernel",
-          "identity": "879ddd907eb8478bc55025f8535f33f23374db9bb45b54e41a28ec3bb3f3c224"
+          "identity": "336b87f3e1c05c00a7d5ffdacfca06114aaced8e310d11c04cfb76feb351e299"
         },
         {
           "role": "product-rules",
@@ -249,10 +249,10 @@
         },
         {
           "role": "vector",
-          "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
+          "identity": "1c3e259d377cc412a9a7456bbc79a81e11d51a6939ba8743c4f4b318f8393aef"
         }
       ],
-      "identity": "6989a17d1f2be1de23b81443e743e46e882162d1682172f3081502c001aeccd4"
+      "identity": "2bdf30cf1af8b0737295bd70ba6bfad12e78e0ad3a786405d6ce3b08ed037867"
     },
     {
       "role": "authority-substrate",
@@ -938,10 +938,10 @@
         },
         {
           "role": "vector",
-          "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
+          "identity": "1c3e259d377cc412a9a7456bbc79a81e11d51a6939ba8743c4f4b318f8393aef"
         }
       ],
-      "identity": "879ddd907eb8478bc55025f8535f33f23374db9bb45b54e41a28ec3bb3f3c224"
+      "identity": "336b87f3e1c05c00a7d5ffdacfca06114aaced8e310d11c04cfb76feb351e299"
     },
     {
       "role": "product-rules",
@@ -1212,7 +1212,7 @@
         {
           "name": "third_party-llama-cpp-embedding-allocation-patch",
           "path": "third_party/llama.cpp/embedding-allocation.patch",
-          "sha256": "d908a661847799769a707a237d9f96fc1af3d4cf12401e3032a9d63493d72240"
+          "sha256": "e7f75b2c9b37f9c6067a593e8aaf3935e40d2930b9605efa2db6036ab2a89ef9"
         }
       ],
       "config": {
@@ -1222,10 +1222,10 @@
         "space": "emb_3ea351940b656cd8366a5581c2758852"
       },
       "dependencies": [],
-      "identity": "3e2a62c5748779e9dea979521bd52d5c58197c5d7975cf563de7ecb0c8fbcad4"
+      "identity": "1c3e259d377cc412a9a7456bbc79a81e11d51a6939ba8743c4f4b318f8393aef"
     }
   ],
-  "identity": "80471a7a637a593c1f40c3d9edcfc4cd32ff61c4b3654cefb95f164cda8a5450",
+  "identity": "68334ea1a5a465b432596029bc469da7f424123e09dbc8ee87a77fc722d49e92",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8"
   }
