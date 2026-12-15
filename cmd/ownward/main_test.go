@@ -354,9 +354,6 @@ func buildIsolatedRelease(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := composition.Verify(repository, manifest); err != nil {
-		t.Fatalf("source composition was not build-ready: %v", err)
-	}
 	vectorManifest := ""
 	for _, component := range manifest.Components {
 		if component.Role != "vector" {
@@ -371,10 +368,15 @@ func buildIsolatedRelease(t *testing.T) (string, string) {
 	if vectorManifest == "" {
 		t.Fatal("source composition did not bind the packaged vector manifest")
 	}
-	if _, err := os.Stat(vectorManifest); os.IsNotExist(err) {
+	// A source checkout has no bundle. Once its directory exists, even a missing
+	// manifest is a broken release input and must fail full verification.
+	if _, err := os.Lstat(filepath.Dir(vectorManifest)); os.IsNotExist(err) {
 		t.Skip("frozen release vector artifacts are not available in this checkout")
 	} else if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := composition.Verify(repository, manifest); err != nil {
+		t.Fatalf("source composition was not build-ready: %v", err)
 	}
 	releaseRoot, err := os.MkdirTemp(filepath.Dir(repository), ".ownward-release-isolation-*")
 	if err != nil {

@@ -307,11 +307,31 @@ func verifyComponentContracts(generation string, component composition.Component
 // deliberately read-only and never treats control-state activation as
 // candidate qualification.
 func VerifyFrozenBaseline(repository, baselinePath string, catalog Catalog) error {
-	if _, err := Verify(catalog); err != nil {
-		return err
-	}
 	root, err := filepath.Abs(repository)
 	if err != nil {
+		return err
+	}
+	if err := verifyFrozenMapping(root, baselinePath, catalog); err != nil {
+		return err
+	}
+	for _, generation := range catalog.Generations {
+		mapping := generation.Mapping
+		if err := verifyFile(root, mapping.BinaryPath, mapping.BinarySHA256); err != nil {
+			return fmt.Errorf("核验 %s 二进制: %w", generation.Name, err)
+		}
+		for scope, evidence := range mapping.Evidence {
+			if err := verifyFile(root, evidence.Path, evidence.SHA256); err != nil {
+				return fmt.Errorf("核验 %s/%s 证据: %w", generation.Name, scope, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Check every generation against the tracked baseline before opening any
+// archived binary or report.
+func verifyFrozenMapping(root, baselinePath string, catalog Catalog) error {
+	if _, err := Verify(catalog); err != nil {
 		return err
 	}
 	baselineFile, err := confined(root, baselinePath)
@@ -353,14 +373,6 @@ func VerifyFrozenBaseline(repository, baselinePath string, catalog Catalog) erro
 				if !exists || evidence.SHA256 != digest {
 					return fmt.Errorf("冻结基线内部检查点错绑: %s/%s", generation.Name, scope)
 				}
-			}
-		}
-		if err := verifyFile(root, mapping.BinaryPath, mapping.BinarySHA256); err != nil {
-			return fmt.Errorf("核验 %s 二进制: %w", generation.Name, err)
-		}
-		for scope, evidence := range mapping.Evidence {
-			if err := verifyFile(root, evidence.Path, evidence.SHA256); err != nil {
-				return fmt.Errorf("核验 %s/%s 证据: %w", generation.Name, scope, err)
 			}
 		}
 	}

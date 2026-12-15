@@ -2,6 +2,7 @@ package kernelcatalog
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,13 +27,22 @@ func TestCurrentCatalogMapsFrozenV0AndV1WithoutChangingQualification(t *testing.
 	if verification.GitIsGenerationIdentity || verification.ControlIsQualification {
 		t.Fatalf("audit/control leaked into candidate identity: %#v", verification)
 	}
-	if err := VerifyFrozenBaseline(root, filepath.FromSlash("benchmarks/acceptance/migration/v1/frozen-baseline.json"), catalog); err != nil {
+	baseline := filepath.FromSlash("benchmarks/acceptance/migration/v1/frozen-baseline.json")
+	if err := verifyFrozenMapping(root, baseline, catalog); err != nil {
 		t.Fatal(err)
 	}
 	v1 := generationByName(t, catalog, "v1")
 	if len(v1.Mapping.Evidence) != 4 {
 		t.Fatalf("V1 internal checkpoints were reinterpreted: %#v", v1.Mapping.Evidence)
 	}
+	t.Run("archived binaries and reports", func(t *testing.T) {
+		if _, err := os.Lstat(filepath.Join(root, ".tmp", "first-kernel-baseline-v1")); os.IsNotExist(err) {
+			t.Skip("frozen acceptance archive is not available in this checkout")
+		}
+		if err := VerifyFrozenBaseline(root, baseline, catalog); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestGenerationIdentityExcludesGitAndPathsButTracksRealDependencies(t *testing.T) {

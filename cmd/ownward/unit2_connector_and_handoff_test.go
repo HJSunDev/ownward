@@ -491,43 +491,6 @@ func TestUnit2ToolCatalogAndLifecycleSchemaAudit(t *testing.T) {
 	}
 }
 
-func stageTempOwnwardBinaryWithBundle(t *testing.T, existingExe string) string {
-	t.Helper()
-	binDir := filepath.Join(t.TempDir(), "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	targetExe := filepath.Join(binDir, "ownward.exe")
-	if existingExe == "" {
-		buildCmd := exec.Command("go", "build", "-o", targetExe, ".")
-		if out, err := buildCmd.CombinedOutput(); err != nil {
-			t.Fatalf("go build temp ownward.exe failed: %v\n%s", err, out)
-		}
-	} else {
-		raw, err := os.ReadFile(existingExe)
-		if err != nil {
-			t.Fatalf("read existing binary %s: %v", existingExe, err)
-		}
-		if err := os.WriteFile(targetExe, raw, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	bundleSrc, err := filepath.Abs(filepath.Join("..", "..", "dist", "isolated-vector-bundle"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(bundleSrc, "manifest.json")); err == nil {
-		bundleDst := filepath.Join(binDir, "embedding")
-		mkCmd := exec.Command("cmd", "/c", "mklink", "/J", bundleDst, bundleSrc)
-		if out, err := mkCmd.CombinedOutput(); err != nil {
-			t.Fatalf("mklink /J embedding bundle failed: %v\n%s", err, out)
-		}
-	} else {
-		t.Skip("isolated-vector-bundle not present")
-	}
-	return targetExe
-}
-
 func isolatedZeroQuotaEnv(t *testing.T, cfgRoot string) []string {
 	t.Helper()
 	fixturePath, err := filepath.Abs(filepath.Join("..", "..", "benchmarks", "support", "fixtures", "external-intelligence-runtime.json"))
@@ -572,7 +535,7 @@ func runOwnwardCLI(t *testing.T, exe string, env []string, args ...string) strin
 }
 
 func TestUnit2MCPPaginationDaemonStopRestartBackupAndImmediateRestore(t *testing.T) {
-	exe := stageTempOwnwardBinaryWithBundle(t, "")
+	exe, _ := buildIsolatedRelease(t)
 	cfgRoot := filepath.Join(t.TempDir(), "cfg")
 	dataDir := filepath.Join(t.TempDir(), "data")
 	if err := os.MkdirAll(cfgRoot, 0o700); err != nil {

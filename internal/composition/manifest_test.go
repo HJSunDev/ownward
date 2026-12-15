@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -220,14 +221,28 @@ func TestCurrentCollaborativeManifestVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, component := range manifest.Components {
-		for _, content := range component.Content {
-			if strings.HasPrefix(content.Path, "dist/") {
-				if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(content.Path))); os.IsNotExist(err) {
-					t.Skip("frozen candidate artifacts are not present in this checkout")
-				}
+	// Without the release bundle, check the sealed identities first, then
+	// recompute every contract and checked-in file digest from this checkout.
+	const bundle = "dist/isolated-vector-bundle"
+	if _, err := os.Lstat(filepath.Join(root, bundle)); os.IsNotExist(err) {
+		if _, err := VerifySealed(manifest); err != nil {
+			t.Fatal(err)
+		}
+		vector := componentByRole(manifest, "vector")
+		vector.Content = slices.DeleteFunc(vector.Content, func(c Content) bool {
+			return strings.HasPrefix(c.Path, bundle+"/")
+		})
+		actual, err := Seal(root, manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, got := range actual.Components {
+			want := manifest.Components[i]
+			if !slices.Equal(got.Contracts, want.Contracts) || !slices.Equal(got.Content, want.Content) {
+				t.Errorf("%s: source files or contracts differ from the sealed composition", got.Role)
 			}
 		}
+		return
 	}
 	result, err := Verify(root, manifest)
 	if err != nil {
