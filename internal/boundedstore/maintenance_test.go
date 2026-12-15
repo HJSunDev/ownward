@@ -18,12 +18,13 @@ import (
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
+	"github.com/HJSunDev/ownward/internal/testenv"
 )
 
 func stopMaintenance(s *Store) { s.maintenanceCancel(); <-s.maintenanceDone }
 func drainTest(t *testing.T, s *Store) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second*testenv.WatchdogScale)
 	defer cancel()
 	if e := s.DrainMaintenance(ctx); e != nil {
 		t.Fatal(e)

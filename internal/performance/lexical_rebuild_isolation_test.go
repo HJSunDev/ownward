@@ -19,13 +19,8 @@ import (
 )
 
 func TestLexicalRebuild1000RealisticUnderBarrierBudget(t *testing.T) {
-	// The watchdog includes seeding and reopening SQLite. Race instrumentation
-	// can spend the entire native watchdog on setup alone.
-	timeout := 90 * time.Second
-	if testenv.RaceEnabled {
-		timeout = 5 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	// The watchdog includes seeding and reopening SQLite.
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second*testenv.WatchdogScale)
 	defer cancel()
 	const space = "review-space"
 	dir := t.TempDir()

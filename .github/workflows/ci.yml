@@ -2,6 +2,11 @@ name: CI
 
 on:
   push:
+    paths-ignore:
+      - 'README*.md'
+      - 'assets/brand/**'
+      - 'docs/**/*.md'
+      - '.agents/skills/**/*.md'
   pull_request:
 
 permissions:
@@ -46,18 +51,6 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      # Storage and rebuild tests measure elapsed time. Run one package at a
-      # time so they do not compete for the same runner's disk and CPU.
-      - name: Test
-        run: go test -p 1 ./...
-
-      - name: Test with race detector
-        if: matrix.os == 'ubuntu-latest'
-        run: go test -race -p 1 -timeout 20m ./...
-
-      - name: Build
-        run: go build ./...
-
       - name: Test Python verification tools
         shell: bash
         env:
@@ -70,3 +63,39 @@ jobs:
           python -m unittest discover -s benchmarks/longmemeval_s -p 'test_*.py'
           python benchmarks/acceptance/suite/run.py check
           python benchmarks/acceptance/suite/run.py self-check
+
+      # Keep timed storage tests isolated from other packages on this runner.
+      - name: Test
+        run: go test -p 1 ./...
+
+      - name: Build
+        run: go build ./...
+
+  race:
+    name: Race (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [boundedstore, core, remaining]
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test with race detector
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          # Give the two longest suites their own runners. Include new packages automatically.
+          if [[ "$GROUP" == remaining ]]; then
+            list="$(go list -race ./... | grep -Ev '/internal/(boundedstore|core)$')"
+            mapfile -t packages <<< "$list"
+          else
+            packages=("./internal/$GROUP")
+          fi
+          go test -race -p 1 -timeout 20m "${packages[@]}"

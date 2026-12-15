@@ -20,6 +20,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/semantics"
+	"github.com/HJSunDev/ownward/internal/testenv"
 )
 
 func TestEmbeddingWindowsRespectWholeRunesAndSampling(t *testing.T) {
@@ -460,7 +461,7 @@ func TestBackgroundVectorPublicationAtDeltaBoundary(t *testing.T) {
 				t.Fatal(issues, e)
 			}
 
-			deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+			deadline, cancel := context.WithTimeout(ctx, 10*time.Second*testenv.WatchdogScale)
 			defer cancel()
 			if mode == "local" {
 				if e = s.DrainShortVectors(deadline); e != nil {
