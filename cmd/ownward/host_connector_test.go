@@ -27,6 +27,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
+	"github.com/HJSunDev/ownward/internal/testenv"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -204,7 +205,7 @@ func (f hostFixture) connectRole(t *testing.T, name string, semantic bool) (*mcp
 
 func hostCall(t *testing.T, s *mcp.ClientSession, name string, input any, wantSuccess bool) *mcp.CallToolResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second*testenv.WatchdogScale)
 	defer cancel()
 	result, err := s.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: input})
 	success := err == nil && result != nil && !result.IsError
@@ -832,7 +833,7 @@ func TestHostB1R2MCPSpanRedactSubBudgetOperationIDGateAndDaemonShutdownSerializa
 
 func TestHostB1R3LargeAcceptedMetadataAndMultiSpanStreamingRedact(t *testing.T) {
 	f := newHostFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second*testenv.WatchdogScale)
 	defer cancel()
 
 	// Build a >5 MiB body (20 x 256 KiB spans) plus a trailing qualified note segment,
