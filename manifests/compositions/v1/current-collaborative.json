@@ -80,7 +80,7 @@
         {
           "name": "internal-rpcstream-http-go",
           "path": "internal/rpcstream/http.go",
-          "sha256": "ffae08713c11fcf63f3f108e73850578fca38728fc87da7fdf24bbe5a3e2e909"
+          "sha256": "a42749082ef28d3aab164bb235b02e6df8148d657b258800012c67251010df28"
         },
         {
           "name": "internal-rpcstream-io-go",
@@ -141,7 +141,7 @@
           "identity": "47979a1dbe0e6649845a6dd2c960dd4721da82c801e9fdb2e7011dcd2aa9433f"
         }
       ],
-      "identity": "41d820c44df1b8cbc47fc03d27a92d749aa6d9c4f83846ea7f6f41d50a768cfb"
+      "identity": "ac871c857429f98138d777689164b9d9aa782f768b7bb218123f089a2c21dde4"
     },
     {
       "role": "assembly",
@@ -229,7 +229,7 @@
       "dependencies": [
         {
           "role": "access",
-          "identity": "41d820c44df1b8cbc47fc03d27a92d749aa6d9c4f83846ea7f6f41d50a768cfb"
+          "identity": "ac871c857429f98138d777689164b9d9aa782f768b7bb218123f089a2c21dde4"
         },
         {
           "role": "authority-substrate",
@@ -252,7 +252,7 @@
           "identity": "1c3e259d377cc412a9a7456bbc79a81e11d51a6939ba8743c4f4b318f8393aef"
         }
       ],
-      "identity": "2bdf30cf1af8b0737295bd70ba6bfad12e78e0ad3a786405d6ce3b08ed037867"
+      "identity": "7a5b4975275e804f2d5594fceb935b248d66b41b7b24968b831cb9567414d489"
     },
     {
       "role": "authority-substrate",
@@ -1225,7 +1225,7 @@
       "identity": "1c3e259d377cc412a9a7456bbc79a81e11d51a6939ba8743c4f4b318f8393aef"
     }
   ],
-  "identity": "68334ea1a5a465b432596029bc469da7f424123e09dbc8ee87a77fc722d49e92",
+  "identity": "126a3b5783192c8f18a8cc7dc8313b1d84bab203d6514f2369915891c0da2a8a",
   "audit": {
     "described_product_candidate": "3e712f22f0529b4eef81b8826f8bb201bf9f6bf8"
   }

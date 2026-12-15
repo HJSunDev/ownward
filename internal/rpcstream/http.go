@@ -97,7 +97,8 @@ func HTTP(next http.Handler, dir string, budget *resourcebudget.Budget, disk *re
 		}
 		if err != nil {
 			var refused *rejectedCall
-			if errors.Is(err, errInputBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// A canceled request can surface as an interrupted body read or parse error.
+			if r.Context().Err() != nil || errors.Is(err, errInputBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				http.Error(w, "请求等待已结束或工作区暂不可用", http.StatusServiceUnavailable)
 			} else if errors.As(err, &refused) {
 				w.Header().Set("Content-Type", "application/json")

@@ -236,6 +236,35 @@ func (b *observedBody) Read(p []byte) (int, error) {
 }
 func (b *observedBody) Close() error { return nil }
 
+type interruptedBody struct{ cancel context.CancelFunc }
+
+func (b interruptedBody) Read([]byte) (int, error) {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestHTTPInterruptedInput(t *testing.T) {
+	scope := testScope(t)
+	defer scope.Close()
+	bridge := HTTP(http.NotFoundHandler(), scope.Dir, scope.Budget, scope.Disk, 1)
+	defer bridge.Close()
+
+	check := func(ctx context.Context, body interruptedBody, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		bridge.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, ProductPath, body))
+		if w.Code != want {
+			t.Fatalf("interrupted input: got %d, want %d", w.Code, want)
+		}
+	}
+	check(t.Context(), interruptedBody{}, http.StatusBadRequest)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	check(ctx, interruptedBody{cancel}, http.StatusServiceUnavailable)
+}
+
 func TestQueuedProductClassifiedButNotExecuted(t *testing.T) {
 	scope := testScope(t)
 	defer scope.Close()
