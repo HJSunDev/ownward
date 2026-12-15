@@ -170,7 +170,7 @@ class VerifyTests(unittest.TestCase):
             class FailsOnStart:
                 def __init__(self, binary: Path, data: Path, environment: dict[str, str]) -> None:
                     acct = Path(environment["OWNWARD_ISOLATED_ACCOUNT_ROOT"])
-                    assert acct == evidence_dir / ".isolated-account"
+                    assert acct == evidence_dir.resolve() / ".isolated-account"
                     (acct / ".synthetic-marker").write_text("SYNTHETIC", encoding="utf-8")
 
                 def __enter__(self) -> object:

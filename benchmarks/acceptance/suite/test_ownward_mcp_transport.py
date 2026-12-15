@@ -89,7 +89,8 @@ class StreamableHTTPClientTests(unittest.TestCase):
         client = StreamableHTTPClient(f"http://127.0.0.1:{self.server.server_port}/mcp", 5, "token")
         try:
             self.assertEqual(_Handler.instructions, product_instructions(client))
-            self.assertEqual(client._connection.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1)
+            # Darwin returns the TCP_NODELAY bit mask (0x04) when enabled.
+            self.assertNotEqual(client._connection.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
             self.assertEqual(client.call_tool("first", {"value": 1}), {"ok": True})
             self.assertEqual(client.call_tool("second", {"value": 2}), {"ok": True})
         finally:
