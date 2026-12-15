@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="720" viewBox="0 0 1200 480" role="img" aria-labelledby="title description">
+  <title id="title">Ownward</title>
+  <desc id="description">记忆归你，智能体随你换。两个智能体分别存入、取用同一份个人资料。橙线串联日期、地点和相关经验。</desc>
+  <rect width="1200" height="480" rx="28" fill="#f9f6ef"/>
+  <g id="wordmark-and-tagline" fill="#18284f">
+    <text x="58" y="185" font-family="Segoe UI, Arial, sans-serif" font-size="105" font-weight="700" letter-spacing="-2.7">Ownward</text>
+    <g id="thread" transform="translate(69,230)" fill="none" stroke="#ee6923" stroke-width="5">
+      <path d="M0 0 Q26 12 51 0 Q78 -12 106 0"/>
+      <circle r="7.5" fill="#ee6923"/>
+      <circle cx="52" r="7.5" fill="#f9f6ef"/>
+      <circle cx="106" r="7.5" fill="#ee6923"/>
+    </g>
+    <g font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="51" font-weight="700">
+      <text x="63" y="311">记忆归你，</text>
+      <text x="63" y="377" fill="#20468a">智能体随你换。</text>
+    </g>
+  </g>
+  <g id="illustration">
+    <image x="548" y="22" width="628" height="436" preserveAspectRatio="xMidYMid meet" xlink:href="shared-memory.png"/>
+    <g stroke="#252d50" stroke-width="3.3" transform="matrix(.985 .143 -.01 1 782 342)">
+      <path fill="none" d="M0 6 Q6 -5 18 -5 Q30 -5 36 6"/>
+      <circle cy="6" r="4.3" fill="#252d50"/>
+      <circle cx="18" cy="-5" r="4.3" fill="#ec6721" stroke="#ec6721"/>
+      <circle cx="36" cy="6" r="4.3" fill="#252d50"/>
+    </g>
+  </g>
+</svg>

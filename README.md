@@ -1,164 +1,95 @@
-# Ownward
+<img src="assets/brand/readme-hero.webp" width="100%" alt="Ownward · 记忆归你，智能体随你换。两个智能体共用一个资料盒，橙线串起日期、地点和记录。">
 
-Ownward is a local information store for people who use more than one agent. Save a decision, a correction or a lesson in one session and verify the original evidence in another. Your information stays separate from the model, search indexes and host application.
+[开始使用](#use) · [使用指南](docs/delivery/package-guide.md) · [数据与权限](#privacy) · [English](README.en.md)
 
-> Ownward is in first-version development focused on the Layer-1 Core Memory Engine. The repository does not yet publish a stable binary release.
+**Ownward** 是一套由你掌管、可供不同 AI 智能体共用的开源个人记忆系统。你可以让智能体把知识、决定和经验长期保存在自己的电脑上。下次再办同一件事，接手的智能体能查到当时的原话，也能核对后来改了什么。
 
-## Architecture
+比如，你让智能体记下了展品交接的安排和上次遇到的问题。后来时间改了，你也更新了记录。几周后，你换了个智能体。
 
-```text
-User <-> external agent / host <-> local MCP connector <-> Core Memory Engine
-                                                                       |
-                                                      +----------------+----------------+
-                                                      |                                 |
-                                              durable user assets              rebuildable derived state
-                                        (chunks, originals, links,        (lexical postings, 512-d vectors,
-                                         epochs, purge barriers)           grounded semantic graph)
+> **你**　白桦展览还是周五交接吗？出发前要准备什么？
+>
+> **智能体**　改到**周六下午**了，还是在**北门**。上次现场断网，电子清单没法签。这次记得**打印两份清单**，签字后双方各留一份。
+
+交接时间变了，上次的教训依然管用。你没提断网，也不用把来龙去脉再讲一遍。
+
+## 它能做什么
+
+- **从不同线索找到同一份资料。** 一篇旅行笔记可以同时关联城市、同行人和交通方式。规划下次行程时，你可以按地点找到它，也可以从“带爸妈转车多留半小时”这条建议追溯到当时的经历。
+- **核对旧结论还能不能用。** 原通知可能一字没改，后来的补充说明却改变了适用范围。智能体可以核对原文有没有变，再查阅关联的更正，判断哪些条件仍然适用。
+- **从长文里找证据。** “停电时，展柜除湿靠发电机吗？”在一次跨会话测试中，智能体从约 7.3 万字的模拟笔记里查到，发电机给楼道照明，除湿靠蓄电池。它还读到了后来的更正，确认应急供电已从西翼扩展到东翼。
+- **把经验用到下一件事上。** 修好一次构建故障后，让智能体记下原因、适用版本和修复步骤。下个项目遇到相似问题，就能先核对版本，再决定是否沿用。
+
+<a id="use"></a>
+## 开始使用
+
+<a id="build"></a>
+### 准备程序
+
+你需要一个支持 **MCP（stdio）** 的智能体应用和一份适合本机的 Ownward 完整程序包。
+
+Ownward 目前处于预发布阶段，[GitHub Releases](https://github.com/HJSunDev/ownward/releases) 暂无预编译包。从源码[构建程序包](docs/engineering/build-and-verify.md)时，Windows x64 还需匹配的向量包或项目锁定的运行时 ZIP。
+
+### 接入智能体
+
+在应用里添加本地 MCP 服务，传输方式选 `stdio`。如果应用使用 `mcpServers`，可参考下面的 Windows 示例。将两处路径换成本机的绝对路径，首次试用请用独立的空目录存放资料。
+
+```json
+{
+  "mcpServers": {
+    "ownward": {
+      "command":
+        "D:/Ow/bin/ownward.exe",
+      "args": [
+        "mcp",
+        "--data-dir",
+        "D:/OwnwardDemo"
+      ]
+    }
+  }
+}
 ```
 
-Agents handle reasoning and decide what evidence to use. A write publishes the text, explicit links and lexical index together. Search and navigation can use them immediately. Local vectors for short notes and windows of longer documents are generated separately.
+macOS 和 Linux 使用包里的 `bin/ownward`。请保留程序旁的 `embedding/` 目录。保存配置并启用服务后，让智能体调用 `ownward_rules`。能读到协作规则，说明已接通。
 
-Product intent, architecture invariants, and the first-version delivery boundary are maintained in [docs](docs/README.md).
+### 用两段对话试一次
 
-## Build
+**先让智能体记两件事。**
 
-Build with Go 1.25. For a complete release, use the pinned EmbeddingGemma model and runtime listed in [vector model selection](docs/research/vector-model-selection.md).
+> 请用 Ownward 分开保存下面两条记录。
+>
+> 1. 白桦展览的展品每周五上午在北门交接。
+> 2. 白桦展览上次交接时现场断网，电子清单无法签收。以后出发前打印两份纸质清单，双方签字后各留一份。
 
-```sh
-go test ./...
-go run ./cmd/ownward-bundle \
-  --model <embeddinggemma-300m-qat-Q8_0.gguf> \
-  --runtime-archive <pinned-ownward-runtime.zip> \
-  --legal-root third_party \
-  --output dist/isolated-vector-bundle
-go run ./cmd/ownward-release \
-  --build --version <release-identity> \
-  --embedding dist/isolated-vector-bundle \
-  --output dist/ownward-<os>-<arch>
-```
+**在同一段对话里改时间。**
 
-Run release construction on the target platform. It seals the verified vector bundle into the executable via a build overlay, leaving the repository's tracked composition manifest clean, and outputs a self-contained directory `dist/ownward-<os>-<arch>/` containing `bin/ownward` (`bin/ownward.exe` on Windows), `bin/embedding/`, `LICENSE`, and `README.md`.
+> 把白桦展览的交接时间从每周五上午改成每周六下午。只改时间，保留原件。
 
-On Windows the CLI runs in the console. Ownward starts the shared service and local model server in the background without opening additional console windows.
+**新开一段空白对话，只发下面的问题。** 也可以换一个接入同一资料库的智能体。
 
-For Linux and macOS, build the pinned CPU runtime with Python, CMake, Ninja and a C++17 compiler. Pass the build receipt to `ownward-bundle`.
+> 请用 Ownward 查一下，白桦展览现在什么时候、在哪里交接？出发前要准备什么？请给我看现在的约定、改动前的原话和准备清单的依据。
 
-```sh
-python third_party/llama.cpp/build_portable_runtime.py \
-  --source-archive <pinned-llama-source.tar.gz> --output .tmp/native-runtime
-go run ./cmd/ownward-bundle \
-  --model <embeddinggemma-300m-qat-Q8_0.gguf> \
-  --runtime-archive .tmp/native-runtime/llama-b10488-ownward-<os>-<arch>.zip \
-  --runtime-build .tmp/native-runtime/build-identity.json \
-  --legal-root third_party --output dist/isolated-vector-bundle
-```
+核对结果时，原件应写着**周五上午**，现行约定应是**周六下午在北门**。打印两份清单的理由应来自另一条记录。
 
-## Bundled vector capability
+<a id="architecture"></a>
+## 资料怎么保存和使用
 
-The release includes the quantized model, the `llama.cpp` server, third-party notices, terms and licenses. The build verifies the bundle and the runtime checks its identity. If vector inference is temporarily unavailable, exact reads, durable writes, lexical search and explicit links remain usable. Check `vector_degraded` on search results.
+接入 Ownward 不会自动导入旧聊天。智能体写入的内容可以立即按关键词查找，明确标注的关系也能立即追溯。随包模型在本机为短记录和长文片段生成向量，帮助智能体在措辞不同时找到线索。
 
-Choose a library with `--data-dir` or set `OWNWARD_DATA_DIR`. The command-line flag takes precedence. Without either setting Ownward uses the current account's default library. Keep personal data and exported backups out of the repository.
+智能体负责理解你的问题、判断哪些信息适用并采取行动。要自动梳理不同资料之间的关系，可以另接[语义工作者](docs/delivery/package-guide.md#worker)。上面的交接示例无需为 Ownward 另配模型服务。
 
-## Use
+<a id="privacy"></a>
+## 数据与权限
 
-Run commands from an extracted release directory (`dist/ownward-<os>-<arch>/`). On Windows, use `bin/ownward.exe`.
+- **资料由你保管。** 同一台电脑、同一系统账户下，共用记忆的智能体应指向同一目录。换电脑时可以备份迁移。搜索索引可以从资料库重建。
+- **留意资料去向。** 智能体可能把取回的资料发给它使用的云端模型。可选的外部语义服务会收到待整理资料和相关上下文。这些服务可能收费。
+- **你决定保留什么。** 旧记录可以调低检索优先级，或归档后再找回。你也可以只擦除一段敏感内容，保留其余原文。日常连接有修改和永久擦除权限，请只接入可信应用。已导出的备份需另行管理。
 
-### Connect an MCP agent host
+具体操作见[使用指南](docs/delivery/package-guide.md)。
 
-Configure a standard MCP stdio host to launch the executable. Use absolute paths in the host configuration.
+<a id="verify"></a>
+## 了解更多
 
-```sh
-bin/ownward mcp
-```
+- [文档导航](docs/README.md) · [产品需求](docs/product/requirements.md) · [架构概述](docs/architecture/overview.md) · [构建与验证](docs/engineering/build-and-verify.md)
+- [报告问题](https://github.com/HJSunDev/ownward/issues) · [贡献指南](CONTRIBUTING.md) · [私下报告安全问题](SECURITY.md)
 
-To connect to a specific library, include its directory.
-
-```sh
-bin/ownward mcp --data-dir <data-directory>
-```
-
-The first connection starts a loopback service for that directory. Sessions share one SQLite writer and one local inference runtime. Point every session that should share information at the same absolute directory. Use a separate empty directory for tests.
-
-Start with `ownward_rules`. The default connection exposes twelve tools.
-
-| Goal | Tools | What to check |
-| --- | --- | --- |
-| Save or revise | `ownward_create`, `ownward_create_batch`, `ownward_update` | Save the ID and revision. Supply `expected_revision` for an update. Use `patches` for local edits and `keep_original` to retain the original. Retry a write with the same `client_operation_id` and unchanged arguments. |
-| Locate and verify | `ownward_search`, `ownward_read`, `ownward_check` | A hit marked `usable_directly` carries the text and its `basis`. Otherwise read the source. Check saved bases before reuse and read outstanding corrections even when the base is unchanged. |
-| Explore | `ownward_navigate`, `ownward_evidence_search`, `ownward_evidence_read` | Follow complete relations, including conditions. Use evidence search inside a known source and read the original passages together. An incomplete result leaves material unexamined. |
-| Manage retention | `ownward_curate`, `ownward_purge` | Prefer reversible changes for everyday cleanup. Confirm the exact scope of any permanent erasure with the user. |
-
-For example, save a short note with `ownward_create` using `{"content":"Project Atlas review starts at 14:00."}`. Search with `{"query":"Atlas review"}`. If the time changes, read the note and use its current revision to update it. To preserve a historical statement and add a qualification, create a separate note with an explicit `qualifies` relation to the original.
-
-For long sources, keep the same query and pass `next_cursor` as `cursor` for another evidence search. Stop automatic follow-ups after eight seconds for the same information need and report any missing evidence. For reading and navigation, use the returned `continuation` and any requested fields in `resume_requires`. If the source changes, locate the passage again.
-
-### Reversible changes and permanent erasure
-
-Use `ownward_curate` with `quiet` to reduce broad search visibility and `normal` to undo it. Use `remove` to move an item out of active use. Search with `scope: "archived"` to find it. For `restore`, supply the current revision and the matching `expected_archive_op`.
-
-Use `ownward_purge` only for permanent erasure that the user has explicitly authorized. Verify the target, revision and scope before sending `action: "execute"`.
-
-| Scope | Effect |
-| --- | --- |
-| `asset` | Permanently removes the entire item, including the retained original. |
-| `history` | Keeps the current text. Permanently removes the original saved with `keep_original` and old-version remnants. If the user still wants the original, do not run this operation. |
-| `span_redact` | Erases the specified text. Check matches in both the current text and any retained original before submitting. |
-
-Save the returned operation ID. While the state is `cleaning`, use `action: "status"` with that ID. Report completion only at `completed`. Previously exported backups are separate copies.
-
-### Optional semantic worker
-
-Start a separate connection with `bin/ownward mcp --role semantic-worker --data-dir <absolute-directory>`. This exposes `ownward_semantic_jobs`, `ownward_semantic_work`, `ownward_semantic_submit` and `ownward_semantic_submit_batch`. The worker claims a job, reads all required pages, then submits a result tied to that work. Keep this role separate from the default connection. External organization is optional. Choose a trusted executor before sharing any material with it.
-
-### Command-line operations
-
-Use the CLI for service and storage operations. Use an empty target directory for a restore. The original library and restored library have separate runtime identities.
-
-```sh
-bin/ownward version
-bin/ownward maintain --data-dir <library>
-bin/ownward rebuild --data-dir <library>
-bin/ownward rebuild --status --data-dir <library>
-bin/ownward backup --data-dir <library> --output <new-backup.zip>
-bin/ownward restore --data-dir <empty-directory> --backup <backup.zip>
-bin/ownward stop --data-dir <library>
-```
-
-When the matching service is running, maintenance, rebuild and backup use that writer. A rebuild derives a new generation from authoritative assets. Check its status after an interruption. Run `rebuild` to resume or `rebuild --cancel` to discard the unfinished generation. `mcp-http` starts the local service explicitly. Ordinary stdio clients can let `mcp` start it automatically.
-
-## Verify
-
-```sh
-go run ./cmd/ownward-composition verify
-gofmt -l $(git ls-files '*.go')
-go mod verify
-go vet ./...
-go test ./...
-go build ./...
-python benchmarks/acceptance/suite/run.py check
-python benchmarks/acceptance/suite/run.py self-check
-```
-
-Run the full process-tree resource check on Windows. Build with a frozen lowercase 40- or 64-hex identity as the version. Use the same identity for both checks and empty workspaces on a non-system drive.
-
-For offline verification, start with a clean process environment. Leave `OWNWARD_ORGANIZATION_ENDPOINT` and `OWNWARD_ORGANIZATION_COMMAND` unset. The data directory selects the library and does not disable external executors. The benchmark harness strips inherited organization settings from its isolated child processes. Measure writes, reads and navigation separately under both idle and concurrent workloads.
-
-```sh
-go run ./cmd/ownward-production-storage \
-  --binary <release-dir>/bin/ownward \
-  --candidate <release-identity> \
-  --workspace <empty-temp-dir>/prod-storage \
-  --output <empty-temp-dir>/production-storage-report.json
-
-python benchmarks/acceptance/suite/adapters/product_resource/verify.py \
-  --package <release-dir> \
-  --candidate <release-identity> \
-  --production-storage-report <empty-temp-dir>/production-storage-report.json \
-  --workspace <empty-temp-dir>/resource-ws \
-  --evidence-dir <empty-temp-dir>/resource-evidence \
-  --output <empty-temp-dir>/delivery-resource-report.json
-```
-
-Optional Codex workspace development settings are documented in [the development configuration](.codex/README.md). The [Ownward Acceptance Suite v1](benchmarks/acceptance/suite/README.md) defines the core-frontier loop and three formal evidence layers.
-
-See [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), and the [Apache 2.0 license](LICENSE).
+Ownward 代码采用 [Apache 2.0 许可证](LICENSE)。随包模型和运行时分别适用 [Gemma 条款](third_party/embeddinggemma/GEMMA_TERMS_OF_USE.md)和 [llama.cpp 许可证](third_party/llama.cpp/LICENSE)。
