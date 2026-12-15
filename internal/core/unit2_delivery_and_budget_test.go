@@ -22,6 +22,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/embedding"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
 	"github.com/HJSunDev/ownward/internal/semantics"
+	"github.com/HJSunDev/ownward/internal/testenv"
 	_ "modernc.org/sqlite"
 )
 
@@ -989,7 +990,7 @@ func TestUnit2R2PerPageDirectDeliveryBoundedScratchAndLeaseWake(t *testing.T) {
 		t.Fatalf("search scratch buffer exceeded 256 KiB across pages: peak=%d", afterPeak)
 	}
 
-	// --- 3. Major #3: Zero-new-request natural lease expiry wakeup & TOCTOU claim cleanup! ---
+	// --- 3. Zero-new-request natural lease expiry wakeup. ---
 	vecWake := &hookShortVecEmbedder{HashForTesting: embedding.HashForTesting{Dimensions: 512}}
 	sWake, dbWake, _, ctxWake := openUnit2ProductionBudgetCore(t, vecWake)
 	defer sWake.StopShortVectorWorker()
@@ -1030,40 +1031,67 @@ func TestUnit2R2PerPageDirectDeliveryBoundedScratchAndLeaseWake(t *testing.T) {
 	if !embeddedAfterExpiry {
 		t.Fatal("StartShortVectorWorker did not wake up after lease natural expiry with zero new writes!")
 	}
+}
 
-	// TOCTOU race: external lease claimed while background short-vector embedding is in flight -> must NOT overwrite lease AND must leave 0 'ready' staged orgs!
-	var raceAssetID atomic.Value
-	vecWake.onDocs = func(_ []string) {
-		if id, ok := raceAssetID.Load().(string); ok && id != "" {
-			_, _ = sWake.OrganizationJobs(ctxWake, contract.OrganizationJobRequest{
-				Action:       "claim",
-				AssetID:      id,
-				RequestID:    "mid-embed-claimer",
-				LeaseSeconds: 60,
-			})
-		}
+func TestShortVectorWorkerRespectsClaimDuringEmbedding(t *testing.T) {
+	vec := &hookShortVecEmbedder{HashForTesting: embedding.HashForTesting{Dimensions: 512}}
+	s, store, _, base := openUnit2ProductionBudgetCore(t, vec)
+	ctx, cancel := context.WithTimeout(base, 10*time.Second*testenv.WatchdogScale)
+	defer cancel()
+	item, err := s.Create(ctx, contract.CreateInput{Content: "向量计算途中被外部领取租约 MidEmbedClaimRace666"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	raceItem, err := sWake.Create(ctxWake, contract.CreateInput{
-		Content: "向量计算途中被外部领取租约竞态测试 MidEmbedClaimRace666",
+
+	// Install the hook before starting the worker. Hold the first embedding
+	// until the external worker has actually acquired the lease.
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	vec.onDocs = func([]string) {
+		once.Do(func() {
+			close(entered)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		})
+	}
+	s.StartShortVectorWorker()
+	defer s.StopShortVectorWorker()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("background embedding never started")
+	}
+	claim, err := s.OrganizationJobs(ctx, contract.OrganizationJobRequest{
+		Action: "claim", AssetID: item.ID, RequestID: "mid-embed-claimer", LeaseSeconds: 60,
 	})
-	if err != nil {
-		t.Fatal(err)
+	close(resume)
+	if err != nil || claim.Claim == nil {
+		t.Fatalf("external worker failed to claim the asset during embedding: %v", err)
 	}
-	raceAssetID.Store(raceItem.ID)
-	sWake.wakeShortVectors()
-	time.Sleep(300 * time.Millisecond)
-	vecWake.onDocs = nil
 
-	// Check SQLite directly: zero leaked state='ready' staged organizations!
-	var leakedReady int
-	rawWakeDB, err := sql.Open("sqlite", filepath.Join(sWake.Scratch, "ownward.sqlite"))
+	// The batch holds this gate through publication or abandonment.
+	release, err := s.acquireShortVecGate(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rawWakeDB.QueryRow(`SELECT count(*) FROM organizations WHERE state='ready'`).Scan(&leakedReady)
-	_ = rawWakeDB.Close()
-	if leakedReady != 0 {
-		t.Fatalf("expected 0 leaked state='ready' staged organizations after mid-embed claim, got %d", leakedReady)
+	defer release()
+	owner := boundedstore.WithOrganizationExecution(ctx, item.ID, claim.Claim.Lease)
+	if err := store.CheckOrganizationExecution(owner, item.ID); err != nil {
+		t.Fatalf("external lease lost: %v", err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(s.Scratch, "ownward.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM organizations WHERE state IN ('ready','active')`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("worker left %d staged or published organizations after the claim", count)
 	}
 }
 
