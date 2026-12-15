@@ -22,6 +22,7 @@ import (
 	"github.com/HJSunDev/ownward/internal/informationcontrol"
 	"github.com/HJSunDev/ownward/internal/semantics"
 	"github.com/HJSunDev/ownward/internal/semanticstream"
+	"github.com/HJSunDev/ownward/internal/testenv"
 )
 
 func readStreamText(t *testing.T, ctx context.Context, txt semanticstream.Text) string {
@@ -714,7 +715,7 @@ WHERE organizations.id=ordered.id`)
 		t.Fatalf("unexpected query plan for assignGenerationPubSeqTx: %s", joinedPlan)
 	}
 
-	// Benchmark 20,000 active organizations: O(N) UPDATE...FROM must finish in well under 2 seconds!
+	// Race builds exercise the same query plan and all 20,000 rows.
 	var genSeq int64
 	if err := s.write(ctx, func(tx *sql.Tx) error {
 		if _, e := tx.ExecContext(ctx, "INSERT INTO generations(id,space,state) VALUES('gen-20k','emb_space_1','building')"); e != nil {
@@ -745,8 +746,8 @@ WHERE organizations.id=ordered.id`)
 		t.Fatal(err)
 	}
 	elapsed := time.Since(t0)
-	if elapsed > 2*time.Second {
-		t.Fatalf("assignGenerationPubSeqTx on 20k rows took %v (> 2s, O(N^2) regression!)", elapsed)
+	if !testenv.RaceEnabled && elapsed > 2*time.Second {
+		t.Fatalf("assignGenerationPubSeqTx on 20k rows took %v (> 2s)", elapsed)
 	}
 	var minSeq, maxSeq, cnt int64
 	if err := s.writer.QueryRowContext(ctx, "SELECT count(DISTINCT pub_seq), min(pub_seq), max(pub_seq) FROM organizations WHERE gen_id=?", genSeq).Scan(&cnt, &minSeq, &maxSeq); err != nil {

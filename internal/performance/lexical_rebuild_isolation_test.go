@@ -15,10 +15,17 @@ import (
 	"github.com/HJSunDev/ownward/internal/derived"
 	"github.com/HJSunDev/ownward/internal/domain"
 	"github.com/HJSunDev/ownward/internal/resourcebudget"
+	"github.com/HJSunDev/ownward/internal/testenv"
 )
 
 func TestLexicalRebuild1000RealisticUnderBarrierBudget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	// The watchdog includes seeding and reopening SQLite. Race instrumentation
+	// can spend the entire native watchdog on setup alone.
+	timeout := 90 * time.Second
+	if testenv.RaceEnabled {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	const space = "review-space"
 	dir := t.TempDir()
@@ -59,7 +66,7 @@ func TestLexicalRebuild1000RealisticUnderBarrierBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed > 10*time.Second {
+	if !testenv.RaceEnabled && elapsed > 10*time.Second {
 		t.Fatalf("RebuildLexicalOnly on 1000 healthy realistic items took %s (> 10s)", elapsed)
 	}
 }
