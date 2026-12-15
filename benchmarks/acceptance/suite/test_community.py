@@ -123,8 +123,9 @@ class CommunityExecutionTests(unittest.TestCase):
 
     def test_suite_artifact_export_stays_in_acceptance_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory) / "workspace"
-            paths = community.artifact_paths({"_workspace": str(workspace)})
+            requested = Path(directory) / "workspace"
+            paths = community.artifact_paths({"_workspace": str(requested)})
+            workspace = requested.resolve()
             self.assertEqual([workspace / "evidence" / "community"], paths)
             self.assertTrue(paths[0].is_relative_to(workspace))
 

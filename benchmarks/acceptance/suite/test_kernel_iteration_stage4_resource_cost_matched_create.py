@@ -9,6 +9,8 @@ import kernel_iteration_stage4_resource_cost_matched_create as matched
 
 SUITE_ROOT = Path(__file__).resolve().parent
 REPOSITORY = SUITE_ROOT.parents[2]
+# V0's internal/ tree is identical before and after the history rewrite.
+V0_INTERNAL_TREE = "b59f8aceb36929c0671a9a66e993e2bf117f73fc"
 
 
 class MatchedCreateCostTest(unittest.TestCase):
@@ -23,14 +25,14 @@ class MatchedCreateCostTest(unittest.TestCase):
     def test_v0_instrumentation_only_adds_observation_boundaries(self) -> None:
         def source(path: str) -> str:
             completed = subprocess.run(
-                ["git", "show", f"99f519018df99bd5202b0c571b8e43481cd1b80e:{path}"],
+                ["git", "show", f"{V0_INTERNAL_TREE}:{path}"],
                 cwd=REPOSITORY, capture_output=True, text=True, encoding="utf-8", check=True,
             )
             return completed.stdout
 
-        service = matched._instrument_v0_service(source("internal/core/service.go"))
-        collaboration = matched._instrument_v0_collaboration(source("internal/core/collaboration.go"))
-        derived = matched._instrument_v0_derived(source("internal/derived/store.go"))
+        service = matched._instrument_v0_service(source("core/service.go"))
+        collaboration = matched._instrument_v0_collaboration(source("core/collaboration.go"))
+        derived = matched._instrument_v0_derived(source("derived/store.go"))
         self.assertIn('"phase": "create.envelope"', service)
         self.assertIn('"phase": "embedding.documents"', collaboration)
         self.assertIn('"phase": "derived.durability_barrier"', derived)
