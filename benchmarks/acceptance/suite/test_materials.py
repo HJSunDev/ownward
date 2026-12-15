@@ -21,13 +21,10 @@ class AcceptanceMaterialsTests(unittest.TestCase):
 
     def test_materials_reject_digest_drift(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
-            changed = copy.deepcopy(manifest)
-            active = next(item for item in changed["files"] if item["path"].endswith("product/v2/dataset.json"))
-            active["sha256"] = "0" * 64
-            (root / "manifest.json").write_text(json.dumps(changed), encoding="utf-8")
-            with self.assertRaisesRegex(materials.MaterialsError, "材料不存在|摘要不匹配"):
+            root = shutil.copytree(self.root, Path(directory), dirs_exist_ok=True)
+            with (root / "product/v2/dataset.json").open("ab") as dataset:
+                dataset.write(b"\n")
+            with self.assertRaisesRegex(materials.MaterialsError, "材料摘要不匹配: .*product/v2/dataset"):
                 materials.validate_materials(root)
 
     def test_product_v1_remains_byte_frozen(self) -> None:

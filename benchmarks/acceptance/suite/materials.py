@@ -81,10 +81,7 @@ def validate_materials(root: Path) -> dict[str, Any]:
     )
     for item in files:
         _require(isinstance(item, dict), "材料清单项必须是对象")
-        path = Path(str(item.get("path", "")))
-        if not path.is_absolute():
-            candidates = [Path.cwd() / path, root.parents[3] / path]
-            path = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
+        path = root / Path(item["path"]).relative_to("benchmarks/acceptance/suite/materials")
         _require(path.is_file(), f"材料不存在: {item.get('path')}")
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         _require(actual == item.get("sha256"), f"材料摘要不匹配: {item.get('path')}")
